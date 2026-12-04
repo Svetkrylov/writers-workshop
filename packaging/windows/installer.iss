@@ -14,8 +14,8 @@
   #define AppFlags "ignoreversion"
   #define ReleaseSuffix ""
 #endif
-#ifndef VCRuntime
-  #error Specify the x64 Visual C++ redistributable DLL with /DVCRuntime=path
+#ifndef VCRuntimeMinimum
+  #define VCRuntimeMinimum "14.51.36247.0"
 #endif
 #ifndef DependencyNotices
   #error Generate the Windows notices with collect-notices.py and pass /DDependencyNotices=path
@@ -73,13 +73,26 @@ english.RemoveShortcut=Uninstall Writer's Workshop
 russian.RemoveShortcut=Удалить Writer's Workshop
 english.LicensesShortcut=Third-party licenses
 russian.LicensesShortcut=Лицензии сторонних компонентов
+#ifndef VCRuntime
+english.VCRuntimeRequired=Writer's Workshop requires Microsoft Visual C++ Redistributable (x64) version {#VCRuntimeMinimum} or later. Install it from Microsoft and run Setup again.%n%nhttps://aka.ms/vc14/vc_redist.x64.exe
+russian.VCRuntimeRequired=Для Writer's Workshop нужен Microsoft Visual C++ Redistributable (x64) версии {#VCRuntimeMinimum} или новее. Установите его с сайта Microsoft и повторите установку.%n%nhttps://aka.ms/vc14/vc_redist.x64.exe
+english.VCRuntimeDownload=Open the Microsoft download now?
+russian.VCRuntimeDownload=Открыть загрузку на сайте Microsoft?
+#endif
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
+#ifndef VCRuntime
+[InstallDelete]
+Type: files; Name: "{app}\vcruntime140.dll"; Check: ReplacingWorkshopRuntime
+#endif
+
 [Files]
 Source: "{#AppSource}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: {#AppFlags}
+#ifdef VCRuntime
 Source: "{#VCRuntime}"; DestDir: "{app}"; DestName: "vcruntime140.dll"
+#endif
 Source: "{#DependencyNotices}\*"; DestDir: "{app}\Licenses"; Flags: ignoreversion recursesubdirs
 
 [INI]
@@ -101,6 +114,32 @@ Type: files; Name: "{app}\workshop-setup.ini"
 [Code]
 var
   AppLanguagePage: TInputOptionWizardPage;
+
+#ifndef VCRuntime
+function ReplacingWorkshopRuntime: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\Writer''s Workshop.exe'));
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  InstalledVersion, MinimumVersion: Int64;
+  ErrorCode: Integer;
+begin
+  Result := '';
+  if GetPackedVersion(ExpandConstant('{sys}\vcruntime140.dll'), InstalledVersion) and
+     StrToVersion('{#VCRuntimeMinimum}', MinimumVersion) and
+     (ComparePackedVersion(InstalledVersion, MinimumVersion) >= 0) then
+    Exit;
+
+  Result := CustomMessage('VCRuntimeRequired');
+  if WizardSilent then
+    Exit;
+  if SuppressibleMsgBox(Result + #13#10#13#10 + CustomMessage('VCRuntimeDownload'),
+       mbConfirmation, MB_YESNO, IDNO) = IDYES then
+    ShellExec('open', 'https://aka.ms/vc14/vc_redist.x64.exe', '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+end;
+#endif
 
 procedure InitializeWizard;
 begin

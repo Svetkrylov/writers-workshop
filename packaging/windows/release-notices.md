@@ -23,7 +23,7 @@ The installer uses the official Inno Setup 6.7.4 compiler and redistributable in
 
 ## Microsoft Visual C++ runtime
 
-`vcruntime140.dll` is copyright Microsoft Corporation and is governed by Microsoft software license terms. The app-local copy comes from the x64 `Microsoft.VC145.CRT` directory under the release toolchain's `VC\Redist\MSVC` directory. Microsoft lists the unmodified release redistributables in that directory for distribution with an application by appropriately licensed publishers. See the [Visual Studio 2026 REDIST list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution#visual-c-runtime-files) and the [Visual Studio license directory](https://visualstudio.microsoft.com/license-terms/).
+The system `vcruntime140.dll` is copyright Microsoft Corporation and is governed by Microsoft software license terms. The standard Writer's Workshop installer uses the runtime installed with Microsoft's Visual C++ Redistributable (x64). If Setup requests the runtime, obtain it from [Microsoft](https://aka.ms/vc14/vc_redist.x64.exe). An installer compiled with an authorized app-local runtime depends on the publisher's separate redistribution grant. See the [Visual Studio 2026 REDIST list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution#visual-c-runtime-files) and the [Visual Studio license directory](https://visualstudio.microsoft.com/license-terms/).
 
 ## Bundled fonts and sample project
 

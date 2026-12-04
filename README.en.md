@@ -11,8 +11,9 @@ A desktop workspace for writers. Draft manuscripts, keep notes, and organize the
 ## Install and get started
 
 1. Open **Releases** on GitHub and download `Writer-Workshop-<version>-Windows-x64-Setup.exe`. The installer supports Windows 10 and 11 (x64).
-2. Launch the app and choose an interface language. English and Russian are built in.
-3. Open **The Northern Crown** or start a new project. The sample includes a manuscript, cards with source references, a timeline, a relationship graph, and maps with markers.
+2. Run the installer. If it asks you to update the Microsoft Visual C++ Redistributable (x64), install the package from Microsoft and run Setup again. [Microsoft download](https://aka.ms/vc14/vc_redist.x64.exe)
+3. Launch the app and choose an interface language. English and Russian are built in.
+4. Open **The Northern Crown** or start a new project. The sample includes a manuscript, cards with source references, a timeline, a relationship graph, and maps with markers.
 
 ## Work on a project
 
