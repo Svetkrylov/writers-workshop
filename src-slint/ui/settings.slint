@@ -117,6 +117,7 @@ export component SettingsView inherits HorizontalLayout {
     in-out property <string> webdav-secret;
     in-out property <string> api-url;
     in-out property <string> api-model;
+    in-out property <string> api-max-tokens;
     in-out property <string> api-secret;
     in property <bool> network-busy;
     in property <[string]> prompt-stages;
@@ -420,6 +421,11 @@ export component SettingsView inherits HorizontalLayout {
         LineEdit { text <=> root.api-url; placeholder-text: "https://example.org/v1"; }
         Caption { text: I18n.tr("Идентификатор модели"); }
         LineEdit { text <=> root.api-model; }
+        Caption { text: I18n.tr("Лимит генерации на запрос анализа, токены"); }
+        LineEdit {
+            text <=> root.api-max-tokens;
+            placeholder-text: I18n.tr("Авто · 8 192 для localhost, 3 072 для других серверов");
+        }
         Caption { text: I18n.tr("Ключ API"); }
         LineEdit { text <=> root.api-secret; input-type: password; placeholder-text: I18n.tr("Пустое поле использует сохранённый ключ"); }
         HorizontalLayout {

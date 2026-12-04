@@ -220,6 +220,7 @@ export component ArchiveWindow inherits Window {
     in-out property <string> webdav-secret;
     in-out property <string> api-url;
     in-out property <string> api-model;
+    in-out property <string> api-max-tokens;
     in-out property <string> api-secret;
     in property <bool> network-busy;
     in property <[string]> prompt-stages;
@@ -640,6 +641,7 @@ export component ArchiveWindow inherits Window {
                     webdav-secret <=> root.webdav-secret;
                     api-url <=> root.api-url;
                     api-model <=> root.api-model;
+                    api-max-tokens <=> root.api-max-tokens;
                     api-secret <=> root.api-secret;
                     network-busy: root.network-busy;
                     prompt-stages: root.prompt-stages;

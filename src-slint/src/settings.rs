@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -226,6 +227,7 @@ pub struct Connections {
     pub webdav_user: String,
     pub api_url: String,
     pub api_model: String,
+    pub api_max_tokens: Option<NonZeroU32>,
 }
 
 pub const GRAPH_PALETTE_NAMES: [&str; 6] = [

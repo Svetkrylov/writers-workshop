@@ -1,7 +1,7 @@
 ﻿#define AppName "Writer's Workshop"
 #define AppExe "Writer's Workshop.exe"
 #define AppAuthor "Светозар Крылов"
-#define Version "0.3.11"
+#define Version "0.3.12"
 #define MainIcon "branding\workshop.ico"
 #ifdef SignedApplication
   #define AppSource SignedApplication

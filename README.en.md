@@ -29,6 +29,8 @@ Editing, browsing, searching, and saving projects work offline. To analyze text,
 
 When you run analysis through an OpenAI-compatible API, the app sends the selected text and relevant project information to your configured server. API keys and passwords are stored in the operating system's credential store.
 
+Under **Settings → Language models → External API**, you can set the generation limit per analysis request. Leave the field blank to use 8,192 tokens for a loopback address and 3,072 for a remote server.
+
 ## Build from source
 
 Use stable Rust and the system build tools. On Windows, install Visual Studio Build Tools with C++ support. On macOS, install the Xcode Command Line Tools. On Linux, Slint uses the system graphics stack, and file dialogs use XDG Desktop Portal. [Install Rust](https://rust-lang.org/tools/install/) · [Slint desktop requirements](https://docs.slint.dev/latest/docs/slint/guide/platforms/desktop/)

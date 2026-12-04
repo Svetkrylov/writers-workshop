@@ -1,7 +1,7 @@
 use crate::{local_model::JobControl, settings::Result};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{io::Read, time::Duration};
+use std::{io::Read, num::NonZeroU32, time::Duration};
 use url::{Host, Url};
 use writer_archive_core::{
     analysis::{
@@ -10,6 +10,9 @@ use writer_archive_core::{
     },
     model::World,
 };
+
+const REMOTE_ANALYSIS_MAX_TOKENS: u32 = 3072;
+const LOOPBACK_ANALYSIS_MAX_TOKENS: u32 = 8192;
 
 #[derive(Clone, Copy)]
 pub enum Service {
@@ -233,7 +236,7 @@ pub fn map_prompt(
         &secret,
         &crate::i18n::text(crate::map_prompt::INSTRUCTION),
         &serde_json::to_string(context)?,
-        false,
+        None,
     )?;
     crate::map_prompt::parse(&result)
 }
@@ -243,6 +246,7 @@ pub struct AnalysisRequest<'a> {
     pub prompts: &'a PromptOverrides,
     pub world: Option<&'a World>,
     pub language: AnalysisLanguage,
+    pub max_tokens: Option<NonZeroU32>,
 }
 
 pub fn analyze(
@@ -272,6 +276,13 @@ fn analyze_with_client(
     mut progress: impl FnMut(String),
 ) -> Result<AnalysisDraft> {
     control.check()?;
+    let max_tokens = request.max_tokens.map(NonZeroU32::get).unwrap_or_else(|| {
+        if is_loopback(&client.url) {
+            LOOPBACK_ANALYSIS_MAX_TOKENS
+        } else {
+            REMOTE_ANALYSIS_MAX_TOKENS
+        }
+    });
     let draft = pipeline::analyze_in_language(
         request.body,
         request.prompts,
@@ -285,8 +296,13 @@ fn analyze_with_client(
                 control.check()?;
                 let system =
                     format!("{prompt}\n\nReturn a JSON object matching this schema:\n{schema}");
-                let result =
-                    client.complete(model, secret, &system, &serde_json::to_string(data)?, true)?;
+                let result = client.complete(
+                    model,
+                    secret,
+                    &system,
+                    &serde_json::to_string(data)?,
+                    Some(max_tokens),
+                )?;
                 control.check()?;
                 let content = result.trim();
                 let content = content
@@ -335,16 +351,16 @@ impl ChatClient {
         secret: &str,
         system: &str,
         user: &str,
-        analysis: bool,
+        analysis_max_tokens: Option<u32>,
     ) -> Result<String> {
         if model.trim().is_empty() {
             return Err("Укажите модель в настройках внешнего API.".into());
         }
         let mut payload = json!({
-            "model": model.trim(), "stream": false, "max_tokens": if analysis { 3072 } else { 1536 },
+            "model": model.trim(), "stream": false, "max_tokens": analysis_max_tokens.unwrap_or(1536),
             "messages": [{"role": "system", "content": system}, {"role":"user", "content":user}]
         });
-        if analysis {
+        if analysis_max_tokens.is_some() {
             payload["temperature"] = json!(0);
             payload["response_format"] = json!({"type": "json_object"});
             if self.url.host_str() == Some("api.b.ai")
@@ -354,6 +370,17 @@ impl ChatClient {
             }
         }
         let mut request = self.agent.post(self.url.as_str());
+        if let Some(max_tokens) =
+            analysis_max_tokens.filter(|limit| *limit > REMOTE_ANALYSIS_MAX_TOKENS)
+        {
+            // Scale the wait for non-streaming generation, allowing five minutes for 8192 tokens.
+            let seconds =
+                (u64::from(max_tokens) * 300).div_ceil(u64::from(LOOPBACK_ANALYSIS_MAX_TOKENS));
+            request = request
+                .config()
+                .timeout_global(Some(Duration::from_secs(seconds)))
+                .build();
+        }
         if !secret.is_empty() {
             request = request.header("Authorization", format!("Bearer {secret}"));
         }
@@ -365,8 +392,8 @@ impl ChatClient {
         }
         let result = api_json(&mut response)?;
         if result["choices"][0]["finish_reason"] == "length" {
-            return Err(if analysis {
-                "API обрезал ответ по лимиту. Сократите текст или выберите другую модель."
+            return Err(if analysis_max_tokens.is_some() {
+                "API достиг лимита генерации. Увеличьте лимит в настройках внешнего API или сократите текст."
             } else {
                 "API обрезал ответ по лимиту. Сократите контекст карты."
             }
@@ -405,9 +432,79 @@ mod tests {
     use super::*;
     use std::{
         io::{BufRead, BufReader, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         thread,
     };
+
+    fn read_json_request(stream: &mut TcpStream) -> (String, Value) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut headers = String::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            headers.push_str(&line);
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn sends_default_and_custom_generation_limits_for_api_analysis() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = endpoint(&format!("http://{}/v1", listener.local_addr()?))?;
+        let server = thread::spawn(move || {
+            let content = json!({"cards": [], "events": [], "relations": []}).to_string();
+            let body = json!({"choices": [{"finish_reason": "stop", "message": {
+                "content": content, "reasoning_content": "Separate reasoning"
+            }}]})
+            .to_string();
+            for expected in [8192, 8192, 12288, 12288] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, request) = read_json_request(&mut stream);
+                assert!(headers.starts_with("POST /v1/chat/completions HTTP/"));
+                assert_eq!(request["max_tokens"], expected);
+                assert_eq!(request["response_format"], json!({"type": "json_object"}));
+                assert!(request.get("enable_thinking").is_none());
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let client = ChatClient::new(url);
+        let prompts = PromptOverrides::default();
+        for max_tokens in [None, NonZeroU32::new(12288)] {
+            analyze_with_client(
+                &client,
+                "test-model",
+                "",
+                AnalysisRequest {
+                    body: "A short note.",
+                    prompts: &prompts,
+                    world: None,
+                    language: AnalysisLanguage::Source,
+                    max_tokens,
+                },
+                &JobControl::default(),
+                |_| {},
+            )?;
+        }
+        server.join().expect("server checked the analysis request");
+        Ok(())
+    }
 
     #[test]
     fn prepares_map_prompt_through_openai_compatible_api() -> Result<()> {
@@ -429,31 +526,13 @@ mod tests {
         let context = crate::map_prompt::collect(&world, &selected, &[], 0, "Ранняя весна")?;
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut request = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-                request.push_str(&line);
-            }
-            assert!(request.starts_with("POST /v1/chat/completions HTTP/"));
-            assert!(request
+            let (headers, request) = read_json_request(&mut stream);
+            assert!(headers.starts_with("POST /v1/chat/completions HTTP/"));
+            assert!(headers
                 .to_ascii_lowercase()
                 .contains("authorization: bearer unit-test"));
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            let request: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(request["model"], "test-model");
+            assert_eq!(request["max_tokens"], 1536);
             assert_eq!(
                 request["messages"][0]["content"],
                 crate::map_prompt::INSTRUCTION
@@ -473,7 +552,7 @@ mod tests {
             "unit-test",
             crate::map_prompt::INSTRUCTION,
             &serde_json::to_string(&context)?,
-            false,
+            None,
         )?;
         let result = crate::map_prompt::parse(&response)?;
         assert_eq!(result.positive, "Top-down atlas map");
@@ -529,7 +608,13 @@ mod tests {
                 &client,
                 "qwen3.8-flash",
                 &secret,
-                AnalysisRequest { body, prompts: &prompts, world: None, language },
+                AnalysisRequest {
+                    body,
+                    prompts: &prompts,
+                    world: None,
+                    language,
+                    max_tokens: None,
+                },
                 &control,
                 |_| {},
             )?;

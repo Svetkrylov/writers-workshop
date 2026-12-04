@@ -1659,6 +1659,9 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     window.invoke_save_connection(false);
     window.set_api_url("https://example.org/v1".into());
     window.set_api_model("example-model".into());
+    window.set_api_max_tokens("12288".into());
+    window.invoke_save_connection(true);
+    window.set_api_max_tokens("0".into());
     window.invoke_save_connection(true);
     let (fresh, reopened) = open_window(root.join("appdata"), &root.join("config"))?;
     assert_eq!(fresh.get_project_name(), "Новый мир / New World");
@@ -1681,6 +1684,7 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     assert_eq!(fresh.get_webdav_user(), "writer");
     assert_eq!(fresh.get_api_url(), "https://example.org/v1");
     assert_eq!(fresh.get_api_model(), "example-model");
+    assert_eq!(fresh.get_api_max_tokens(), "12288");
     assert_eq!(
         fresh.get_prompt_text(),
         "Проверка пользовательского промпта."

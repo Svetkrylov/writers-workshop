@@ -383,6 +383,12 @@ impl App {
         window.set_webdav_user(net.webdav_user.as_str().into());
         window.set_api_url(net.api_url.as_str().into());
         window.set_api_model(net.api_model.as_str().into());
+        window.set_api_max_tokens(
+            net.api_max_tokens
+                .map(|limit| limit.to_string())
+                .unwrap_or_default()
+                .into(),
+        );
         window.set_map_api_ready(!net.api_url.is_empty() && !net.api_model.is_empty());
         window.set_analysis_api_model(net.api_model.as_str().into());
     }
@@ -1177,10 +1183,18 @@ impl App {
         } else {
             Some(connections::endpoint(&raw_url)?)
         };
+        let mut next = self.preferences.clone();
+        if api {
+            next.connections.api_max_tokens = match window.get_api_max_tokens().trim() {
+                "" => None,
+                value => Some(value.parse().map_err(|_| {
+                    "Введите положительное целое число для лимита генерации или оставьте поле пустым."
+                })?),
+            };
+        }
         if let Some(url) = &url {
             connections::remember_secret(service, url, &account, &secret)?;
         }
-        let mut next = self.preferences.clone();
         let address = url.map(|url| url.to_string()).unwrap_or_default();
         if api {
             next.connections.api_url = address;

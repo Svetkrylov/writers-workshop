@@ -633,7 +633,11 @@ impl App {
             if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
                 return Err("Сохраните URL и модель внешнего API в настройках.".into());
             }
-            Some((connections::endpoint(&net.api_url)?, net.api_model.clone()))
+            Some((
+                connections::endpoint(&net.api_url)?,
+                net.api_model.clone(),
+                net.api_max_tokens,
+            ))
         } else {
             None
         };
@@ -656,7 +660,7 @@ impl App {
                     writer_archive_core::storage::Archive::new(folder)?.world(&project)?,
                 );
                 let draft = match api {
-                    Some((url, model)) => connections::analyze(
+                    Some((url, model, max_tokens)) => connections::analyze(
                         url,
                         &model,
                         AnalysisRequest {
@@ -664,6 +668,7 @@ impl App {
                             prompts: &prompts,
                             world: Some(&context),
                             language,
+                            max_tokens,
                         },
                         control,
                         progress,
