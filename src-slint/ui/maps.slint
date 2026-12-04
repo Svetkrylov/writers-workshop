@@ -5,6 +5,7 @@ import { ComboBox, SearchField } from "controls.slint";
 import { I18n } from "i18n.slint";
 import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
 import { MapRenderConfig } from "map_render.slint";
+import { RemovalDialog } from "removal_dialog.slint";
 
 export struct MapPicture {
     key: string, title: string, archived: bool, raster: image, width: int, height: int,
@@ -23,7 +24,9 @@ component MapCanvas inherits Surface {
     in property <[MapPin]> pins;
     in property <string> selected;
     in property <bool> labels;
-    in property <int> zoom;
+    in-out property <int> zoom;
+    in property <int> min-zoom;
+    in property <int> max-zoom;
     in property <bool> fit-all;
     in property <int> placement;
     callback place(float, float);
@@ -31,19 +34,56 @@ component MapCanvas inherits Surface {
 
     property <string> map-key: root.picture.key;
     changed map-key => { scroll.content-x = 0px; scroll.content-y = 0px; }
-    private property <length> area-width: max(1px, scroll.width - 30px);
+    private property <length> area-width: max(1px, scroll.visible-width - 30px);
     private property <length> fitted-width: root.fit-all ? max(1px, min(root.area-width,
-        (scroll.height - 30px) * max(1, root.picture.width) / max(1, root.picture.height))) : root.area-width;
+        (scroll.visible-height - 30px) * max(1, root.picture.width) / max(1, root.picture.height))) : root.area-width;
     private property <length> image-width: root.fitted-width * root.zoom / 100.0;
     private property <length> image-height: root.image-width * max(1, root.picture.height) / max(1, root.picture.width);
+    function pan-to(x: length, y: length) {
+        scroll.content-x = clamp(x, scroll.visible-width - scroll.content-width, 0px);
+        scroll.content-y = clamp(y, scroll.visible-height - scroll.content-height, 0px);
+    }
+    function zoom-at(x: length, y: length, delta: length) {
+        let u = (x - scroll.content-x - map-image.x) / max(1px, map-image.width);
+        let v = (y - scroll.content-y - map-image.y) / max(1px, map-image.height);
+        let step = max(1, round(root.zoom * clamp(abs(delta / 1px) / 480.0, 0.06, 0.32)));
+        root.zoom = clamp(root.zoom + (delta > 0px ? step : -step), root.min-zoom, root.max-zoom);
+        root.pan-to(x - map-image.x - u * map-image.width, y - map-image.y - v * map-image.height);
+    }
     min-height: 135px;
     clip: true;
     background: Style.sidebar;
 
     scroll := ScrollView {
-        horizontal-scrollbar-policy: root.zoom <= 100 ? always-off : as-needed;
-        content-width: root.zoom <= 100 ? self.visible-width : max(self.visible-width, root.image-width + 30px);
+        content-width: max(self.visible-width, root.image-width + 30px);
         content-height: max(self.visible-height, root.image-height + 30px);
+        TouchArea {
+            x: -scroll.content-x;
+            y: -scroll.content-y;
+            width: scroll.visible-width;
+            height: scroll.visible-height;
+            mouse-cursor: root.placement > 0 ? crosshair : self.pressed ? grabbing : grab;
+            property <length> origin-x;
+            property <length> origin-y;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                    self.origin-x = scroll.content-x;
+                    self.origin-y = scroll.content-y;
+                }
+            }
+            moved => {
+                if self.pressed && root.placement == 0 {
+                    root.pan-to(self.origin-x + self.mouse-x - self.pressed-x, self.origin-y + self.mouse-y - self.pressed-y);
+                }
+            }
+            scroll-event(event) => {
+                if event.delta-y != 0px {
+                    root.zoom-at(self.mouse-x, self.mouse-y, event.delta-y);
+                    return accept;
+                }
+                return reject;
+            }
+        }
         map-image := Rectangle {
             width: root.image-width;
             height: root.image-height;
@@ -124,7 +164,9 @@ export component MapsView inherits VerticalLayout {
     in-out property <MapPromptFields> prompt;
     in-out property <int> mode;
     in-out property <string> card-search;
-    private property <int> zoom: 100;
+    in-out property <int> zoom: 100;
+    in property <int> min-zoom: 5;
+    in property <int> max-zoom: 3200;
     private property <bool> fit-all;
     private property <bool> show-markers;
     private property <int> placement;
@@ -139,6 +181,7 @@ export component MapsView inherits VerticalLayout {
     callback select-map(int);
     callback rename-map();
     callback archive-map();
+    callback delete-map(string);
     callback list-cards();
     callback place-pin(int, float, float);
     callback select-pin(string);
@@ -159,6 +202,8 @@ export component MapsView inherits VerticalLayout {
     callback discard-render();
 
     changed map-key => { root.placement = 0; root.zoom = 100; root.fit-all = false; root.show-markers = false; root.confirm-delete = false; }
+    changed min-zoom => { root.zoom = clamp(root.zoom, root.min-zoom, root.max-zoom); }
+    changed max-zoom => { root.zoom = clamp(root.zoom, root.min-zoom, root.max-zoom); }
     changed marker-key => { root.confirm-delete = false; }
     changed brief => { root.show-payload = false; }
     changed style-index => { root.show-payload = false; }
@@ -184,6 +229,7 @@ export component MapsView inherits VerticalLayout {
                 ComboBox { preferred-width: 320px; model: root.names; current-index <=> root.map-index; accessible-label: I18n.tr("Карта проекта"); selected => { root.select-map(self.current-index); } }
                 CheckBox { text: I18n.tr("Архив"); checked <=> root.include-archive; toggled => { root.list-maps(); } }
                 if root.picture.key != "" : ActionButton { text: root.picture.archived ? I18n.tr("Восстановить") : I18n.tr("В архив"); clicked => { root.archive-map(); } }
+                if root.picture.key != "" : ActionButton { text: I18n.tr("Удалить карту…"); clicked => { root.delete-key = root.picture.key; delete-dialog.show(); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             if root.mode == 0 && root.picture.key != "" : HorizontalLayout {
@@ -194,9 +240,9 @@ export component MapsView inherits VerticalLayout {
                     accepted => { if !root.picture.archived { root.rename-map(); } }
                 }
                 ActionButton { text: I18n.tr("Назвать"); enabled: !root.picture.archived; clicked => { root.rename-map(); } }
-                ActionButton { text: "−"; enabled: root.zoom > 50; clicked => { root.zoom = max(50, root.zoom - 25); } }
+                ActionButton { text: "−"; enabled: root.zoom > root.min-zoom; clicked => { root.zoom = max(root.min-zoom, min(root.zoom - 1, round(root.zoom / 1.25))); } }
                 Caption { text: root.zoom + "%"; vertical-alignment: center; }
-                ActionButton { text: "+"; enabled: root.zoom < 400; clicked => { root.zoom = min(400, root.zoom + 25); } }
+                ActionButton { text: "+"; enabled: root.zoom < root.max-zoom; clicked => { root.zoom = min(root.max-zoom, max(root.zoom + 1, round(root.zoom * 1.25))); } }
                 ActionButton {
                     text: root.fit-all ? I18n.tr("По ширине") : I18n.tr("Вписать");
                     clicked => { root.fit-all = !root.fit-all; root.zoom = 100; }
@@ -245,7 +291,9 @@ export component MapsView inherits VerticalLayout {
                 picture: root.picture;
                 pins: root.pins;
                 selected: root.pin-edit.key;
-                zoom: root.zoom;
+                zoom <=> root.zoom;
+                min-zoom: root.min-zoom;
+                max-zoom: root.max-zoom;
                 fit-all: root.fit-all;
                 labels: root.labels;
                 placement: root.placement;
@@ -308,6 +356,16 @@ export component MapsView inherits VerticalLayout {
                     }
             }
         }
+    }
+
+    private property <string> delete-key;
+    delete-dialog := RemovalDialog {
+        x: (root.width - self.width) / 2;
+        y: max(0px, (root.height - self.height) / 2);
+        title: I18n.tr("Удалить карту?");
+        subject: root.picture.title;
+        detail: I18n.tr("Будут удалены изображение и метки этой карты.");
+        confirm => { root.delete-map(root.delete-key); }
     }
 
     if root.mode == 1 : ScrollView {

@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::RangeInclusive};
 
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Passage<'a> {
@@ -15,19 +15,33 @@ pub(super) struct ScenePart<'a> {
     pub ends_scene: bool,
 }
 
-pub(super) fn split(body: &str, budget: usize) -> Vec<ScenePart<'_>> {
+pub(super) fn split<'a>(
+    body: &'a str,
+    budget: usize,
+    scope: &[RangeInclusive<u32>],
+) -> Vec<ScenePart<'a>> {
     let mut groups = vec![Vec::new()];
     let mut scene = 1;
     let mut scenes = vec![scene];
     let mut used = 0;
     let mut has_content = false;
+    let mut previous_paragraph = None;
     for (index, line) in body
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .enumerate()
+        .filter(|(index, _)| {
+            scope.is_empty()
+                || scope
+                    .iter()
+                    .any(|range| range.contains(&(*index as u32 + 1)))
+        })
     {
-        let boundary = starts_scene(line);
+        let paragraph = index as u32 + 1;
+        let boundary = previous_paragraph.is_some_and(|previous| previous + 1 < paragraph)
+            || starts_scene(line);
+        previous_paragraph = Some(paragraph);
         if boundary && has_content {
             scene += 1;
             has_content = false;
@@ -52,7 +66,7 @@ pub(super) fn split(body: &str, budget: usize) -> Vec<ScenePart<'_>> {
                 used = 0;
             }
             groups.last_mut().unwrap().push(Passage {
-                paragraph: index as u32 + 1,
+                paragraph,
                 text: rest[..end].trim(),
                 mode: "target",
             });
@@ -67,7 +81,16 @@ pub(super) fn split(body: &str, budget: usize) -> Vec<ScenePart<'_>> {
         .enumerate()
         .map(|(index, group)| {
             let mut passages = Vec::with_capacity(group.len() + 2);
-            if let Some(previous) = index.checked_sub(1).and_then(|i| groups[i].last()) {
+            if let Some(previous) =
+                index
+                    .checked_sub(1)
+                    .and_then(|i| groups[i].last())
+                    .filter(|previous| {
+                        group
+                            .first()
+                            .is_some_and(|first| previous.paragraph + 1 >= first.paragraph)
+                    })
+            {
                 let start = previous
                     .text
                     .ceil_char_boundary(previous.text.len().saturating_sub(480));
@@ -78,7 +101,15 @@ pub(super) fn split(body: &str, budget: usize) -> Vec<ScenePart<'_>> {
                 });
             }
             passages.extend_from_slice(group);
-            if let Some(next) = groups.get(index + 1).and_then(|group| group.first()) {
+            if let Some(next) = groups
+                .get(index + 1)
+                .and_then(|group| group.first())
+                .filter(|next| {
+                    group
+                        .last()
+                        .is_some_and(|last| last.paragraph + 1 >= next.paragraph)
+                })
+            {
                 let end = next.text.floor_char_boundary(next.text.len().min(480));
                 passages.push(Passage {
                     text: &next.text[..end],
@@ -113,26 +144,10 @@ pub(super) fn starts_scene(text: &str) -> bool {
             && (lower.contains(" года") || lower.contains(" г.") || lower.contains("year ")))
 }
 
-pub(super) fn chapter_heading(text: &str) -> Option<u32> {
-    let heading = text.trim_matches(|c: char| matches!(c, '#' | '*' | '_' | ' '));
-    let lowercase = heading.to_lowercase();
-    let rest = lowercase
-        .strip_prefix("глава ")
-        .or_else(|| lowercase.strip_prefix("chapter "))?
-        .trim_start();
-    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-    let chapter: u32 = rest[..digits].parse().ok()?;
-    let after = rest[digits..].trim_start();
-    (chapter > 0 && (after.is_empty() || after.starts_with(['.', ':', '-', '—', '–', '·'])))
-        .then_some(chapter)
-}
-
 pub(super) fn chapter_headings(body: &str) -> BTreeMap<u32, u32> {
-    let headings: BTreeMap<_, _> = body
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .enumerate()
-        .filter_map(|(idx, line)| Some((idx as u32 + 1, chapter_heading(line.trim())?)))
+    let headings: BTreeMap<_, _> = super::chapters::find(body)
+        .into_iter()
+        .map(|chapter| (*chapter.paragraphs.start(), chapter.number))
         .collect();
     // Numbering may restart in another volume. A printed local chapter number
     // cannot be used as the manuscript-wide coordinate in that case.
@@ -144,5 +159,26 @@ pub(super) fn chapter_headings(body: &str) -> BTreeMap<u32, u32> {
         BTreeMap::new()
     } else {
         headings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_separate_chapter_ranges_apart_and_uses_original_coordinates() {
+        let text = "Глава 1\nПервая сцена.\nГлава 2\nПропущенная сцена.\nГлава 3\nПоследняя сцена.";
+        let parts = split(text, 1024, &[1..=2, 5..=6]);
+        assert_eq!(parts.len(), 2);
+        let numbers: Vec<_> = parts
+            .iter()
+            .flat_map(|part| &part.passages)
+            .map(|line| (line.paragraph, line.mode))
+            .collect();
+        assert_eq!(
+            numbers,
+            vec![(1, "target"), (2, "target"), (5, "target"), (6, "target")]
+        );
     }
 }

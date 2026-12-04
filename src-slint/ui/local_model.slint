@@ -1,5 +1,4 @@
 import { ScrollView } from "scroll.slint";
-import { AiWarning } from "ai_warning.slint";
 import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
 import { ComboBox } from "controls.slint";
 import { I18n } from "i18n.slint";
@@ -195,13 +194,23 @@ export component LocalModelSettings inherits VerticalLayout {
 export component AnalysisView inherits VerticalLayout {
     in property <[string]> sources;
     in-out property <int> source-index;
+    in property <[string]> chapter-starts;
+    in property <[string]> chapter-ends;
+    in-out property <int> chapter-from;
+    in-out property <int> chapter-to;
+    in-out property <string> chapter-list;
+    private property <bool> list-selection: root.chapter-from == 1;
+    in-out property <bool> repeat;
+    in property <bool> running;
+    in property <bool> paused;
     in-out property <string> title;
     in-out property <string> text;
     in property <string> model-name;
     in property <string> api-model;
     in property <bool> api-ready;
-    in-out property <bool> via-api;
-    in-out property <int> language;
+    in property <bool> via-api;
+    in property <int> preset;
+    in property <string> fragment;
     in property <bool> busy;
     in property <bool> has-draft;
     in property <[AnalysisItem]> items;
@@ -211,7 +220,10 @@ export component AnalysisView inherits VerticalLayout {
     in property <int> marked;
     in-out property <int> row-index;
     callback configure();
+    callback help();
     callback start();
+    callback source-changed();
+    callback pause-job(bool);
     callback cancel-job();
     callback toggle-item(int, bool);
     callback apply();
@@ -224,72 +236,120 @@ export component AnalysisView inherits VerticalLayout {
             text: root.has-draft ? I18n.tr("Проверка черновика") : root.via-api ? I18n.tr("Анализ через API") : I18n.tr("Локальный анализ");
             vertical-alignment: center;
         }
-        ActionButton { text: root.via-api ? I18n.tr("Настроить API") : I18n.tr("Настроить модель"); clicked => { root.configure(); } }
         Rectangle { horizontal-stretch: 1; }
+        if !root.has-draft : ActionButton {
+            icon-image: @image-url("icons/settings.svg");
+            text: I18n.tr("Настройки");
+            enabled: !root.busy;
+            clicked => { root.configure(); }
+        }
+        ActionButton {
+            icon-image: @image-url("icons/analysis-help.svg");
+            accessible-label: I18n.tr("Справка по анализу");
+            width: Style.button-size * 1px;
+            clicked => { root.help(); }
+        }
     }
-    Caption {
-        text: root.via-api
-            ? (root.api-ready ? root.api-model : I18n.tr("Сохраните URL и модель внешнего API в настройках."))
-            : (root.model-name == "" ? I18n.tr("Подключите llama.cpp и GGUF в настройках.") : root.model-name);
+    if !root.has-draft : Caption {
+        text: (root.via-api ? (root.api-model == "" ? I18n.tr("Внешний API") : root.api-model)
+            : (root.model-name == "" ? I18n.tr("Локальная модель") : root.model-name))
+            + " · " + I18n.tr(root.preset == 0 ? "Быстрый" : root.preset == 2 ? "Подробный" : "Сбалансированный")
+            + " · " + (root.fragment == "" ? I18n.tr("Авто") : root.fragment + " " + I18n.tr("КиБ"));
     }
     if !root.has-draft : VerticalLayout {
+        vertical-stretch: root.source-index <= 0 ? 1 : 0;
         spacing: 8px;
-        HorizontalLayout {
-            spacing: 8px;
-            VerticalLayout {
-                spacing: 4px;
-                Caption { text: I18n.tr("Движок анализа"); }
-                backend := ComboBox {
-                    preferred-width: 220px;
-                    model: [I18n.tr("Локальная модель"), I18n.tr("Внешний API")];
-                    current-index: root.via-api ? 1 : 0;
+        fields-scroll := ScrollView {
+            vertical-stretch: root.source-index <= 0 ? 1 : 0;
+            preferred-height: fields.preferred-height;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: fields.height;
+            fields := VerticalLayout {
+                width: fields-scroll.visible-width;
+                height: max(self.preferred-height, fields-scroll.visible-height);
+                spacing: 8px;
+                Caption { text: I18n.tr("Источник анализа"); }
+                HorizontalLayout {
+                    ComboBox {
+                        model: root.sources; current-index <=> root.source-index; enabled: !root.busy;
+                        selected => { root.source-changed(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.source-index > 0 && root.chapter-starts.length > 0 : HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        spacing: 4px;
+                        Caption { text: I18n.tr("Главы анализа"); }
+                        ComboBox {
+                            preferred-width: 220px;
+                            model: root.chapter-starts;
+                            current-index <=> root.chapter-from;
+                            enabled: !root.busy;
+                            selected => {
+                                if root.chapter-to + 1 < root.chapter-from { root.chapter-to = 0; }
+                            }
+                        }
+                    }
+                    if !root.list-selection : VerticalLayout {
+                        spacing: 4px;
+                        Caption { text: I18n.tr("По главу включительно"); }
+                        ComboBox {
+                            preferred-width: 220px;
+                            model: root.chapter-ends;
+                            current-index <=> root.chapter-to;
+                            enabled: !root.busy && root.chapter-from > 1;
+                        }
+                    }
+                    if root.list-selection : VerticalLayout {
+                        spacing: 4px;
+                        Caption { text: I18n.tr("Номера глав"); }
+                        LineEdit {
+                            preferred-width: 220px;
+                            accessible-label: I18n.tr("Номера глав");
+                            placeholder-text: "1, 3–5";
+                            text <=> root.chapter-list;
+                            enabled: !root.busy;
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.source-index > 0 : CheckBox {
+                    text: I18n.tr("Повторный анализ по картотеке");
+                    checked <=> root.repeat;
                     enabled: !root.busy;
-                    selected => { root.via-api = backend.current-index == 1; }
+                }
+                if root.source-index <= 0 : HorizontalLayout {
+                    LineEdit {
+                        preferred-width: 360px; max-width: 360px;
+                        text <=> root.title; placeholder-text: I18n.tr("Название заметок или отрывка");
+                        enabled: !root.busy;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.source-index <= 0 : TextEdit {
+                    text <=> root.text; placeholder-text: I18n.tr("Вставьте заметки, текст главы или отрывок");
+                    enabled: !root.busy; wrap: word-wrap; font-size: Style.text-size * 1px;
+                    vertical-stretch: 1; min-height: 120px;
                 }
             }
-            VerticalLayout {
-                spacing: 4px;
-                Caption { text: I18n.tr("Язык текста"); }
-                ComboBox {
-                    preferred-width: 220px;
-                    model: [I18n.tr("Как в исходном тексте"), I18n.tr("Русский"), "English"];
-                    current-index <=> root.language;
-                    enabled: !root.busy;
-                }
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        Caption { text: I18n.tr("Источник анализа"); }
-        HorizontalLayout {
-            ComboBox { model: root.sources; current-index <=> root.source-index; enabled: !root.busy; }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        if root.source-index <= 0 : HorizontalLayout {
-            LineEdit {
-                preferred-width: 360px; max-width: 360px;
-                text <=> root.title; placeholder-text: I18n.tr("Название заметок или отрывка");
-                enabled: !root.busy;
-            }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        if root.source-index <= 0 : TextEdit {
-            text <=> root.text; placeholder-text: I18n.tr("Вставьте заметки, текст главы или отрывок");
-            enabled: !root.busy; wrap: word-wrap; font-size: Style.text-size * 1px;
-            vertical-stretch: 1; min-height: 120px;
-        }
-        if root.source-index > 0 : Rectangle { vertical-stretch: 1; }
-        if root.via-api : Caption {
-            text: I18n.tr("Текст, подходящие записи и связи проекта будут отправлены на настроенный сервер.");
         }
         HorizontalLayout {
             spacing: 8px;
             ActionButton {
-                text: root.via-api ? I18n.tr("Запустить анализ через API") : I18n.tr("Запустить анализ");
+                text: root.repeat && root.source-index > 0 ? I18n.tr("Запустить повторный анализ")
+                    : root.via-api ? I18n.tr("Запустить анализ через API") : I18n.tr("Запустить анализ");
                 primary: true;
-                enabled: !root.busy && (root.via-api ? root.api-ready : root.model-name != "") && (root.source-index > 0 || root.text != "");
+                enabled: !root.busy && (root.via-api ? root.api-ready : root.model-name != "")
+                    && (root.source-index > 0 || root.text != "") && (!root.list-selection || root.chapter-list != "");
                 clicked => { root.start(); }
             }
-            if root.busy : ActionButton { text: I18n.tr("Отменить"); clicked => { root.cancel-job(); } }
+            if root.running : ActionButton {
+                text: root.paused ? I18n.tr("Возобновить") : I18n.tr("Пауза");
+                clicked => { root.pause-job(!root.paused); }
+            }
+            if root.running : ActionButton { text: I18n.tr("Отменить"); clicked => { root.cancel-job(); } }
             Rectangle { horizontal-stretch: 1; }
         }
     }
@@ -351,5 +411,5 @@ export component AnalysisView inherits VerticalLayout {
         }
     }
     Caption { text: I18n.tr(root.status); visible: root.status != ""; }
-    AiWarning {}
+    if !root.has-draft && root.source-index > 0 : Rectangle { vertical-stretch: 1; }
 }

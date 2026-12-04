@@ -3,7 +3,7 @@ use crate::{
     storage::catalog_key,
 };
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, ops::RangeInclusive};
 
 pub(super) struct ProjectContext<'a> {
     world: &'a World,
@@ -50,6 +50,7 @@ impl<'a> ProjectContext<'a> {
         &'b self,
         snippets: impl Iterator<Item = &'b str>,
         limit: usize,
+        anchor: Option<(&str, RangeInclusive<u32>)>,
     ) -> Vec<&'b ProjectCard<'a>> {
         let queries: Vec<_> = snippets.map(words).collect();
         let mut hits: Vec<_> = self
@@ -65,7 +66,16 @@ impl<'a> ProjectContext<'a> {
                             .filter_map(|query| name_score(name, query))
                             .max()
                     })
-                    .max()?;
+                    .max();
+                let anchored = anchor.as_ref().is_some_and(|(source, paragraphs)| {
+                    let record = entry.record;
+                    (record.source_id.as_deref() == Some(source)
+                        && record.source_paragraph.is_some_and(|p| paragraphs.contains(&p)))
+                        || record.facts.iter().any(|fact| {
+                            fact.source_id == *source && fact.claim.evidence.iter().any(|quote| paragraphs.contains(&quote.paragraph))
+                        })
+                });
+                let score = if anchored { 200 + score.unwrap_or_default() } else { score? };
                 Some((score, entry))
             })
             .collect();

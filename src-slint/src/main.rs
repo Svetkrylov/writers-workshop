@@ -38,7 +38,7 @@ mod writing_workflow;
 
 use catalog::{Filters, SubcategoryFilter};
 use connections::Service;
-use settings::{Appearance, PanelWidths, Preferences, Result, SettingsStore, PALETTE_NAMES};
+use settings::{AnalysisPreferences, Appearance, PanelWidths, Preferences, Result, SettingsStore, PALETTE_NAMES};
 use slint::{Color, ComponentHandle, Model};
 use std::{
     cell::RefCell,
@@ -359,6 +359,8 @@ impl App {
         self.show_graph_display(window);
         self.setup_local_profile(window);
         self.setup_map_renderer(window);
+        window.set_map_zoom_min(self.preferences.map_zoom.minimum);
+        window.set_map_zoom_max(self.preferences.map_zoom.maximum);
         window.set_prompt_stages(view::strings(
             PromptStage::ALL.map(|stage| i18n::text(stage.title())),
         ));
@@ -521,6 +523,31 @@ impl App {
             window.set_project_name("".into());
             Ok(())
         }
+    }
+
+    fn remove_project(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        if self.local_job.is_some() || self.transfer_job.is_some() || window.get_network_busy() {
+            return Err("Дождитесь завершения текущей задачи.".into());
+        }
+        let project = self.projects.get(index as usize).ok_or("Проект не найден.")?.clone();
+        self.flush_writing(window)?;
+        let active = self.world.as_ref().map(|world| world.project.id.clone());
+        self.archive.remove_project(&project.id)?;
+        self.local_drafts.remove(&project.id);
+        let preferred = active.filter(|id| id != &project.id);
+        if preferred.is_none() {
+            self.reset_writing(window);
+            self.reset_maps(window);
+            self.world = None;
+        }
+        self.configure_projects(window, preferred.as_deref())?;
+        if self.world.is_none() {
+            let mut next = self.preferences.clone();
+            next.last_project = None;
+            self.persist(next)?;
+        }
+        window.set_status("Проект перемещён в папку .deleted-projects.".into());
+        Ok(())
     }
 
     fn open_project(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
@@ -1505,6 +1532,9 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
     bind!(window, app, on_archive_map, |state, ui| {
         state.update_current_map(&ui, true)
     });
+    bind!(window, app, on_delete_map, |state, ui, key| {
+        state.delete_current_map(&ui, key.as_str())
+    });
     bind!(window, app, on_list_map_cards, |state, ui| {
         state.list_map_cards(&ui)
     });
@@ -2008,6 +2038,16 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
     bind!(window, app, on_save_storage, |state, ui, export| {
         state.save_files(&ui, !export, export)
     });
+    bind!(window, app, on_remove_project, |state, ui, index| {
+        state.remove_project(&ui, index)
+    });
+    bind!(window, app, on_save_map_zoom, |state, ui| {
+        let mut next = state.preferences.clone();
+        next.map_zoom = settings::MapZoom::new(ui.get_map_zoom_min(), ui.get_map_zoom_max());
+        state.persist(next)?;
+        ui.set_status("Настройки сохранены.".into());
+        Ok(())
+    });
     bind!(window, app, on_save_connection, |state, ui, api| {
         state.save_connection(api, &ui)
     });
@@ -2058,8 +2098,25 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
     bind!(window, app, on_open_analysis, |state, ui, source| {
         state.open_analysis(&ui, (!source.is_empty()).then_some(source.as_str()))
     });
+    let weak = window.as_weak();
+    let analysis_app = Rc::clone(&app);
+    window.on_save_analysis_settings(move |config| {
+        let Some(window) = weak.upgrade() else {
+            return "".into();
+        };
+        match analysis_app.borrow_mut().save_analysis_settings(&window, config) {
+            Ok(()) => "".into(),
+            Err(error) => i18n::text(&error.to_string()).into(),
+        }
+    });
     bind!(window, app, on_start_analysis, |state, ui| {
         state.start_analysis(&ui)
+    });
+    bind!(window, app, on_refresh_analysis_chapters, |state, ui| {
+        state.refresh_analysis_chapters(&ui)
+    });
+    bind!(window, app, on_pause_analysis, |state, ui, paused| {
+        state.pause_analysis(&ui, paused)
     });
     bind!(window, app, on_discard_analysis, |state, ui| {
         state.discard_analysis(&ui);
@@ -2161,6 +2218,10 @@ fn open_window(data: PathBuf, config: &Path) -> Result<(ArchiveWindow, Rc<RefCel
     state.apply_appearance(&window);
     window.set_timeline_list(state.preferences.timeline_list);
     window.set_timeline_horizontal(state.preferences.timeline_horizontal);
+    window.set_analysis_preset(AnalysisPreferences::preset_index(state.preferences.analysis.preset) as i32);
+    window.set_analysis_via_api(state.preferences.analysis.via_api);
+    window.set_analysis_language(state.preferences.analysis.language);
+    state.show_analysis_fragments(&window);
     state.setup_fields(&window);
     let demo = state
         .preferences

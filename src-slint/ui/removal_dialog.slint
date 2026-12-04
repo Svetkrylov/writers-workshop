@@ -1,0 +1,30 @@
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle, Surface } from "style.slint";
+
+export component RemovalDialog inherits PopupWindow {
+    in property <string> title;
+    in property <string> subject;
+    in property <string> detail;
+    callback confirm();
+    width: 440px;
+    height: 224px;
+    close-policy: close-on-click-outside;
+    forward-focus: cancel;
+
+    Surface {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 9px;
+            SectionTitle { text: root.title; }
+            Caption { text: root.subject; }
+            Caption { text: root.detail; }
+            Rectangle { vertical-stretch: 1; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                cancel := ActionButton { text: I18n.tr("Отмена"); clicked => { root.close(); } }
+                ActionButton { text: I18n.tr("Удалить"); clicked => { root.close(); root.confirm(); } }
+            }
+        }
+    }
+}

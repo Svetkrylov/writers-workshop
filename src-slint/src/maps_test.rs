@@ -101,6 +101,21 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>, project: &str
         "map ends at {margin} of {filled_width} pixels"
     );
     desktop_test::snapshot(window, "maps.png")?;
+    window.set_map_zoom_min(2);
+    window.set_map_zoom_max(12_000);
+    window.invoke_save_map_zoom();
+    window.window().dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(495.0, 326.0),
+        delta_x: 0.0,
+        delta_y: 120.0,
+    });
+    assert!(window.get_map_zoom() > 100);
+    window.set_map_zoom(300);
+    let before_pan = window.window().take_snapshot()?;
+    desktop_test::drag(window, &[(495.0, 326.0), (411.0, 286.0)]);
+    let after_pan = window.window().take_snapshot()?;
+    assert_ne!(before_pan.as_bytes(), after_pan.as_bytes());
+    window.set_map_zoom(100);
 
     window.set_map_mode(1);
     window.set_map_brief("Карта перевала. Покажи Вельмар к западу от ворот.".into());
@@ -172,5 +187,11 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>, project: &str
     assert_eq!(window.get_map_names().row_count(), 4);
     assert_eq!(window.get_map_picture().title, "Сгенерированная карта");
     assert!(window.get_map_generated().key.is_empty());
+    let index = window.get_map_names().iter().position(|name| name == "Карта Северного королевства").unwrap() as i32;
+    window.invoke_select_map(index);
+    window.invoke_delete_map(picture.key.clone());
+    assert_eq!(window.get_map_names().row_count(), 3);
+    assert!(archive.map(project, picture.key.as_str()).is_err());
+    assert!(archive.map_markers(project, picture.key.as_str())?.is_empty());
     Ok(())
 }

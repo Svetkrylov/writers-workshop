@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod pipeline;
+pub mod chapters;
 mod project_context;
 mod quality;
 mod scenes;

@@ -8,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use writer_archive_core::analysis::PromptOverrides;
+use writer_archive_core::analysis::{
+    pipeline::{AnalysisOptions, AnalysisPreset},
+    PromptOverrides,
+};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 #[cfg(windows)]
@@ -515,14 +518,85 @@ pub struct Preferences {
     pub export: ExportOptions,
     pub connections: Connections,
     pub prompts: PromptOverrides,
+    pub analysis: AnalysisPreferences,
     pub local_model: LocalProfile,
     pub map_renderer: crate::map_renderer::Profile,
+    pub map_zoom: MapZoom,
     pub graph: GraphPreferences,
     pub timeline_list: bool,
     pub timeline_horizontal: bool,
     pub timeline_periods: BTreeMap<String, crate::timeline::Period>,
     pub writing: WritingPreferences,
     pub last_project: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MapZoom {
+    pub minimum: i32,
+    pub maximum: i32,
+}
+
+impl Default for MapZoom {
+    fn default() -> Self {
+        Self { minimum: 5, maximum: 3200 }
+    }
+}
+
+impl MapZoom {
+    pub fn new(minimum: i32, maximum: i32) -> Self {
+        Self { minimum: minimum.clamp(1, 100), maximum: maximum.clamp(100, 20_000) }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisPreferences {
+    pub preset: AnalysisPreset,
+    pub via_api: bool,
+    pub language: i32,
+    #[serde(skip_serializing)]
+    fragment_kib: Option<u16>,
+    pub local_fragments: [Option<u16>; 3],
+    pub api_fragments: [Option<u16>; 3],
+}
+
+impl AnalysisPreferences {
+    pub fn preset_at(index: i32) -> AnalysisPreset {
+        AnalysisPreset::ALL.get(index as usize).copied().unwrap_or_default()
+    }
+
+    pub fn preset_index(preset: AnalysisPreset) -> usize {
+        match preset {
+            AnalysisPreset::Quick => 0,
+            AnalysisPreset::Balanced => 1,
+            AnalysisPreset::Detailed => 2,
+        }
+    }
+
+    pub fn options(&self, index: i32, via_api: bool) -> AnalysisOptions {
+        let preset = Self::preset_at(index);
+        let fragments = if via_api { self.api_fragments } else { self.local_fragments };
+        AnalysisOptions {
+            preset,
+            fragment_kib: fragments[Self::preset_index(preset)],
+        }
+    }
+
+    fn normalize(&mut self) {
+        self.language = self.language.clamp(0, 2);
+        if let Some(size) = self.fragment_kib.take() {
+            let index = Self::preset_index(self.preset);
+            self.local_fragments[index].get_or_insert(size);
+            self.api_fragments[index].get_or_insert(size);
+        }
+        for (index, preset) in AnalysisPreset::ALL.into_iter().enumerate() {
+            self.local_fragments[index] = self.local_fragments[index]
+                .filter(|value| (1..=preset.max_fragment_kib(false)).contains(value));
+            self.api_fragments[index] = self.api_fragments[index]
+                .filter(|value| (1..=preset.max_fragment_kib(true)).contains(value));
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -615,6 +689,22 @@ impl WritingPreferences {
 }
 
 #[cfg(test)]
+mod analysis_preferences_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_the_old_fragment_size_to_the_saved_preset() {
+        let mut settings: AnalysisPreferences =
+            serde_json::from_str(r#"{"preset":"detailed","fragment_kib":7}"#).unwrap();
+        settings.normalize();
+        assert_eq!(settings.preset, AnalysisPreset::Detailed);
+        assert_eq!(settings.local_fragments, [None, None, Some(7)]);
+        assert_eq!(settings.api_fragments, [None, None, Some(7)]);
+        assert!(serde_json::to_value(settings).unwrap().get("fragment_kib").is_none());
+    }
+}
+
+#[cfg(test)]
 mod writing_preferences_tests {
     use super::*;
 
@@ -667,6 +757,8 @@ impl SettingsStore {
         settings.appearance.normalize();
         settings.graph.normalize();
         settings.writing.normalize();
+        settings.analysis.normalize();
+        settings.map_zoom = MapZoom::new(settings.map_zoom.minimum, settings.map_zoom.maximum);
         Ok(settings)
     }
 

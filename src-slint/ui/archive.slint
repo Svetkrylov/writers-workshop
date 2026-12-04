@@ -22,7 +22,9 @@ import { WritingAppearance, WritingDraft, WritingMarks, WritingOptions, WritingP
 import { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest } from "manuscript_canvas.slint";
 export { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest }
 import { AnalysisItem, AnalysisView, LocalAdvice, LocalConfig } from "local_model.slint";
+import { AnalysisConfig, AnalysisFragments, AnalysisHelp, AnalysisSettings } from "analysis_settings.slint";
 export { Style, ColourField, TagChoice, AnalysisItem, LocalAdvice, LocalConfig }
+export { AnalysisConfig, AnalysisFragments }
 export { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode }
 export { MapPicture, MapPin, MapPinDraft, MapPromptFields, MapContextRow }
 export { MapGeneratorOption, MapRenderConfig }
@@ -263,6 +265,11 @@ export component ArchiveWindow inherits Window {
     in property <string> analysis-api-model;
     in property <bool> map-busy;
     in property <MapRenderConfig> map-render-config;
+    in-out property <int> map-zoom: 100;
+    in-out property <int> map-zoom-min: 5;
+    in-out property <int> map-zoom-max: 3200;
+    callback save-map-zoom();
+    callback delete-map(string);
     in property <[MapGeneratorOption]> map-generator-options;
     in property <[MapGeneratorOption]> map-engine-options;
     in-out property <int> map-engine-index;
@@ -357,8 +364,26 @@ export component ArchiveWindow inherits Window {
     in property <string> local-model-name;
     in property <[string]> analysis-sources;
     in-out property <int> analysis-source-index;
+    in property <[string]> analysis-chapter-starts;
+    in property <[string]> analysis-chapter-ends;
+    in-out property <int> analysis-chapter-from;
+    in-out property <int> analysis-chapter-to;
+    in-out property <string> analysis-chapter-list;
+    in-out property <bool> analysis-repeat;
+    in property <bool> analysis-running;
+    in property <bool> analysis-paused;
     in-out property <bool> analysis-via-api: false;
     in-out property <int> analysis-language: 0;
+    in-out property <int> analysis-preset: 1;
+    in property <AnalysisFragments> analysis-local-fragments;
+    in property <AnalysisFragments> analysis-api-fragments;
+    private property <AnalysisFragments> analysis-fragments: analysis-via-api ? analysis-api-fragments : analysis-local-fragments;
+    private property <AnalysisConfig> analysis-settings-draft;
+    private property <string> analysis-settings-error;
+    out property <string> analysis-fragment: analysis-preset == 0 ? analysis-fragments.quick
+        : analysis-preset == 2 ? analysis-fragments.detailed : analysis-fragments.balanced;
+    out property <bool> analysis-settings-open: analysis-settings.is-open;
+    out property <bool> analysis-help-open: analysis-help.is-open;
     in-out property <string> analysis-title;
     in-out property <string> analysis-text;
     in property <bool> analysis-has-draft;
@@ -369,6 +394,7 @@ export component ArchiveWindow inherits Window {
     in-out property <int> analysis-row-index;
 
     callback open-project(int);
+    callback remove-project(int);
     callback visit-section(int);
     callback finish-onboarding(int, bool);
     callback set-diagnostics-consent(bool);
@@ -421,7 +447,21 @@ export component ArchiveWindow inherits Window {
     callback cancel-local-job();
     callback local-help(int);
     callback open-analysis(string);
+    callback open-analysis-settings();
+    open-analysis-settings => {
+        root.analysis-settings-draft = {
+            via-api: root.analysis-via-api, language: root.analysis-language, preset: root.analysis-preset,
+            local: root.analysis-local-fragments, remote: root.analysis-api-fragments,
+        };
+        root.analysis-settings-error = "";
+        analysis-settings.show();
+    }
+    callback open-analysis-help();
+    open-analysis-help => { analysis-help.show(); }
+    callback save-analysis-settings(AnalysisConfig) -> string;
     callback start-analysis();
+    callback refresh-analysis-chapters();
+    callback pause-analysis(bool);
     callback discard-analysis();
     callback mark-analysis-item(int, bool);
     callback apply-analysis();
@@ -449,12 +489,6 @@ export component ArchiveWindow inherits Window {
                     selected => { root.open-project(selector.current-index); }
                 }
                 ActionButton { icon: "＋"; text: I18n.tr("Новый проект"); clicked => { root.begin-edit(1); } }
-                ActionButton {
-                    icon: "↙";
-                    text: I18n.tr("Импорт проекта…");
-                    enabled: !root.project-transfer-busy;
-                    clicked => { root.import-project(); }
-                }
                 Rectangle { height: 6px; }
                 if root.has-project : VerticalLayout {
                     spacing: 6px;
@@ -581,6 +615,11 @@ export component ArchiveWindow inherits Window {
                         spacing: 8px;
                         ActionButton { text: I18n.tr("Отмена"); clicked => { root.form = 0; root.status = ""; } }
                         ActionButton { text: I18n.tr("Сохранить"); primary: true; clicked => { root.save-draft(); } }
+                        if root.form == 1 : ActionButton {
+                            text: I18n.tr("Импорт проекта…");
+                            enabled: !root.project-transfer-busy;
+                            clicked => { root.import-project(); }
+                        }
                         Rectangle { horizontal-stretch: 1; }
                     }
                 }
@@ -631,6 +670,13 @@ export component ArchiveWindow inherits Window {
                     ui-font-index <=> root.ui-font-index;
                     reading-font-index <=> root.reading-font-index;
                     database-folder <=> root.database-folder;
+                    project-names: root.projects;
+                    active-project: root.project-index;
+                    project-actions-enabled: !root.local-busy && !root.network-busy && !root.project-transfer-busy;
+                    remove-project(index) => { root.remove-project(index); }
+                    map-zoom-min <=> root.map-zoom-min;
+                    map-zoom-max <=> root.map-zoom-max;
+                    save-map-zoom => { root.save-map-zoom(); }
                     export-folder <=> root.export-folder;
                     markdown <=> root.markdown;
                     export-report <=> root.export-report;
@@ -796,6 +842,9 @@ export component ArchiveWindow inherits Window {
                 busy: root.local-busy;
                 prompt-busy: root.map-busy;
                 render-config: root.map-render-config;
+                zoom <=> root.map-zoom;
+                min-zoom: root.map-zoom-min;
+                max-zoom: root.map-zoom-max;
                 outline: root.map-outline;
                 generated: root.map-generated;
                 render-size <=> root.map-render-size;
@@ -817,6 +866,7 @@ export component ArchiveWindow inherits Window {
                 select-map(index) => { root.select-map(index); }
                 rename-map => { root.rename-map(); }
                 archive-map => { root.archive-map(); }
+                delete-map(id) => { root.delete-map(id); }
                 list-cards => { root.list-map-cards(); }
                 place-pin(mode, x, y) => { root.place-map-pin(mode, x, y); }
                 select-pin(key) => { root.select-map-pin(key); }
@@ -841,13 +891,22 @@ export component ArchiveWindow inherits Window {
                 width: root.workspace-width;
                 sources: root.analysis-sources;
                 source-index <=> root.analysis-source-index;
+                chapter-starts: root.analysis-chapter-starts;
+                chapter-ends: root.analysis-chapter-ends;
+                chapter-from <=> root.analysis-chapter-from;
+                chapter-to <=> root.analysis-chapter-to;
+                chapter-list <=> root.analysis-chapter-list;
+                repeat <=> root.analysis-repeat;
+                running: root.analysis-running;
+                paused: root.analysis-paused;
                 title <=> root.analysis-title;
                 text <=> root.analysis-text;
                 model-name: root.local-model-name;
                 api-model: root.analysis-api-model;
                 api-ready: root.map-api-ready;
-                via-api <=> root.analysis-via-api;
-                language <=> root.analysis-language;
+                via-api: root.analysis-via-api;
+                preset: root.analysis-preset;
+                fragment: root.analysis-fragment;
                 busy: root.local-busy;
                 has-draft: root.analysis-has-draft;
                 items: root.analysis-items;
@@ -856,8 +915,11 @@ export component ArchiveWindow inherits Window {
                 status: root.local-status;
                 marked: root.analysis-marked;
                 row-index <=> root.analysis-row-index;
-                configure => { root.settings-tab = root.analysis-via-api ? 5 : 7; root.page = 4; }
+                configure => { root.open-analysis-settings(); }
+                help => { root.open-analysis-help(); }
                 start => { root.start-analysis(); }
+                source-changed => { root.refresh-analysis-chapters(); }
+                pause-job(paused) => { root.pause-analysis(paused); }
                 cancel-job => { root.cancel-local-job(); }
                 toggle-item(index, checked) => { root.mark-analysis-item(index, checked); }
                 apply => { root.apply-analysis(); }
@@ -1265,6 +1327,24 @@ export component ArchiveWindow inherits Window {
             root.graph-colour-slot = -2;
         }
         cancel => { root.graph-colour-slot = -2; }
+    }
+
+    analysis-settings := AnalysisSettings {
+        width: min(560px, root.width - 32px);
+        height: min(460px, root.height - 24px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        config <=> root.analysis-settings-draft;
+        error <=> root.analysis-settings-error;
+        save(values) => { root.save-analysis-settings(values) }
+        configure-engine(via-api) => { root.settings-tab = via-api ? 5 : 7; root.page = 4; }
+    }
+
+    analysis-help := AnalysisHelp {
+        width: min(560px, root.width - 32px);
+        height: min(430px, root.height - 24px);
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
     }
 
     about-popup := AboutDialog {

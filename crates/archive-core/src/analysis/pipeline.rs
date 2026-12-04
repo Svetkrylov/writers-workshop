@@ -10,17 +10,61 @@ use crate::{
     model::{Kind, RelativeOrder, World},
     storage::{catalog_key, MAX_SOURCE_BYTES},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{collections::{BTreeMap, HashMap, HashSet}, ops::RangeInclusive};
 
 pub const MAX_INPUT_BYTES: usize = MAX_SOURCE_BYTES;
-const MAX_FRAGMENT_BYTES: usize = 12 * 1024;
+pub const MAX_FRAGMENT_KIB: u16 = 12;
+const MAX_FRAGMENT_BYTES: usize = MAX_FRAGMENT_KIB as usize * 1024;
 const FULL_FRAGMENT_CONTEXT: u32 = 40 * 1024;
 const SOURCE_KEY: &str = "source";
 const LANGUAGE_RULE: &str = "Write descriptions, labels, and review notes in the language specified by the input field language. If language is source, write them in the language of the target paragraphs. Preserve the original spelling of proper names and copy evidence quotes verbatim in every language.";
 const PLACE_RULE: &str = "A named location that the text explicitly identifies as the setting, origin, or destination of an actual event belongs in cards with kind place. Give it a fact about its stated role and a literal evidence quote, even when the passage provides no description of the place itself.";
 const EVENT_KEY_RULE: &str = "Give each new event its own key, such as event-1. Refer to card keys in participants and relationship endpoints.";
+const REANALYSIS_RULE: &str = "This is a second pass over an existing source. Existing project cards, claims and relationships are prior interpretations; the target paragraphs are the evidence. Return missing details and corrections with exact local evidence, including corrected attribution, certainty, outcomes and chronology. Omit unchanged claims. Put a matching project id in existing_id, and assign each output event its own key. For an existing event, put a material correction or new detail in clarification and cite the words that support it. If interpretations conflict, state the conflict in review_notes.";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisPreset {
+    Quick,
+    #[default]
+    Balanced,
+    Detailed,
+}
+
+impl AnalysisPreset {
+    pub const ALL: [Self; 3] = [Self::Quick, Self::Balanced, Self::Detailed];
+
+    pub fn max_fragment_kib(self, via_api: bool) -> u16 {
+        if via_api && self == Self::Quick {
+            24
+        } else {
+            MAX_FRAGMENT_KIB
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnalysisOptions {
+    pub preset: AnalysisPreset,
+    pub fragment_kib: Option<u16>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnalysisScope {
+    pub paragraphs: Vec<RangeInclusive<u32>>,
+    pub previous_source: Option<String>,
+}
+
+fn fragment_budget(context: u32) -> usize {
+    if context >= FULL_FRAGMENT_CONTEXT {
+        MAX_FRAGMENT_BYTES
+    } else {
+        (context as usize / 5).clamp(480, MAX_FRAGMENT_BYTES)
+    }
+}
 
 #[derive(Deserialize)]
 struct Quote {
@@ -77,6 +121,8 @@ struct Tag {
 #[derive(Deserialize)]
 struct Event {
     key: String,
+    existing_id: Option<String>,
+    clarification: Option<String>,
     title: String,
     summary: String,
     #[serde(default)]
@@ -443,30 +489,80 @@ pub fn analyze_in_language(
     context: u32,
     world: Option<&World>,
     language: AnalysisLanguage,
+    infer: impl FnMut(PromptStage, &str, &Value, &Value, usize, usize) -> Result<Value, String>,
+) -> Result<AnalysisDraft, String> {
+    analyze_with_options(
+        body,
+        prompts,
+        Some(context),
+        world,
+        language,
+        AnalysisOptions::default(),
+        infer,
+    )
+}
+
+pub fn analyze_with_options(
+    body: &str,
+    prompts: &PromptOverrides,
+    local_context: Option<u32>,
+    world: Option<&World>,
+    language: AnalysisLanguage,
+    options: AnalysisOptions,
+    infer: impl FnMut(PromptStage, &str, &Value, &Value, usize, usize) -> Result<Value, String>,
+) -> Result<AnalysisDraft, String> {
+    analyze_scoped(body, prompts, local_context, world, language, options, &AnalysisScope::default(), infer)
+}
+
+pub fn analyze_scoped(
+    body: &str,
+    prompts: &PromptOverrides,
+    local_context: Option<u32>,
+    world: Option<&World>,
+    language: AnalysisLanguage,
+    options: AnalysisOptions,
+    scope: &AnalysisScope,
     mut infer: impl FnMut(PromptStage, &str, &Value, &Value, usize, usize) -> Result<Value, String>,
 ) -> Result<AnalysisDraft, String> {
     if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
         return Err("Введите текст объёмом от одного абзаца до 8 МиБ.".into());
     }
-    let budget = if context >= FULL_FRAGMENT_CONTEXT {
-        MAX_FRAGMENT_BYTES
-    } else {
-        (context as usize / 5).clamp(480, MAX_FRAGMENT_BYTES)
+    let budget = options.fragment_kib.map_or_else(
+        || fragment_budget(local_context.unwrap_or(8192)),
+        |kib| {
+            let limit = options.preset.max_fragment_kib(local_context.is_none());
+            let requested = usize::from(kib.clamp(1, limit)) * 1024;
+            local_context.map_or(requested, |context| requested.min(fragment_budget(context)))
+        },
+    );
+    let revisiting = scope.previous_source.is_some();
+    let review_batch = match (options.preset, revisiting) {
+        (AnalysisPreset::Quick, false) => usize::MAX,
+        (AnalysisPreset::Detailed, _) => 4,
+        _ => 8,
     };
-    let chunks = scenes::split(body, budget);
+    let chunks = scenes::split(body, budget, &scope.paragraphs);
+    if chunks.iter().all(|part| part.passages.is_empty()) {
+        return Err("В выбранных главах нет текста.".into());
+    }
     let chapter_headings = scenes::chapter_headings(body);
     let project = world.map(ProjectContext::new);
-    let compact = context < 8192;
+    let compact = local_context.is_some_and(|context| context < 8192);
     let mut draft = AnalysisDraft::new();
     let mut names = HashMap::<(String, String, Option<u32>), usize>::new();
     let mut links = HashSet::new();
     let mut discarded = 0;
     for (index, part) in chunks.iter().enumerate() {
         let passages = &part.passages;
+        let mut targets = passages.iter().filter(|line| line.mode == "target");
+        let anchor = scope.previous_source.as_deref().zip(targets.next().map(|first| {
+            first.paragraph..=targets.next_back().map_or(first.paragraph, |last| last.paragraph)
+        }));
         let project_cards = project.as_ref().map_or_else(Vec::new, |project| {
             project.select(
                 passages.iter().map(|line| line.text),
-                if compact { 3 } else { 6 },
+                if compact { 3 } else if revisiting { 10 } else { 6 },
+                anchor,
             )
         });
         let mut base = json!({"source_id": SOURCE_KEY, "paragraphs": passages, "language": language.label(),
@@ -504,6 +600,13 @@ pub fn analyze_in_language(
             for rule in checks {
                 instruction.push('\n');
                 instruction.push_str(rule);
+            }
+            if revisiting {
+                instruction.push('\n');
+                instruction.push_str(match stage {
+                    PromptStage::Review => "Check proposed refinements against the exact target paragraphs. Saved claims are prior readings; verify any agreement or conflict against the source.",
+                    _ => REANALYSIS_RULE,
+                });
             }
             infer(
                 stage,
@@ -619,6 +722,9 @@ pub fn analyze_in_language(
                 key
             };
             for claim in claims {
+                if revisiting && already_known_claim(&draft, &project_cards, &key, &claim) {
+                    continue;
+                }
                 if !draft
                     .packet
                     .facts
@@ -664,7 +770,10 @@ pub fn analyze_in_language(
         let mut stage_input = base.clone();
         stage_input["cards"] = json!(references);
         let mut timeline = run(PromptStage::Chronology, &stage_input)?;
-        if let Some((tail, end)) = uncovered_tail(part, &timeline) {
+        if let Some((tail, end)) = (revisiting || options.preset != AnalysisPreset::Quick)
+            .then(|| uncovered_tail(part, &timeline))
+            .flatten()
+        {
             let mut followup = stage_input.clone();
             followup["focus"] = json!("scene_outcome");
             followup["existing_events"] = json!(array(&timeline, "events")
@@ -727,10 +836,10 @@ pub fn analyze_in_language(
                     .properties
                     .insert("Статус сведений".into(), status.label().into());
             }
-            if let Some(speaker) = event.attributed_to.filter(|name| fits(name, 120)) {
+            if let Some(speaker) = event.attributed_to.as_ref().filter(|name| fits(name, 120)) {
                 entry
                     .properties
-                    .insert("Источник сообщения".into(), speaker);
+                    .insert("Источник сообщения".into(), speaker.clone());
             }
             entry.year = event.time.calendar_year.filter(|year| {
                 entry
@@ -759,7 +868,45 @@ pub fn analyze_in_language(
                 .filter(|label| fits(label, 240))
                 .unwrap_or_default();
             let proof = entry.evidence[0].clone();
+            if let Some(prior) = project_cards.iter().find(|saved| {
+                revisiting && saved.record.kind == Kind::Event
+                    && saved.record.source_id == scope.previous_source
+                    && entry.evidence.iter().any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
+                    && catalog_key(&saved.record.title) == catalog_key(&entry.title)
+            }) {
+                register_reference(&mut draft, prior, &proof);
+                let key = prior.key.clone();
+                if let Some(value) = event.clarification.filter(|value| fits(value, 1200)) {
+                    let claim = Claim {
+                        field: "Уточнение события".into(),
+                        value,
+                        status: event.status.unwrap_or(ClaimStatus::Stated),
+                        attributed_to: event.attributed_to.clone().filter(|text| fits(text, 120)),
+                        time: None,
+                        evidence: entry.evidence,
+                    };
+                    if (claim.status != ClaimStatus::Attributed || claim.attributed_to.is_some())
+                        && !already_known_claim(&draft, &project_cards, &key, &claim)
+                    {
+                        let fact_key = format!("fact-{}", draft.packet.facts.len() + 1);
+                        current_facts.push(fact_key.clone());
+                        draft.packet.facts.push(ReviewedFact { key: fact_key, record_key: key.clone(), claim });
+                    }
+                }
+                add_tags(&mut draft.packet.tags, &key, event.tags, passages, world);
+                known.insert(event.key, (key, Kind::Event));
+                continue;
+            }
+            let possible_match = project_cards.iter().copied().find(|saved| {
+                revisiting && saved.record.kind == Kind::Event
+                    && event.existing_id.as_deref() == Some(saved.key.as_str())
+                    && saved.record.source_id == scope.previous_source
+                    && entry.evidence.iter().any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
+            });
             let key = remember(entry, true, &mut draft, &mut names);
+            if let Some(prior) = possible_match {
+                draft.offer_choices(&key, &proof, &[prior]);
+            }
             if event
                 .status
                 .is_none_or(|status| status == ClaimStatus::Stated)
@@ -984,7 +1131,15 @@ pub fn analyze_in_language(
                 "key":tag.key,"kind":"tag","subject":title(&tag.record_key),"name":tag.name,
                 "evidence":review_evidence(std::slice::from_ref(&tag.evidence), passages),
             }))).collect();
-        for batch in candidates.chunks(8) {
+        for batch in candidates.chunks(review_batch) {
+            if review_batch == usize::MAX {
+                for candidate in batch.iter().filter(|candidate| requires_review(candidate)) {
+                    if let Some(key) = candidate["key"].as_str() {
+                        draft.rejected.insert(key.into());
+                    }
+                }
+                continue;
+            }
             let mut input = base.clone();
             input["candidates"] = json!(batch);
             let output = match run(PromptStage::Review, &input) {
@@ -1019,9 +1174,7 @@ pub fn analyze_in_language(
                 let checked = decision_for(&output, key);
                 let decision = checked.and_then(|entry| entry["decision"].as_str());
                 if decision == Some("reject")
-                    || ((candidate["kind"] == "tag"
-                        || candidate["participation_candidate"] == true)
-                        && !verified(candidate, checked, passages))
+                    || (requires_review(candidate) && !verified(candidate, checked, passages))
                 {
                     draft.rejected.insert(key.into());
                 }
@@ -1163,6 +1316,10 @@ fn uncovered_tail(part: &ScenePart<'_>, timeline: &Value) -> Option<(u32, u32)> 
                 .any(|proof| (tail..=last.paragraph).contains(&proof.paragraph))
         });
     (!covered).then_some((tail, last.paragraph))
+}
+
+fn requires_review(candidate: &Value) -> bool {
+    candidate["kind"] == "tag" || candidate["participation_candidate"] == true
 }
 
 fn quotes<'a>(item: &'a Value, passages: &'a [Passage<'_>]) -> impl Iterator<Item = Excerpt> + 'a {
@@ -1342,6 +1499,19 @@ fn register_reference(draft: &mut AnalysisDraft, entry: &ProjectCard<'_>, proof:
             .references
             .push(project_reference(entry, &entry.key, proof));
     }
+}
+
+fn already_known_claim(draft: &AnalysisDraft, cards: &[&ProjectCard<'_>], key: &str, claim: &Claim) -> bool {
+    let same = |old: &Claim| {
+        catalog_key(&old.field) == catalog_key(&claim.field)
+            && catalog_key(&old.value) == catalog_key(&claim.value)
+            && old.status == claim.status
+            && old.attributed_to.as_deref().map(catalog_key) == claim.attributed_to.as_deref().map(catalog_key)
+            && old.time.as_deref().map(catalog_key) == claim.time.as_deref().map(catalog_key)
+    };
+    draft.packet.facts.iter().any(|fact| fact.record_key == key && same(&fact.claim))
+        || cards.iter().find(|card| card.key == key)
+            .is_some_and(|card| card.record.facts.iter().any(|fact| same(&fact.claim)))
 }
 
 fn project_reference(entry: &ProjectCard<'_>, key: &str, proof: &Excerpt) -> ReviewedReference {
@@ -1540,7 +1710,7 @@ fn schema(stage: PromptStage) -> Value {
                 &[],
             );
             let event = object(
-                json!({"key":string,"title":string,"summary":string,"participants":list(string.clone(), 8),
+                json!({"key":string,"existing_id":nullable,"clarification":nullable,"title":string,"summary":string,"participants":list(string.clone(), 8),
                 "time":time,"status":status,"attributed_to":nullable,"evidence":evidence,"tags":tags}),
                 &["key", "title", "summary", "time", "evidence"],
             );
@@ -1586,6 +1756,74 @@ fn schema(stage: PromptStage) -> Value {
 mod tests {
     use super::*;
     use crate::model::{Project, Record, Relation, Timing};
+
+    #[test]
+    fn revisits_the_selected_chapter_and_appends_corrections_to_the_same_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = crate::storage::Archive::new(temp.path().to_owned()).unwrap();
+        let project = archive.create("Liren".into(), String::new(), false).unwrap();
+        let body = "Глава первая. Ворота\nМира ждала у ворот.\n\nГлава вторая. Весть\nМира Вейл сообщила, что гонец, возможно, исчез.\nОна узнала о гонце от Тарена.";
+        let proof = json!({"paragraph":4,"quote":"Мира Вейл сообщила, что гонец, возможно, исчез."});
+        let old: ReviewedAnalysis = serde_json::from_value(json!({
+            "records":[
+                {"key":"mira","kind":"character","title":"Мира Вейл","summary":"","subcategory":"Герои","evidence":[proof]},
+                {"key":"event","kind":"event","title":"Весть о гонце","summary":"Гонец исчез.","subcategory":"Вести","evidence":[proof]}
+            ],
+            "facts":[{"key":"old","record_key":"mira","claim":{
+                "field":"Весть","value":"Гонец исчез","status":"stated","evidence":[proof]
+            }}],
+            "relations":[]
+        })).unwrap();
+        let source = archive.apply_reviewed_analysis(&project.id, "Том".into(), body.into(), old).unwrap();
+        let world = archive.world(&project.id).unwrap();
+        let mut reviewed = false;
+        let draft = analyze_scoped(
+            body, &PromptOverrides::default(), None, Some(&world), AnalysisLanguage::Russian,
+            AnalysisOptions { preset: AnalysisPreset::Quick, ..AnalysisOptions::default() },
+            &AnalysisScope { paragraphs: vec![3..=5], previous_source: Some(source.source_id.clone()) },
+            |stage, prompt, data, _, _, _| {
+                assert!(prompt.contains(if stage == PromptStage::Review { "proposed refinements" } else { "second pass" }));
+                assert!(data["paragraphs"].as_array().unwrap().iter().all(|line| line["paragraph"].as_u64().unwrap() >= 3));
+                let context = data["project_cards"].as_array().unwrap().iter().find(|row| row["title"] == "Мира Вейл").unwrap();
+                assert_eq!(context["properties"][0]["status"], "stated");
+                let proof = json!({"source_id":"source","paragraph":4,"quote":proof["quote"]});
+                match stage {
+                    PromptStage::Catalog => Ok(json!({"cards":[{
+                        "key":"mira","existing_id":context["id"],"kind":"character","title":"Мира Вейл","aliases":[],
+                        "facts":[
+                            {"field":"Весть","value":"Гонец исчез","status":"stated","evidence":[proof]},
+                            {"field":"Весть","value":"Гонец исчез","status":"attributed","attributed_to":"Мира Вейл","evidence":[proof]}
+                        ]
+                    }]})),
+                    PromptStage::Chronology => Ok(json!({"events":[{
+                        "key":"news","title":"Весть о гонце","summary":"Прозвучала версия об исчезновении гонца.",
+                        "clarification":"Исчезновение гонца было версией.","status":"uncertain","time":{},"evidence":[proof]
+                    }],"relations":[]})),
+                    PromptStage::Review => {
+                        reviewed = true;
+                        assert_eq!(data["candidates"][0]["status"], "attributed");
+                        Ok(json!({"decisions":[
+                            {"key":"fact-1","decision":"accept","evidence":[proof]},
+                            {"key":"fact-2","decision":"accept","evidence":[proof]}
+                        ]}))
+                    }
+                }
+            },
+        ).unwrap();
+        assert!(reviewed);
+        assert!(draft.packet.records.is_empty());
+        assert_eq!(draft.packet.facts.len(), 2);
+        let selected = draft.selected(&HashSet::from(["fact-1".into(), "fact-2".into()])).unwrap();
+        let applied = archive.append_reviewed_analysis_to_source(
+            &project.id, &source.source_id, body.into(), selected,
+        ).unwrap();
+        assert_eq!(applied.source_id, source.source_id);
+        let updated = archive.world(&project.id).unwrap();
+        assert_eq!(updated.sources.len(), 1);
+        assert_eq!(updated.records.len(), 2);
+        assert_eq!(updated.records.iter().map(|record| record.facts.len()).sum::<usize>(), 3);
+        assert!(updated.records.iter().flat_map(|record| &record.facts).all(|fact| fact.claim.evidence[0].paragraph == 4));
+    }
 
     #[test]
     fn verifies_quotes_and_requires_selected_link_endpoints() {
@@ -1644,7 +1882,7 @@ mod tests {
     #[test]
     fn keeps_original_paragraph_numbers_when_splitting_text() {
         let body = format!("{}\n\nКороткая заметка.", "Картограф ".repeat(120));
-        let segments = scenes::split(&body, 480);
+        let segments = scenes::split(&body, 480, &[]);
         assert!(segments.len() > 2);
         assert_eq!(
             segments.last().unwrap().passages.last().unwrap().paragraph,
@@ -1691,6 +1929,110 @@ mod tests {
             )
             .unwrap();
             assert_eq!(catalog_parts, expected_parts);
+        }
+    }
+
+    #[test]
+    fn honors_manual_fragment_size_within_local_context() {
+        let body = "Картограф ".repeat(85);
+        for (local_context, fragment_kib, expected_parts) in
+            [(None, 1, 2), (None, 2, 1), (Some(4096), 2, 2)]
+        {
+            let mut catalog_parts = 0;
+            analyze_with_options(
+                &body,
+                &PromptOverrides::default(),
+                local_context,
+                None,
+                AnalysisLanguage::Source,
+                AnalysisOptions {
+                    preset: AnalysisPreset::Quick,
+                    fragment_kib: Some(fragment_kib),
+                },
+                |stage, _, input, _, _, total| match stage {
+                    PromptStage::Catalog => {
+                        assert_eq!(total, expected_parts);
+                        let target_bytes: usize = input["paragraphs"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|passage| passage["mode"] == "target")
+                            .map(|passage| passage["text"].as_str().unwrap().len())
+                            .sum();
+                        assert!(target_bytes <= usize::from(fragment_kib) * 1024);
+                        catalog_parts += 1;
+                        Ok(json!({"cards":[]}))
+                    }
+                    PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
+                    PromptStage::Review => panic!("quick preset called model review"),
+                },
+            )
+            .unwrap();
+            assert_eq!(catalog_parts, expected_parts);
+        }
+    }
+
+    #[test]
+    fn allows_larger_fragments_only_for_quick_api_analysis() {
+        let body = "Картограф ".repeat(800);
+        for (context, preset, parts) in [
+            (None, AnalysisPreset::Quick, 1),
+            (None, AnalysisPreset::Balanced, 2),
+            (Some(65536), AnalysisPreset::Quick, 2),
+        ] {
+            let mut observed = 0;
+            analyze_with_options(
+                &body,
+                &PromptOverrides::default(),
+                context,
+                None,
+                AnalysisLanguage::Source,
+                AnalysisOptions { preset, fragment_kib: Some(24) },
+                |stage, _, _, _, _, _| match stage {
+                    PromptStage::Catalog => {
+                        observed += 1;
+                        Ok(json!({"cards":[]}))
+                    }
+                    PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
+                    PromptStage::Review => unreachable!(),
+                },
+            ).unwrap();
+            assert_eq!(observed, parts);
+        }
+    }
+
+    #[test]
+    fn presets_control_the_number_and_size_of_review_requests() {
+        let body = "Iona is a courier in Lanmere.";
+        for (preset, expected_batches) in [
+            (AnalysisPreset::Quick, vec![]),
+            (AnalysisPreset::Balanced, vec![6]),
+            (AnalysisPreset::Detailed, vec![4, 2]),
+        ] {
+            let mut batches = Vec::new();
+            analyze_with_options(
+                body,
+                &PromptOverrides::default(),
+                None,
+                None,
+                AnalysisLanguage::English,
+                AnalysisOptions { preset, ..AnalysisOptions::default() },
+                |stage, _, input, _, _, _| match stage {
+                    PromptStage::Catalog => {
+                        let facts: Vec<_> = (1..=5).map(|id| json!({
+                            "field": format!("Field {id}"), "value":"Courier", "status":"stated",
+                            "evidence":[{"source_id":"source","paragraph":1,"quote":body}]
+                        })).collect();
+                        Ok(json!({"cards":[{"kind":"character","title":"Iona","aliases":[],"facts":facts}]}))
+                    }
+                    PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
+                    PromptStage::Review => {
+                        batches.push(input["candidates"].as_array().unwrap().len());
+                        Ok(json!({"decisions":[],"unresolved":[]}))
+                    }
+                },
+            ).unwrap();
+            assert_eq!(batches, expected_batches, "{preset:?}");
         }
     }
 

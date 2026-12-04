@@ -123,6 +123,14 @@ impl Archive {
         Ok(())
     }
 
+    pub fn remove_map(&self, project: &str, map: &str) -> Result<()> {
+        let db = self.connection(project)?;
+        if db.execute("DELETE FROM world_maps WHERE id=?1", [map])? != 1 {
+            return Err(invalid("Карта не найдена."));
+        }
+        Ok(())
+    }
+
     pub fn map_markers(&self, project: &str, map: &str) -> Result<Vec<MapMarker>> {
         let db = self.connection(project)?;
         let mut query = db.prepare(

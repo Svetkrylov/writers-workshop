@@ -5,10 +5,10 @@ use crate::{
     map_prompt::{MapContext, MapPrompt},
     map_renderer::{self, RenderInput, Rendered},
     model_assets,
-    settings::Result,
+    settings::{AnalysisPreferences, Result},
     view,
     writing_workflow::WritingRevision,
-    AnalysisItem, App, ArchiveWindow, LocalAdvice, LocalConfig, MapGeneratorOption,
+    AnalysisConfig, AnalysisFragments, AnalysisItem, App, ArchiveWindow, LocalAdvice, LocalConfig, MapGeneratorOption,
     MapRenderConfig,
 };
 use slint::{ComponentHandle, Model, TimerMode};
@@ -23,7 +23,8 @@ use std::{
 };
 use writer_archive_core::{
     analysis::{
-        pipeline::{AnalysisDraft, MAX_INPUT_BYTES},
+        chapters,
+        pipeline::{AnalysisDraft, AnalysisPreset, AnalysisScope, MAX_INPUT_BYTES},
         AnalysisLanguage, Excerpt,
     },
     model::{RelativeOrder, World},
@@ -33,6 +34,7 @@ pub struct PendingAnalysis {
     project: String,
     title: String,
     body: String,
+    source_id: Option<String>,
     draft: AnalysisDraft,
     marked: HashSet<String>,
 }
@@ -40,6 +42,8 @@ pub struct PendingAnalysis {
 struct AnalysisInput {
     title: String,
     body: String,
+    source_id: Option<String>,
+    scope: AnalysisScope,
     language: AnalysisLanguage,
     via_api: bool,
 }
@@ -49,6 +53,7 @@ pub struct LocalJob {
     control: Arc<JobControl>,
     map_project: Option<String>,
     map_assets: bool,
+    analysis: bool,
     measurement: Option<Measurement>,
 }
 
@@ -491,6 +496,7 @@ impl App {
     pub fn cancel_local_job(&self, window: &ArchiveWindow) {
         if let Some(job) = &self.local_job {
             job.control.cancel();
+            window.set_analysis_paused(false);
             window.set_local_status("Отмена задачи…".into());
             if window.get_map_busy() {
                 window.set_map_status("Отмена задачи карты…".into());
@@ -499,6 +505,18 @@ impl App {
                 window.set_map_assets_status("Отмена загрузки или проверки…".into());
             }
         }
+    }
+
+    pub fn pause_analysis(&self, window: &ArchiveWindow, paused: bool) -> Result<()> {
+        let job = self.local_job.as_ref().filter(|job| job.analysis).ok_or("Нет выполняющегося анализа.")?;
+        job.control.set_paused(paused)?;
+        window.set_analysis_paused(paused);
+        window.set_local_status(if paused {
+            "Пауза после текущего запроса."
+        } else {
+            "Продолжаем анализ…"
+        }.into());
+        Ok(())
     }
 
     pub fn refresh_analysis_sources(&self, window: &ArchiveWindow) {
@@ -521,6 +539,10 @@ impl App {
                 .ok_or("Источник не найден.")?;
             window.set_analysis_source_index(index as i32 + 1);
         }
+        self.refresh_analysis_chapters(window)?;
+        if window.get_page() != 5 && !window.get_analysis_running() {
+            window.set_local_status("".into());
+        }
         window.set_form(0);
         window.set_page(5);
         Ok(())
@@ -528,9 +550,96 @@ impl App {
 
     pub fn reset_analysis_form(&self, window: &ArchiveWindow) {
         window.set_analysis_source_index(0);
+        self.clear_analysis_chapters(window);
         window.set_analysis_title("".into());
         window.set_analysis_text("".into());
         self.show_analysis_draft(window);
+    }
+
+    fn clear_analysis_chapters(&self, window: &ArchiveWindow) {
+        window.set_analysis_chapter_from(0);
+        window.set_analysis_chapter_to(0);
+        window.set_analysis_chapter_list("".into());
+        window.set_analysis_chapter_starts(view::strings(std::iter::empty::<String>()));
+        window.set_analysis_chapter_ends(view::strings(std::iter::empty::<String>()));
+        window.set_analysis_repeat(false);
+    }
+
+    pub fn refresh_analysis_chapters(&self, window: &ArchiveWindow) -> Result<()> {
+        self.clear_analysis_chapters(window);
+        let index = window.get_analysis_source_index();
+        if index <= 0 {
+            return Ok(());
+        }
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        let info = world.sources.get(index as usize - 1).ok_or("Источник не найден.")?;
+        let source = self.archive.source(&world.project.id, &info.id)?;
+        let chapters = chapters::find(&source.body);
+        if !chapters.is_empty() {
+            window.set_analysis_chapter_starts(view::strings(
+                std::iter::once(crate::i18n::text("Весь источник"))
+                    .chain(std::iter::once(crate::i18n::text("Список глав")))
+                    .chain(chapters.iter().map(|chapter| chapter.title.clone())),
+            ));
+            window.set_analysis_chapter_ends(view::strings(
+                std::iter::once(crate::i18n::text("Только выбранная глава")).chain(chapters.into_iter().map(|chapter| chapter.title)),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn show_analysis_fragments(&self, window: &ArchiveWindow) {
+        let fields = |sizes: [Option<u16>; 3]| {
+            let [quick, balanced, detailed] =
+                sizes.map(|size| size.map(|kib| kib.to_string()).unwrap_or_default().into());
+            AnalysisFragments { quick, balanced, detailed }
+        };
+        window.set_analysis_local_fragments(fields(self.preferences.analysis.local_fragments));
+        window.set_analysis_api_fragments(fields(self.preferences.analysis.api_fragments));
+    }
+
+    fn analysis_fragment_sizes(via_api: bool, fields: AnalysisFragments) -> Result<[Option<u16>; 3]> {
+        let mut sizes = [None; 3];
+        for (index, (value, preset)) in [fields.quick, fields.balanced, fields.detailed]
+            .into_iter().zip(AnalysisPreset::ALL).enumerate()
+        {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let limit = preset.max_fragment_kib(via_api);
+            let name = ["Быстрый", "Сбалансированный", "Подробный"][index];
+            sizes[index] = Some(value.parse::<u16>()
+                .ok()
+                .filter(|value| (1..=limit).contains(value))
+                .ok_or_else(|| {
+                    let error = if limit == 24 {
+                        "Укажите размер фрагмента от 1 до 24 КиБ или оставьте поле пустым."
+                    } else {
+                        "Укажите размер фрагмента от 1 до 12 КиБ или оставьте поле пустым."
+                    };
+                    format!("{} · {}", crate::i18n::text(name), crate::i18n::text(error))
+                })?);
+        }
+        Ok(sizes)
+    }
+
+    pub fn save_analysis_settings(&mut self, window: &ArchiveWindow, config: AnalysisConfig) -> Result<()> {
+        let mut preferences = self.preferences.clone();
+        preferences.analysis.local_fragments = Self::analysis_fragment_sizes(false, config.local)?;
+        preferences.analysis.api_fragments = Self::analysis_fragment_sizes(true, config.remote)?;
+        preferences.analysis.via_api = config.via_api;
+        preferences.analysis.language = config.language.clamp(0, 2);
+        preferences.analysis.preset = AnalysisPreferences::preset_at(config.preset);
+        if preferences.analysis != self.preferences.analysis {
+            self.store.save(&preferences)?;
+            self.preferences = preferences;
+        }
+        self.show_analysis_fragments(window);
+        window.set_analysis_via_api(self.preferences.analysis.via_api);
+        window.set_analysis_language(self.preferences.analysis.language);
+        window.set_analysis_preset(AnalysisPreferences::preset_index(self.preferences.analysis.preset) as i32);
+        Ok(())
     }
 
     pub fn start_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
@@ -539,13 +648,13 @@ impl App {
             return Err("Сохраните текущий черновик или начните новый разбор.".into());
         }
         let index = window.get_analysis_source_index();
-        let (title, body) = if index > 0 {
+        let (title, body, source_id) = if index > 0 {
             let source = world
                 .sources
                 .get(index as usize - 1)
                 .ok_or("Источник не найден.")?;
             let source = self.archive.source(&world.project.id, &source.id)?;
-            (source.info.title, source.body)
+            (source.info.title, source.body, Some(source.info.id))
         } else {
             let title = window.get_analysis_title().trim().to_owned();
             let title = if title.is_empty() {
@@ -553,8 +662,29 @@ impl App {
             } else {
                 title
             };
-            (title, window.get_analysis_text().to_string())
+            (title, window.get_analysis_text().to_string(), None)
         };
+        let mut scope = AnalysisScope::default();
+        let first = window.get_analysis_chapter_from();
+        if first > 0 && source_id.is_some() {
+            let chapters = chapters::find(&body);
+            if first == 1 {
+                scope.paragraphs = chapters::select(&chapters, &window.get_analysis_chapter_list())?;
+            } else {
+                let last = window.get_analysis_chapter_to();
+                let first = first as usize - 2;
+                let last = if last <= 0 { first } else { last as usize - 1 };
+                if last < first {
+                    return Err("Конечная глава должна идти после начальной или совпадать с ней.".into());
+                }
+                let begin = chapters.get(first).ok_or("Начальная глава не найдена.")?;
+                let end = chapters.get(last).ok_or("Конечная глава не найдена.")?;
+                scope.paragraphs.push(*begin.paragraphs.start()..=*end.paragraphs.end());
+            }
+        }
+        if window.get_analysis_repeat() {
+            scope.previous_source = source_id.clone();
+        }
         let language = match window.get_analysis_language() {
             1 => AnalysisLanguage::Russian,
             2 => AnalysisLanguage::English,
@@ -565,6 +695,8 @@ impl App {
             AnalysisInput {
                 title,
                 body,
+                source_id,
+                scope,
                 language,
                 via_api: window.get_analysis_via_api(),
             },
@@ -594,12 +726,15 @@ impl App {
                 AnalysisInput {
                     title: title.clone(),
                     body: body.clone(),
+                    source_id: None,
+                    scope: AnalysisScope::default(),
                     language,
                     via_api,
                 },
             )?;
         }
         window.set_analysis_source_index(0);
+        self.clear_analysis_chapters(window);
         window.set_analysis_via_api(via_api);
         window.set_analysis_language(if english { 2 } else { 1 });
         window.set_analysis_title(title.into());
@@ -613,6 +748,8 @@ impl App {
         let AnalysisInput {
             title,
             body,
+            source_id,
+            scope,
             language,
             via_api,
         } = input;
@@ -646,19 +783,27 @@ impl App {
         for stage in writer_archive_core::analysis::PromptStage::ALL {
             prompts.set(stage, &crate::localized_prompt(&self.preferences, stage))?;
         }
+        let options = self.preferences.analysis.options(window.get_analysis_preset(), via_api);
+        if self.preferences.analysis.preset != options.preset {
+            let mut preferences = self.preferences.clone();
+            preferences.analysis.preset = options.preset;
+            self.store.save(&preferences)?;
+            self.preferences = preferences;
+        }
         let folder = self.data_folder().to_owned();
         self.spawn_local(
             window,
             Operation::Analysis,
-            if via_api {
+            if scope.previous_source.is_some() {
+                "Подготовка повторного анализа по картотеке…"
+            } else if via_api {
                 "Подготовка анализа через API…"
             } else {
                 "Подготовка локального анализа…"
             },
             move |control, progress| {
-                let context = period.filter_context(
-                    writer_archive_core::storage::Archive::new(folder)?.world(&project)?,
-                );
+                let context = writer_archive_core::storage::Archive::new(folder)?.world(&project)?;
+                let context = if scope.previous_source.is_some() { context } else { period.filter_context(context) };
                 let draft = match api {
                     Some((url, model, max_tokens)) => connections::analyze(
                         url,
@@ -668,6 +813,8 @@ impl App {
                             prompts: &prompts,
                             world: Some(&context),
                             language,
+                            options,
+                            scope: &scope,
                             max_tokens,
                         },
                         control,
@@ -679,6 +826,8 @@ impl App {
                         &prompts,
                         Some(&context),
                         language,
+                        options,
+                        &scope,
                         control,
                         progress,
                     )?,
@@ -687,6 +836,7 @@ impl App {
                     project,
                     title,
                     body,
+                    source_id,
                     draft,
                     marked: HashSet::new(),
                 })))
@@ -758,12 +908,15 @@ impl App {
             .map(|entry| entry.key.to_string())
             .collect();
         let reviewed = draft.draft.selected(&keys)?;
-        let applied = self.archive.append_reviewed_analysis(
-            &world.project.id,
-            draft.title.clone(),
-            draft.body.clone(),
-            reviewed,
-        )?;
+        let applied = if let Some(source_id) = &draft.source_id {
+            self.archive.append_reviewed_analysis_to_source(
+                &world.project.id, source_id, draft.body.clone(), reviewed,
+            )?
+        } else {
+            self.archive.append_reviewed_analysis(
+                &world.project.id, draft.title.clone(), draft.body.clone(), reviewed,
+            )?
+        };
         self.local_drafts.remove(&world.project.id);
         self.reload(window)?;
         self.refresh_analysis_sources(window);
@@ -805,14 +958,18 @@ impl App {
                     .map_err(|error| error.to_string());
                 let _ = sender.send(Update::Done(result));
             })?;
+        let analysis = matches!(operation, Operation::Analysis);
         self.local_job = Some(LocalJob {
             receiver,
             control,
             map_project: None,
             map_assets: false,
+            analysis,
             measurement,
         });
         window.set_local_busy(true);
+        window.set_analysis_running(analysis);
+        window.set_analysis_paused(false);
         window.set_local_status(status.into());
         Ok(())
     }
@@ -833,13 +990,17 @@ impl App {
                     if map_assets {
                         window.set_map_assets_status(message.as_str().into());
                     }
-                    window.set_local_status(message.into());
+                    if !window.get_analysis_paused() && job.control.check().is_ok() {
+                        window.set_local_status(message.into());
+                    }
                 }
                 Ok(Update::Done(result)) => {
                     let measurement = job.measurement.take();
                     let cancelled = job.control.check().is_err();
                     self.local_job = None;
                     window.set_local_busy(false);
+                    window.set_analysis_running(false);
+                    window.set_analysis_paused(false);
                     window.set_map_busy(false);
                     window.set_map_assets_busy(false);
                     let result = result
@@ -874,6 +1035,8 @@ impl App {
                         .complete(job.measurement.take(), DiagnosticOutcome::Interrupted);
                     self.local_job = None;
                     window.set_local_busy(false);
+                    window.set_analysis_running(false);
+                    window.set_analysis_paused(false);
                     window.set_map_busy(false);
                     window.set_map_assets_busy(false);
                     if map_job {

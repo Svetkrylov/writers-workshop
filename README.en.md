@@ -21,15 +21,21 @@ A desktop workspace for writers. Draft manuscripts, keep notes, and organize the
 - **Catalog.** Keep track of characters, locations, organizations, and other world details. Create custom card types, subcategories, and tags, then add facts, quotations, and images.
 - **Timeline, relationships, and maps.** Record dates and relative event order, explore relationships in a graph, and link cards to map markers.
 - **Sources.** Import TXT, Markdown, DOCX, EPUB, and FB2 for reading and analysis.
-- **Project transfer.** Export a `.writerproj` archive and open it on another computer using **Import project…**.
+- **Project transfer.** Export a `.writerproj` archive. On the other computer, open **New project** and click **Import project…**.
 
 ## Offline work and text analysis
 
+Remove a project from the list under **Settings → Storage → Database**. Its database stays in the `.deleted-projects` folder inside storage. Use the mouse wheel to zoom maps and drag to pan. Set the zoom range under **Settings → Maps → Map viewer**.
+
 Editing, browsing, searching, and saving projects work offline. To analyze text, connect an existing `llama-server` and a GGUF model or download compatible files under **Settings → Language models → Local model**. Open **Analysis**, select a source or paste an excerpt, then check the proposed records, facts, and relationships against their quotations before saving.
+
+In **Analysis**, open **Settings** to choose the engine, language, preset, and fragment size. The exclamation-mark button opens help. Sizes range from 1 to 12 KiB of UTF-8 text, or up to 24 KiB for **Quick** with an external API. Leave a field blank for Auto. The local engine also accounts for the available context. **Quick** extracts records and a timeline in two requests per fragment. **Balanced** and **Detailed** check for missed scene endings and review suggestions in batches of up to eight and four, respectively. To save suggested tags and inferred participation links, choose a preset with model review. The app checks quotations in every preset.
+
+For sources with chapter headings, you can analyze an individual chapter, a range, or a list such as `1, 3–5`. **Reanalyze with project records** compares quotations from the selected chapters with saved records, facts, and relationships. Refinements appear in the draft, and saved suggestions cite paragraphs in the original source. **Pause** stops new requests after the current one, and **Resume** continues in the same session.
 
 When you run analysis through an OpenAI-compatible API, the app sends the selected text and relevant project information to your configured server. API keys and passwords are stored in the operating system's credential store.
 
-Under **Settings → Language models → External API**, you can set the generation limit per analysis request. Leave the field blank to use 8,192 tokens for a loopback address and 3,072 for a remote server.
+Under **Settings → Language models → External API**, you can set the generation limit per analysis request. Auto uses 8,192 tokens for loopback addresses and 3,072 for remote servers. For fragments over 12 KiB, the remote limit rises to 6,144 tokens.
 
 ## Build from source
 

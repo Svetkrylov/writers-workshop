@@ -167,6 +167,33 @@ impl Archive {
         open(&path, false)
     }
 
+    pub fn remove_project(&self, id: &str) -> Result<PathBuf> {
+        let path = self.path(id)?;
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(invalid("Проект не найден."));
+        }
+        let root = self.root.canonicalize()?;
+        let deleted = root.join(".deleted-projects");
+        fs::create_dir_all(&deleted)?;
+        let deleted = deleted.canonicalize()?;
+        if deleted.parent() != Some(root.as_path()) {
+            return Err(invalid("Папка удалённых проектов должна находиться внутри хранилища."));
+        }
+        // SQLite finishes the WAL before switching journal mode. Moving just the
+        // database is safe once SQLite has verified that no other writer holds it.
+        let db = self.connection(id)?;
+        let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err(invalid("Закройте проект в других окнах и повторите удаление."));
+        }
+        db.close().map_err(|(_, error)| error)?;
+        let slot = tempfile::Builder::new().prefix("project-").tempdir_in(deleted)?;
+        let target = slot.path().join(path.file_name().unwrap());
+        fs::rename(&path, &target)?;
+        let _ = slot.keep();
+        Ok(target)
+    }
+
     pub fn world(&self, id: &str) -> Result<World> {
         let mut db = self.connection(id)?;
         let tx = db.transaction()?;
@@ -417,7 +444,7 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, title, body, reviewed, false)
+        self.store_analysis(project_id, title, body, reviewed, false, None)
     }
 
     pub fn append_reviewed_analysis(
@@ -427,7 +454,17 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, title, body, reviewed, true)
+        self.store_analysis(project_id, title, body, reviewed, true, None)
+    }
+
+    pub fn append_reviewed_analysis_to_source(
+        &self,
+        project_id: &str,
+        source_id: &str,
+        body: String,
+        reviewed: ReviewedAnalysis,
+    ) -> Result<AppliedAnalysis> {
+        self.store_analysis(project_id, String::new(), body, reviewed, true, Some(source_id))
     }
 
     fn store_analysis(
@@ -437,6 +474,7 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
         append: bool,
+        source_id: Option<&str>,
     ) -> Result<AppliedAnalysis> {
         if reviewed.records.is_empty()
             && reviewed.facts.is_empty()
@@ -454,7 +492,15 @@ impl Archive {
             .filter(|line| !line.trim().is_empty())
             .map(str::trim)
             .collect();
-        let source = write_source(&tx, title, body.clone())?;
+        let source = if let Some(id) = source_id {
+            tx.query_row(
+                "SELECT id,title,paragraph_count FROM sources WHERE id=?1 AND body=?2",
+                params![id, body],
+                read_source_info,
+            ).optional()?.ok_or_else(|| invalid("Источник изменился или удалён. Запустите анализ источника заново."))?
+        } else {
+            write_source(&tx, title, body.clone())?
+        };
         let already_applied: bool = tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM records WHERE source_id=?1)",
             [&source.id],
@@ -1403,6 +1449,22 @@ fn seed(tx: &Transaction<'_>, translate: &impl Fn(&str) -> String) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_a_project_keeps_a_reopenable_database_outside_the_project_list() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let archive = Archive::new(temp.path().to_path_buf())?;
+        let project = archive.create("Удаляемый проект".into(), String::new(), false)?;
+        let other = archive.create("Оставшийся проект".into(), String::new(), false)?;
+        let source = archive.import_source(&project.id, "Источник".into(), "Сохранённый текст.".into())?;
+        let deleted = archive.remove_project(&project.id)?;
+        assert_eq!(archive.projects()?[0].id, other.id);
+        assert_eq!(archive.projects()?.len(), 1);
+        assert!(archive.world(&project.id).is_err());
+        let backup = Archive::new(deleted.parent().unwrap().to_path_buf())?;
+        assert_eq!(backup.source(&project.id, &source.id)?.body, "Сохранённый текст.");
+        Ok(())
+    }
     use crate::analysis::{Claim, ReviewedFact, ReviewedReference};
 
     #[test]

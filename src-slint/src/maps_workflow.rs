@@ -307,6 +307,15 @@ impl App {
         self.list_maps(window)
     }
 
+    pub fn delete_current_map(&mut self, window: &ArchiveWindow, key: &str) -> Result<()> {
+        let map = self.maps.selected.as_ref().filter(|map| map.id == key).ok_or("Карта не найдена.")?;
+        self.archive.remove_map(project(self.world.as_ref())?, &map.id)?;
+        self.maps.selected = None;
+        self.list_maps(window)?;
+        window.set_map_status("Карта удалена.".into());
+        Ok(())
+    }
+
     pub fn list_map_cards(&mut self, window: &ArchiveWindow) -> Result<()> {
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
         let query = catalog_key(&window.get_map_search());

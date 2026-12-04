@@ -11,14 +11,14 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 use writer_archive_core::{
     analysis::{
-        pipeline::{self, AnalysisDraft},
+        pipeline::{self, AnalysisDraft, AnalysisOptions, AnalysisScope},
         AnalysisLanguage, PromptOverrides,
     },
     model::World,
@@ -92,6 +92,8 @@ mod windows_budget;
 pub struct JobControl {
     stopped: AtomicBool,
     child: Mutex<Option<Child>>,
+    paused: Mutex<bool>,
+    resumed: Condvar,
 }
 
 impl JobControl {
@@ -103,12 +105,34 @@ impl JobControl {
     }
 
     pub fn cancel(&self) {
-        self.stopped.store(true, Ordering::Release);
+        {
+            let _guard = self.paused.lock();
+            self.stopped.store(true, Ordering::Release);
+            self.resumed.notify_all();
+        }
         if let Ok(mut child) = self.child.lock() {
             if let Some(child) = child.as_mut() {
                 let _ = child.kill();
             }
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let mut state = self.paused.lock().map_err(|_| "Не удалось изменить состояние анализа.")?;
+        self.check()?;
+        *state = paused;
+        if !paused {
+            self.resumed.notify_all();
+        }
+        Ok(())
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        let state = self.paused.lock().map_err(|_| "Не удалось проверить состояние анализа.")?;
+        let _state = self.resumed.wait_while(state, |paused| {
+            *paused && !self.stopped.load(Ordering::Acquire)
+        }).map_err(|_| "Не удалось возобновить анализ.")?;
+        self.check()
     }
 
     fn start(&self, command: &mut Command) -> Result<()> {
@@ -721,9 +745,12 @@ pub fn analyze(
     prompts: &PromptOverrides,
     world: Option<&World>,
     language: AnalysisLanguage,
+    options: AnalysisOptions,
+    scope: &AnalysisScope,
     control: &JobControl,
     mut progress: impl FnMut(String),
 ) -> Result<AnalysisDraft> {
+    control.checkpoint()?;
     progress("Загрузка модели в llama.cpp…".into());
     let server = Server::open(profile, control)?;
     if server.context < profile.context {
@@ -732,13 +759,16 @@ pub fn analyze(
             server.context
         ));
     }
-    let draft = pipeline::analyze_in_language(
+    let draft = pipeline::analyze_scoped(
         body,
         prompts,
-        server.context,
+        Some(server.context),
         world,
         language,
+        options,
+        scope,
         |stage, prompt, data, schema, index, total| {
+            control.checkpoint().map_err(|error| error.to_string())?;
             let stage_name = crate::i18n::text(stage.title());
             progress(format!("Фрагмент {index} из {total} · {stage_name}"));
             server
@@ -746,13 +776,37 @@ pub fn analyze(
                 .map_err(|error| format!("{stage_name} · фрагмент {index} из {total}. {error}"))
         },
     )?;
-    control.check()?;
+    control.checkpoint()?;
     Ok(draft)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pausing_waits_at_a_checkpoint_and_cancel_wakes_it() {
+        for cancel in [false, true] {
+            let control = JobControl::default();
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            control.set_paused(true).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    started_tx.send(()).unwrap();
+                    done_tx.send(control.checkpoint().is_ok()).unwrap();
+                });
+                started_rx.recv().unwrap();
+                assert!(matches!(done_rx.recv_timeout(Duration::from_millis(25)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+                if cancel {
+                    control.cancel();
+                } else {
+                    control.set_paused(false).unwrap();
+                }
+                assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), !cancel);
+            });
+        }
+    }
 
     #[test]
     fn applies_balanced_defaults_and_leaves_threads_for_foreground_tasks() {
@@ -879,6 +933,8 @@ mod tests {
             &PromptOverrides::default(),
             None,
             AnalysisLanguage::Source,
+            AnalysisOptions::default(),
+            &AnalysisScope::default(),
             &control,
             |_| {},
         )?;
@@ -924,6 +980,8 @@ mod tests {
             &PromptOverrides::default(),
             None,
             AnalysisLanguage::Source,
+            AnalysisOptions::default(),
+            &AnalysisScope::default(),
             &JobControl::default(),
             |message| eprintln!("{message}"),
         )?;

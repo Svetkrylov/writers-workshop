@@ -7,6 +7,52 @@ use std::{io::BufWriter, time::Duration};
 
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
+fn project_management_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("appdata");
+    let archive = Archive::new(data.join("projects"))?;
+    let removed = archive.create("Удаляемый том".into(), String::new(), false)?;
+    let retained = archive.create("Другой том".into(), String::new(), false)?;
+    let (window, app) = open_window(data, &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(25), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let index = app.borrow().projects.iter().position(|project| project.id == removed.id).unwrap() as i32;
+                window.invoke_open_project(index);
+                window.invoke_begin_edit(1);
+                assert_eq!(window.get_form(), 1);
+                snapshot(&window, "new-project.png")?;
+                window.set_form(0);
+                window.set_page(4);
+                window.set_settings_tab(3);
+                snapshot(&window, "project-storage.png")?;
+                window.invoke_remove_project(index);
+                assert_eq!(app.borrow().world.as_ref().unwrap().project.id, retained.id);
+                assert_eq!(window.get_projects().row_count(), 1);
+                assert_eq!(archive.projects()?[0].id, retained.id);
+                window.set_settings_tab(16);
+                window.set_map_zoom_min(1);
+                window.set_map_zoom_max(20_000);
+                window.invoke_save_map_zoom();
+                let saved = app.borrow().store.load()?;
+                assert_eq!((saved.map_zoom.minimum, saved.map_zoom.maximum), (1, 20_000));
+                snapshot(&window, "map-view-settings.png")?;
+                Ok(())
+            };
+            output.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
 fn opens_about_and_reads_notices_from_main_sidebar() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let (window, _) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
@@ -1745,7 +1791,66 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     );
     window.set_analysis_title("Проверка анализа".into());
     window.set_analysis_text("Мира Вейл живёт в Лирене.".into());
+    assert_eq!(window.get_analysis_preset(), 1);
+    assert!(window.get_analysis_fragment().is_empty());
+    window.set_analysis_preset(2);
+    assert!(!window.invoke_save_analysis_settings(AnalysisConfig {
+        preset: 2,
+        local: AnalysisFragments { detailed: "13".into(), ..Default::default() },
+        ..Default::default()
+    }).is_empty());
+    assert!(!window.get_local_busy());
+    assert!(window.get_analysis_fragment().is_empty());
+    let local = AnalysisFragments { detailed: "2".into(), ..Default::default() };
+    assert!(window.invoke_save_analysis_settings(AnalysisConfig {
+        preset: 2,
+        local: local.clone(),
+        remote: AnalysisFragments { quick: "24".into(), ..Default::default() },
+        ..Default::default()
+    }).is_empty());
     snapshot(window, "local-analysis.png")?;
+    window.set_analysis_via_api(true);
+    window.set_analysis_preset(0);
+    assert_eq!(window.get_analysis_fragment(), "24");
+    window.window().set_size(slint::LogicalSize::new(880.0, 640.0));
+    window.invoke_open_analysis_settings();
+    assert!(window.get_analysis_settings_open());
+    snapshot(window, "analysis-settings.png")?;
+    drag(window, &[(60.0, 50.0)]);
+    assert!(!window.get_analysis_settings_open());
+    window.invoke_open_analysis_help();
+    assert!(window.get_analysis_help_open());
+    snapshot(window, "analysis-help.png")?;
+    drag(window, &[(60.0, 50.0)]);
+    assert!(!window.get_analysis_help_open());
+    snapshot(window, "api-analysis.png")?;
+    window.set_analysis_via_api(false);
+    window.set_analysis_preset(2);
+    assert_eq!(window.get_analysis_fragment(), "2");
+    let novel = root.join("Тестовый том.txt");
+    fs::write(&novel, "Глава первая. Дом\nМира ждала.\n\nГлава вторая. Сад\nМира вышла в сад.")?;
+    app.borrow_mut().import_document(&novel, window)?;
+    let source_id = app.borrow().world.as_ref().unwrap().sources.iter()
+        .find(|source| source.title == "Тестовый том.txt").unwrap().id.clone();
+    window.invoke_open_analysis(source_id.into());
+    assert_eq!(window.get_analysis_chapter_starts().row_count(), 4);
+    assert_eq!(window.get_analysis_chapter_starts().row_data(3).unwrap(), "Глава вторая. Сад");
+    window.set_analysis_chapter_from(1);
+    window.set_analysis_chapter_list("9".into());
+    assert!(app.borrow_mut().start_analysis(window).is_err());
+    window.set_analysis_chapter_from(3);
+    window.set_analysis_chapter_to(1);
+    assert!(app.borrow_mut().start_analysis(window).is_err());
+    window.set_analysis_chapter_to(2);
+    window.set_analysis_repeat(true);
+    snapshot(window, "repeat-analysis.png")?;
+    app.borrow_mut().start_analysis(window)?;
+    let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert_eq!(fresh.get_analysis_preset(), 2);
+    assert_eq!(fresh.get_analysis_fragment(), "2");
+    fresh.set_analysis_via_api(true);
+    fresh.set_analysis_preset(0);
+    assert_eq!(fresh.get_analysis_fragment(), "24");
     Ok(())
 }
 

@@ -1,0 +1,151 @@
+import { ComboBox } from "controls.slint";
+import { LineEdit } from "inputs.slint";
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { ActionButton, Caption, SectionTitle, Surface } from "style.slint";
+
+export struct AnalysisFragments {
+    quick: string,
+    balanced: string,
+    detailed: string,
+}
+
+export struct AnalysisConfig {
+    via-api: bool,
+    language: int,
+    preset: int,
+    local: AnalysisFragments,
+    remote: AnalysisFragments,
+}
+
+export component AnalysisSettings inherits PopupWindow {
+    in-out property <AnalysisConfig> config;
+    in-out property <string> error;
+    callback save(AnalysisConfig) -> string;
+    callback configure-engine(bool);
+
+    private property <AnalysisFragments> sizes: root.config.via-api ? root.config.remote : root.config.local;
+    private property <bool> large: root.config.via-api && root.config.preset == 0;
+    private property <string> size: root.config.preset == 0 ? root.sizes.quick
+        : root.config.preset == 2 ? root.sizes.detailed : root.sizes.balanced;
+
+    close-policy: close-on-click-outside;
+    forward-focus: cancel-button;
+
+    function set-size(value: string) {
+        let next = {
+            quick: root.config.preset == 0 ? value : root.sizes.quick,
+            balanced: root.config.preset == 1 ? value : root.sizes.balanced,
+            detailed: root.config.preset == 2 ? value : root.sizes.detailed,
+        };
+        if root.config.via-api { root.config.remote = next; }
+        else { root.config.local = next; }
+    }
+
+    Surface {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 9px;
+            SectionTitle { text: I18n.tr("Настройки анализа"); }
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 9px;
+                    Caption { text: I18n.tr("Движок анализа"); }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        backend := ComboBox {
+                            model: [I18n.tr("Локальная модель"), I18n.tr("Внешний API")];
+                            current-index: root.config.via-api ? 1 : 0;
+                            selected => { root.config.via-api = backend.current-index == 1; }
+                        }
+                        ActionButton {
+                            text: root.config.via-api ? I18n.tr("Настроить API") : I18n.tr("Настроить модель");
+                            clicked => { root.close(); root.configure-engine(root.config.via-api); }
+                        }
+                    }
+                    Caption { text: I18n.tr("Язык текста"); }
+                    language := ComboBox {
+                        model: [I18n.tr("Как в исходном тексте"), I18n.tr("Русский"), "English"];
+                        current-index: root.config.language;
+                        selected => { root.config.language = language.current-index; }
+                    }
+                    Caption { text: I18n.tr("Пресет анализа"); }
+                    preset := ComboBox {
+                        model: [I18n.tr("Быстрый"), I18n.tr("Сбалансированный"), I18n.tr("Подробный")];
+                        current-index: root.config.preset;
+                        selected => { root.config.preset = preset.current-index; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Caption { text: I18n.tr(root.large ? "Фрагмент, 1–24 КиБ" : "Фрагмент, 1–12 КиБ"); vertical-alignment: center; }
+                        LineEdit {
+                            preferred-width: 76px;
+                            text: root.size;
+                            placeholder-text: I18n.tr("Авто");
+                            accessible-label: I18n.tr("Фрагмент");
+                            edited(value) => { root.set-size(value); }
+                        }
+                        ActionButton {
+                            compact: true;
+                            text: I18n.tr("Рекомендуемый размер") + " · " + (root.large ? "24" : "12");
+                            clicked => { root.set-size(root.large ? "24" : "12"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+            if root.error != "" : Caption { text: root.error; }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                cancel-button := ActionButton {
+                    text: I18n.tr("Отмена");
+                    clicked => { root.close(); }
+                }
+                ActionButton {
+                    text: I18n.tr("Сохранить");
+                    primary: true;
+                    clicked => {
+                        root.error = root.save(root.config);
+                        if root.error == "" { root.close(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AnalysisHelp inherits PopupWindow {
+    close-policy: close-on-click-outside;
+    forward-focus: close-button;
+
+    Surface {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+            SectionTitle { text: I18n.tr("Как работает анализ"); }
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    Caption { text: I18n.tr("Выберите источник или вставьте текст. Для источника с заголовками можно выбрать главу, диапазон или список, например 1, 3–5."); }
+                    Caption { text: I18n.tr("Повторный анализ сопоставляет цитаты с картотекой. Уточнения появятся в черновике, где можно выбрать, что сохранить."); }
+                    Caption { text: I18n.tr("Быстрый подходит для первого разбора текста. Сбалансированный проверяет финалы сцен и сверяет предложения группами до восьми. Подробный сверяет их группами до четырёх и подходит для сложных сцен."); }
+                    Caption { text: I18n.tr("Пауза останавливает запуск новых запросов после текущего. Возобновить анализ можно в том же сеансе."); }
+                    Caption { text: I18n.tr("Внешний API получает текст и относящиеся к нему карточки и связи проекта. Перед сохранением проверьте предложения по цитатам."); }
+                }
+            }
+            HorizontalLayout {
+                Rectangle { horizontal-stretch: 1; }
+                close-button := ActionButton { text: I18n.tr("Закрыть"); clicked => { root.close(); } }
+            }
+        }
+    }
+}

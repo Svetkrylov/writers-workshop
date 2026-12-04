@@ -1,0 +1,190 @@
+use std::ops::RangeInclusive;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chapter {
+    pub number: u32,
+    pub title: String,
+    pub paragraphs: RangeInclusive<u32>,
+}
+
+pub fn find(body: &str) -> Vec<Chapter> {
+    let paragraphs: Vec<_> = body
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let mut headings: Vec<_> = paragraphs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| Some(((index + 1) as u32, number(line)?, *line)))
+        .collect();
+
+    // Imported EPUBs can contain a contiguous list of headings followed by the book itself.
+    let contents = headings
+        .windows(2)
+        .take_while(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 > pair[0].1)
+        .count()
+        + 1;
+    if contents >= 2
+        && contents < headings.len()
+        && headings[contents..]
+            .iter()
+            .take(2)
+            .any(|later| later.1 == headings[0].1)
+    {
+        headings.drain(..contents);
+    }
+
+    headings
+        .iter()
+        .enumerate()
+        .map(|(index, &(start, number, title))| {
+            let next = headings
+                .get(index + 1)
+                .map_or(paragraphs.len() as u32 + 1, |entry| entry.0);
+            let end = (start..next - 1)
+                .find(|&p| {
+                    let heading = paragraphs[p as usize]
+                        .trim_matches(['#', '*', '_', ' '])
+                        .to_lowercase();
+                    matches!(heading.as_str(), "эпилог" | "epilogue")
+                })
+                .unwrap_or(next - 1);
+            Chapter {
+                number,
+                title: title.trim_matches(['#', '*', '_', ' ']).into(),
+                paragraphs: start..=end,
+            }
+        })
+        .collect()
+}
+
+pub fn select(chapters: &[Chapter], input: &str) -> Result<Vec<RangeInclusive<u32>>, String> {
+    let locate = |value: &str| {
+        let number = value
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "Укажите номера и диапазоны глав через запятую, например 1, 3–5.")?;
+        let mut matches = chapters
+            .iter()
+            .enumerate()
+            .filter(|(_, chapter)| chapter.number == number);
+        let index = matches
+            .next()
+            .ok_or("Один из номеров глав не найден в источнике.")?
+            .0;
+        if matches.next().is_some() {
+            return Err("Номер главы повторяется. Выберите главу или диапазон из списка.");
+        }
+        Ok(index)
+    };
+    input
+        .split(',')
+        .map(|part| {
+            let (first, last) = part.split_once(['-', '–', '—']).unwrap_or((part, part));
+            let first = locate(first)?;
+            let last = locate(last)?;
+            if last < first {
+                return Err(
+                    "Конечная глава должна идти после начальной или совпадать с ней.".into(),
+                );
+            }
+            Ok(*chapters[first].paragraphs.start()..=*chapters[last].paragraphs.end())
+        })
+        .collect()
+}
+
+fn number(line: &str) -> Option<u32> {
+    let heading = line
+        .trim_matches(['#', '*', '_', ' '])
+        .to_lowercase()
+        .replace('ё', "е");
+    let rest = heading
+        .strip_prefix("глава ")
+        .or_else(|| heading.strip_prefix("chapter "))?
+        .trim_start();
+    let boundary = rest
+        .find(['.', ':', '-', '—', '–', '·'])
+        .unwrap_or(rest.len());
+    let label = rest[..boundary].trim();
+    label
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0)
+        .or_else(|| ordinal(label))
+}
+
+fn ordinal(label: &str) -> Option<u32> {
+    const FIRST: [&str; 19] = [
+        "первая",
+        "вторая",
+        "третья",
+        "четвертая",
+        "пятая",
+        "шестая",
+        "седьмая",
+        "восьмая",
+        "девятая",
+        "десятая",
+        "одиннадцатая",
+        "двенадцатая",
+        "тринадцатая",
+        "четырнадцатая",
+        "пятнадцатая",
+        "шестнадцатая",
+        "семнадцатая",
+        "восемнадцатая",
+        "девятнадцатая",
+    ];
+    const TENS: [(&str, &str); 8] = [
+        ("двадцать", "двадцатая"),
+        ("тридцать", "тридцатая"),
+        ("сорок", "сороковая"),
+        ("пятьдесят", "пятидесятая"),
+        ("шестьдесят", "шестидесятая"),
+        ("семьдесят", "семидесятая"),
+        ("восемьдесят", "восьмидесятая"),
+        ("девяносто", "девяностая"),
+    ];
+    if let Some(index) = FIRST.iter().position(|word| *word == label) {
+        return Some(index as u32 + 1);
+    }
+    TENS.iter()
+        .enumerate()
+        .find_map(|(index, &(cardinal, ordinal))| {
+            let tens = 20 + 10 * index as u32;
+            if label == ordinal {
+                return Some(tens);
+            }
+            let unit = label.strip_prefix(cardinal)?.strip_prefix(' ')?;
+            FIRST[..9]
+                .iter()
+                .position(|word| *word == unit)
+                .map(|pos| tens + pos as u32 + 1)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_epub_contents_and_preserves_original_paragraph_numbers() {
+        let text = "Оглавление\nГлава первая. Дом\nГлава вторая. Сад\nНазвание книги\n\nГлава первая. Дом\nСцена.\n\n# Глава вторая. Сад\nНовая сцена.\nЭпилог\nФинал.";
+        let chapters = find(text);
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].paragraphs, 5..=6);
+        assert_eq!(chapters[1].paragraphs, 7..=8);
+        assert_eq!(chapters[1].number, 2);
+        assert_eq!(number("Глава двадцать четвёртая. Крыша"), Some(24));
+        assert_eq!(number("### Chapter 12: North"), Some(12));
+    }
+
+    #[test]
+    fn selects_numbers_and_ranges_without_selecting_intervening_chapters() {
+        let chapters = find("Глава 1\nДом\nГлава 2\nРека\nГлава 3\nСад\nГлава 4\nБашня");
+        assert_eq!(select(&chapters, "1, 3–4").unwrap(), vec![1..=2, 5..=8]);
+        assert!(select(&chapters, "4–2").is_err());
+        assert!(select(&chapters, "7").is_err());
+    }
+}

@@ -8,6 +8,7 @@ import { WritingOptions, WritingPrompt, WritingSettings } from "writing.slint";
 import { MapGeneratorOption, MapRenderConfig, MapRenderSettings } from "map_render.slint";
 import { DiagnosticsSettings, UserGuide } from "help.slint";
 import { ColourInput } from "colour_picker.slint";
+import { RemovalDialog } from "removal_dialog.slint";
 
 export struct ColourField { title: string, hex: string, swatch: color }
 
@@ -83,6 +84,23 @@ component SettingsGroup inherits VerticalLayout {
 }
 
 export component SettingsView inherits HorizontalLayout {
+    in property <[string]> project-names;
+    in property <int> active-project;
+    in property <bool> project-actions-enabled;
+    in-out property <int> map-zoom-min;
+    in-out property <int> map-zoom-max;
+    private property <int> removal-index: -1;
+    private property <string> removal-name;
+    callback remove-project(int);
+    callback save-map-zoom();
+    project-removal := RemovalDialog {
+        x: max(0px, (root.width - self.width) / 2);
+        y: max(0px, (root.height - self.height) / 2);
+        title: I18n.tr("Удалить проект?");
+        subject: root.removal-name;
+        detail: I18n.tr("Проект исчезнет из списка. Его база останется в папке .deleted-projects внутри хранилища.");
+        confirm => { root.remove-project(root.removal-index); }
+    }
     in-out property <int> tab;
     in property <[string]> interface-languages;
     in property <int> interface-language-index;
@@ -194,8 +212,8 @@ export component SettingsView inherits HorizontalLayout {
                 SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10; active <=> root.tab; links: [
                     { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") }, { page: 4, label: I18n.tr("Синхронизация") },
                 ]; }
-                SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12; active <=> root.tab; links: [
-                    { page: 9, label: I18n.tr("Генератор карт") }, { page: 12, label: I18n.tr("Движок карт") },
+                SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12 || root.tab == 16; active <=> root.tab; links: [
+                    { page: 16, label: I18n.tr("Просмотр карт") }, { page: 9, label: I18n.tr("Генератор карт") }, { page: 12, label: I18n.tr("Движок карт") },
                 ]; }
                 SettingsGroup { heading: I18n.tr("Языковые модели"); current: root.tab == 5 || root.tab == 6 || root.tab == 7; active <=> root.tab; links: [
                     { page: 7, label: I18n.tr("Локальная модель") }, { page: 5, label: I18n.tr("Внешний API") }, { page: 6, label: I18n.tr("Промпты анализа") },
@@ -210,7 +228,7 @@ export component SettingsView inherits HorizontalLayout {
         }
     }
 
-    if root.tab == 15 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
+    if root.tab == 15 || root.tab == 16 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
         horizontal-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         content-width: self.visible-width;
@@ -356,6 +374,50 @@ export component SettingsView inherits HorizontalLayout {
             ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(false); } }
         }
         ActionButton { text: I18n.tr("Применить папку проектов"); primary: true; clicked => { root.save-storage(false); } }
+        if root.project-names.length > 0 : VerticalLayout {
+            spacing: 8px;
+            SectionTitle { text: I18n.tr("Управление проектами"); }
+            HorizontalLayout {
+                spacing: 8px;
+                project-choice := ComboBox {
+                    model: root.project-names;
+                    current-index: root.active-project;
+                    accessible-label: I18n.tr("Проект для удаления");
+                    preferred-width: 290px;
+                }
+                ActionButton {
+                    text: I18n.tr("Удалить проект…");
+                    enabled: root.project-actions-enabled && project-choice.current-index >= 0
+                        && project-choice.current-index < root.project-names.length;
+                    clicked => {
+                        root.removal-index = project-choice.current-index;
+                        root.removal-name = root.project-names[root.removal-index];
+                        project-removal.show();
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+
+    if root.tab == 16 : VerticalLayout {
+        spacing: 9px;
+        alignment: start;
+        SectionTitle { text: I18n.tr("Масштаб карты"); }
+        Caption { text: I18n.tr("Масштаб считается относительно размера карты при открытии."); }
+        HorizontalLayout {
+            spacing: 9px;
+            Caption { text: I18n.tr("Минимум, %"); vertical-alignment: center; width: 110px; }
+            SpinBox { preferred-width: 150px; minimum: 1; maximum: 100; step-size: 5; value <=> root.map-zoom-min; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 9px;
+            Caption { text: I18n.tr("Максимум, %"); vertical-alignment: center; width: 110px; }
+            SpinBox { preferred-width: 150px; minimum: 100; maximum: 20000; step-size: 100; value <=> root.map-zoom-max; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        ActionButton { text: I18n.tr("Сохранить"); primary: true; clicked => { root.save-map-zoom(); } }
     }
 
     if root.tab == 10 : VerticalLayout {
@@ -424,7 +486,7 @@ export component SettingsView inherits HorizontalLayout {
         Caption { text: I18n.tr("Лимит генерации на запрос анализа, токены"); }
         LineEdit {
             text <=> root.api-max-tokens;
-            placeholder-text: I18n.tr("Авто · 8 192 для localhost, 3 072 для других серверов");
+            placeholder-text: I18n.tr("Авто");
         }
         Caption { text: I18n.tr("Ключ API"); }
         LineEdit { text <=> root.api-secret; input-type: password; placeholder-text: I18n.tr("Пустое поле использует сохранённый ключ"); }

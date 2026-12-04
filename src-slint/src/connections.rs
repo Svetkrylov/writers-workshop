@@ -5,13 +5,14 @@ use std::{io::Read, num::NonZeroU32, time::Duration};
 use url::{Host, Url};
 use writer_archive_core::{
     analysis::{
-        pipeline::{self, AnalysisDraft},
+        pipeline::{self, AnalysisDraft, AnalysisOptions, AnalysisPreset, AnalysisScope, MAX_FRAGMENT_KIB},
         AnalysisLanguage, PromptOverrides,
     },
     model::World,
 };
 
 const REMOTE_ANALYSIS_MAX_TOKENS: u32 = 3072;
+const LONG_FRAGMENT_ANALYSIS_MAX_TOKENS: u32 = 6144;
 const LOOPBACK_ANALYSIS_MAX_TOKENS: u32 = 8192;
 
 #[derive(Clone, Copy)]
@@ -246,6 +247,8 @@ pub struct AnalysisRequest<'a> {
     pub prompts: &'a PromptOverrides,
     pub world: Option<&'a World>,
     pub language: AnalysisLanguage,
+    pub options: AnalysisOptions,
+    pub scope: &'a AnalysisScope,
     pub max_tokens: Option<NonZeroU32>,
 }
 
@@ -275,21 +278,28 @@ fn analyze_with_client(
     control: &JobControl,
     mut progress: impl FnMut(String),
 ) -> Result<AnalysisDraft> {
-    control.check()?;
+    control.checkpoint()?;
     let max_tokens = request.max_tokens.map(NonZeroU32::get).unwrap_or_else(|| {
         if is_loopback(&client.url) {
             LOOPBACK_ANALYSIS_MAX_TOKENS
+        } else if request.options.preset == AnalysisPreset::Quick
+            && request.options.fragment_kib.is_some_and(|size| size > MAX_FRAGMENT_KIB)
+        {
+            LONG_FRAGMENT_ANALYSIS_MAX_TOKENS
         } else {
             REMOTE_ANALYSIS_MAX_TOKENS
         }
     });
-    let draft = pipeline::analyze_in_language(
+    let draft = pipeline::analyze_scoped(
         request.body,
         request.prompts,
-        8192,
+        None,
         request.world,
         request.language,
+        request.options,
+        request.scope,
         |stage, prompt, data, schema, index, total| {
+            control.checkpoint().map_err(|error| error.to_string())?;
             let stage_name = crate::i18n::text(stage.title());
             progress(format!("Фрагмент {index} из {total} · {stage_name}"));
             let run = || -> Result<Value> {
@@ -321,7 +331,7 @@ fn analyze_with_client(
             run().map_err(|error| format!("{stage_name} · фрагмент {index} из {total}. {error}"))
         },
     )?;
-    control.check()?;
+    control.checkpoint()?;
     Ok(draft)
 }
 
@@ -496,6 +506,8 @@ mod tests {
                     prompts: &prompts,
                     world: None,
                     language: AnalysisLanguage::Source,
+                    options: AnalysisOptions::default(),
+                    scope: &AnalysisScope::default(),
                     max_tokens,
                 },
                 &JobControl::default(),
@@ -613,6 +625,8 @@ mod tests {
                     prompts: &prompts,
                     world: None,
                     language,
+                    options: AnalysisOptions::default(),
+                    scope: &AnalysisScope::default(),
                     max_tokens: None,
                 },
                 &control,
@@ -628,6 +642,170 @@ mod tests {
             assert!(records.iter().all(|entry| !entry.evidence.is_empty() && entry.evidence.iter().all(|excerpt| body.contains(&excerpt.quote))));
             eprintln!("{person} · {place} · {} records · {} facts", records.len(), draft.packet.facts.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "compares six configurations on a synthetic scene using BAI_API_KEY"]
+    fn compares_analysis_presets_through_bai() -> Result<()> {
+        use std::time::Instant;
+        use writer_archive_core::{
+            analysis::ClaimStatus,
+            model::Kind,
+        };
+
+        const BODY: &str = concat!(
+            "At dawn in Northbridge, the archivist Iona Reed handed a sealed map to the courier Perrin Vale. ",
+            "Perrin promised to reach Alder Gate by sunset. Iona stayed in Northbridge.\n\n",
+            "The courtyard smelled of rain and timber. Three roof tiles lay beside the well, where rainwater ",
+            "had collected in a shallow bowl. A shutter rattled each time the wind came across the empty yard. ",
+            "Old chalk marks were nearly gone from the wall. The stone under the covered stairs remained dry.\n\n",
+            "Perrin found the bridge flooded and spent the night at Lantern Inn. The sealed map stayed in his pack. ",
+            "Perrin said he suspected that Iona had sold the original map. He admitted that he had no evidence.\n\n",
+            "Throughout the night, rain tapped on the inn's roof. The candles burned low and wax cooled in uneven ",
+            "ridges along an iron tray. A draft slipped between the boards by the door. By morning the floor near ",
+            "the entrance was strewn with pale specks of sawdust. The sky had cleared but the gutters still dripped.\n\n",
+            "The next morning Perrin reached Alder Gate and delivered the sealed map. The gate clerk stamped the ",
+            "receipt after opening the packet. On the receipt, the clerk recorded Lantern Inn as Perrin's overnight stop. ",
+            "Perrin's promise to arrive by sunset had gone unfulfilled."
+        );
+        assert!((1025..=1700).contains(&BODY.len()));
+        let secret = std::env::var("BAI_API_KEY").map_err(|_| "BAI_API_KEY is missing")?;
+        let url = endpoint("https://api.b.ai/v1")?;
+        let prompts = PromptOverrides::default();
+        let results = thread::scope(|scope| {
+            [
+                AnalysisPreset::Quick,
+                AnalysisPreset::Balanced,
+                AnalysisPreset::Detailed,
+            ]
+            .map(|preset| {
+                let (secret, url, prompts) = (&secret, url.clone(), &prompts);
+                scope.spawn(move || {
+                    let client = ChatClient::new(url);
+                    [1, 2].map(|size| {
+                        let mut requests = 0;
+                        let started = Instant::now();
+                        let result = analyze_with_client(
+                            &client,
+                            "qwen3.8-flash",
+                            secret,
+                            AnalysisRequest {
+                                body: BODY,
+                                prompts,
+                                world: None,
+                                language: AnalysisLanguage::English,
+                                options: AnalysisOptions {
+                                    preset,
+                                    fragment_kib: Some(size),
+                                },
+                                scope: &AnalysisScope::default(),
+                                max_tokens: None,
+                            },
+                            &JobControl::default(),
+                            |_| requests += 1,
+                        );
+                        (
+                            preset,
+                            size,
+                            requests,
+                            started.elapsed(),
+                            result.map_err(|error| error.to_string()),
+                        )
+                    })
+                })
+            })
+            .map(|job| job.join().expect("benchmark worker"))
+        });
+        let mut failed = 0;
+        for (preset, size, requests, duration, result) in results.into_iter().flatten() {
+            let draft = match result {
+                Ok(draft) => draft,
+                Err(error) => {
+                    eprintln!(
+                        "{preset:?} {size} KiB · {requests} requests · {duration:.1?} · {error}"
+                    );
+                    failed += 1;
+                    continue;
+                }
+            };
+            let kept = |key: &str| !draft.rejected.contains(key);
+            let card = |kind, name| {
+                draft
+                    .packet
+                    .records
+                    .iter()
+                    .any(|entry| kept(&entry.key) && entry.kind == kind && entry.title == name)
+            };
+            let event = |predicate: fn(&str) -> bool| {
+                draft.packet.records.iter().any(|entry| {
+                    kept(&entry.key)
+                        && entry.kind == Kind::Event
+                        && predicate(&format!("{} {}", entry.title, entry.summary).to_lowercase())
+                })
+            };
+            let sale = |value: &str| {
+                let value = value.to_lowercase();
+                (value.contains("sold") || value.contains("sale")) && value.contains("map")
+            };
+            let checks = [
+                ("Iona", card(Kind::Character, "Iona Reed")),
+                ("Perrin", card(Kind::Character, "Perrin Vale")),
+                ("Northbridge", card(Kind::Place, "Northbridge")),
+                ("Alder Gate", card(Kind::Place, "Alder Gate")),
+                ("Lantern Inn", card(Kind::Place, "Lantern Inn")),
+                (
+                    "overnight",
+                    event(|s| {
+                        s.contains("inn")
+                            && ["night", "stay", "stop"]
+                                .iter()
+                                .any(|word| s.contains(word))
+                    }),
+                ),
+                (
+                    "delivery",
+                    event(|s| {
+                        s.contains("map") && s.contains("deliver") && s.contains("alder gate")
+                    }),
+                ),
+                (
+                    "attribution",
+                    draft.packet.facts.iter().any(|fact| {
+                        kept(&fact.key)
+                            && sale(&fact.claim.value)
+                            && fact.claim.status == ClaimStatus::Attributed
+                            && fact.claim.attributed_to.as_deref() == Some("Perrin Vale")
+                    }),
+                ),
+            ];
+            let false_sale = draft.packet.facts.iter().any(|fact| {
+                kept(&fact.key)
+                    && sale(&fact.claim.value)
+                    && fact.claim.status == ClaimStatus::Stated
+            });
+            let missed: Vec<_> = checks
+                .iter()
+                .filter_map(|(name, found)| (!found).then_some(*name))
+                .collect();
+            let matched = checks.len() - missed.len();
+            let review_errors = draft
+                .notes
+                .iter()
+                .filter(|note| {
+                    note.starts_with("Проверка фрагмента")
+                        || note.starts_with("Не удалось перепроверить исправления модели")
+                })
+                .count();
+            for entry in &draft.packet.records {
+                assert!(entry
+                    .evidence
+                    .iter()
+                    .all(|quote| BODY.contains(&quote.quote)));
+            }
+            eprintln!("{preset:?} {size} KiB · {requests} requests · {duration:.1?} · {matched}/{} · missed {missed:?} · false sale {false_sale} · review errors {review_errors}", checks.len());
+        }
+        assert_eq!(failed, 0, "cloud configurations failed");
         Ok(())
     }
 
