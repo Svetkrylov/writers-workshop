@@ -1,0 +1,167 @@
+import { ScrollView } from "scroll.slint";
+import { CheckBox, LineEdit } from "inputs.slint";
+import { ComboBox } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export struct TagChoice { name: string, assigned: bool }
+
+export component CardTags inherits VerticalLayout {
+    in property <[TagChoice]> tags;
+    in-out property <string> new-tag;
+    callback toggle-tag(int, bool);
+    callback create-tag();
+
+    spacing: 6px;
+    Caption { text: I18n.tr("Теги проекта"); }
+    if root.tags.length > 0 : Surface {
+        height: min(root.tags.length * 31px + 12px, 135px);
+        ScrollView {
+            VerticalLayout {
+                padding: 6px;
+                spacing: 3px;
+                for tag[index] in root.tags : row-label := HorizontalLayout {
+                    spacing: 5px;
+                    property <string> label: tag.name.starts-with("#") ? tag.name : "#" + tag.name;
+                    CheckBox {
+                        accessible-label: row-label.label;
+                        checked: tag.assigned;
+                        toggled => { root.toggle-tag(index, self.checked); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        Text { text: row-label.label; color: Style.tag-ink; font-size: Style.text-size * 1px; vertical-alignment: center; overflow: elide; }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.toggle-tag(index, !tag.assigned); } }
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            text <=> root.new-tag;
+            placeholder-text: I18n.tr("Название нового тега");
+            horizontal-stretch: 1;
+            accepted => { if root.new-tag != "" { root.create-tag(); } }
+        }
+        ActionButton {
+            text: I18n.tr("Создать и присвоить");
+            enabled: root.new-tag != "";
+            clicked => { root.create-tag(); }
+        }
+    }
+}
+
+export component CatalogManager inherits VerticalLayout {
+    in property <[string]> kinds;
+    in property <[string]> base-kinds;
+    in property <[string]> subcategories;
+    in property <[string]> tags;
+    in-out property <int> kind-index;
+    in-out property <int> base-index;
+    in-out property <string> new-type-name;
+    in-out property <string> subcategory-name;
+    in-out property <string> tag-name;
+    callback change-kind();
+    callback create-record-type();
+    callback create-subcategory();
+    callback create-tag();
+    callback back();
+
+    spacing: Style.spacing * 1px;
+    HorizontalLayout {
+        spacing: 8px;
+        vertical-stretch: 0;
+        SectionTitle { text: I18n.tr("Типы, подкатегории и теги"); vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton { text: I18n.tr("В каталог"); clicked => { root.back(); } }
+    }
+    HorizontalLayout {
+        spacing: Style.spacing * 1px;
+        Surface {
+            min-width: 280px;
+            preferred-width: 360px;
+            horizontal-stretch: 1;
+            ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    padding: Style.spacing * 1px;
+                    spacing: 8px;
+                    SectionTitle { text: I18n.tr("Новый тип записи"); }
+                    LineEdit {
+                        text <=> root.new-type-name;
+                        placeholder-text: I18n.tr("Название, например Артефакт");
+                        accepted => { if root.new-type-name != "" { root.create-record-type(); } }
+                    }
+                    Caption { text: I18n.tr("Основа задаёт цвет и доступность полей даты."); }
+                    ComboBox { model: root.base-kinds; current-index <=> root.base-index; }
+                    ActionButton {
+                        text: I18n.tr("Создать тип");
+                        enabled: root.new-type-name != "";
+                        clicked => { root.create-record-type(); }
+                    }
+                    Rectangle { height: 6px; }
+                    SectionTitle { text: I18n.tr("Подкатегории"); }
+                    Caption { text: I18n.tr("Тип записей"); }
+                    ComboBox {
+                        model: root.kinds;
+                        current-index <=> root.kind-index;
+                        selected => { root.change-kind(); }
+                    }
+                    LineEdit {
+                        text <=> root.subcategory-name;
+                        placeholder-text: I18n.tr("Например, Главные герои");
+                        accepted => { if root.subcategory-name != "" { root.create-subcategory(); } }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Создать подкатегорию");
+                        enabled: root.subcategory-name != "";
+                        clicked => { root.create-subcategory(); }
+                    }
+                    if root.subcategories.length == 0 : Caption { text: I18n.tr("У этого типа ещё нет подкатегорий."); }
+                    for name in root.subcategories : Text {
+                        text: name; color: Style.ink; font-size: Style.text-size * 1px;
+                        wrap: word-wrap; vertical-stretch: 0;
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+            }
+        }
+        Surface {
+            min-width: 220px;
+            preferred-width: 300px;
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: Style.spacing * 1px;
+                spacing: 8px;
+                SectionTitle { text: I18n.tr("Теги проекта"); }
+                Caption { text: I18n.tr("Теги можно присваивать карточкам любого типа."); }
+                LineEdit {
+                    text <=> root.tag-name;
+                    placeholder-text: I18n.tr("Например, Пролог");
+                    accepted => { if root.tag-name != "" { root.create-tag(); } }
+                }
+                ActionButton {
+                    text: I18n.tr("Создать тег");
+                    enabled: root.tag-name != "";
+                    clicked => { root.create-tag(); }
+                }
+                if root.tags.length == 0 : Caption { text: I18n.tr("В проекте ещё нет тегов."); }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 8px;
+                        for name in root.tags : Text {
+                            text: name.starts-with("#") ? name : "#" + name;
+                            color: Style.tag-ink; font-size: Style.text-size * 1px;
+                            wrap: word-wrap; vertical-stretch: 0;
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+}

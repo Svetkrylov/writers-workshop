@@ -1,0 +1,740 @@
+use crate::local_model::LocalProfile;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use writer_archive_core::analysis::PromptOverrides;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+#[cfg(windows)]
+pub const INSTALL_LANGUAGE_FILE: &str = "workshop-setup.ini";
+pub const PALETTE_NAMES: [&str; 28] = [
+    "Рабочий фон",
+    "Карточки и кнопки",
+    "Боковое меню",
+    "Основной текст",
+    "Вторичный текст",
+    "Акцент",
+    "Границы",
+    "Персонажи",
+    "Организации",
+    "Страны",
+    "Места",
+    "События",
+    "Лор",
+    "Фон выпадающих списков",
+    "Текст выпадающих списков",
+    "Выбранный пункт списка",
+    "Цвет тегов",
+    "Фон полей ввода",
+    "Текст полей ввода",
+    "Границы полей и флажков",
+    "Обводка фокуса полей и флажков",
+    "Выделение текста в полях",
+    "Фон пустого флажка",
+    "Фон отмеченного флажка",
+    "Цвет галочки",
+    "Дорожка полосы прокрутки",
+    "Ползунок полосы прокрутки",
+    "Активный ползунок прокрутки",
+];
+const LIGHT: [&str; 13] = [
+    "#F7F5FA", "#FFFFFF", "#EFE9F8", "#28223A", "#685E7A", "#6645CA", "#DED6EB", "#7955D5",
+    "#A74972", "#A45530", "#277D6B", "#9C641F", "#466DB6",
+];
+const DARK: [&str; 13] = [
+    "#1B1727", "#262037", "#231D34", "#F3ECFA", "#C7B9D9", "#A68AF0", "#463A57", "#AC94F1",
+    "#D585A6", "#E69B70", "#68C0A9", "#DFB36A", "#81A3E7",
+];
+const EXTRA_LIGHT: [&str; 4] = ["#FFFFFF", "#28223A", "#EAE1FA", "#5C3BA7"];
+const EXTRA_DARK: [&str; 4] = ["#262037", "#F3ECFA", "#483765", "#C5A9F5"];
+const WIDGETS_LIGHT: [&str; 11] = [
+    "#FFFFFF", "#28223A", "#C7BBD9", "#6645CA", "#E5D9FA", "#FFFFFF", "#6645CA", "#FFFFFF",
+    "#EDE7F4", "#A79AB9", "#6645CA",
+];
+const WIDGETS_DARK: [&str; 11] = [
+    "#2B2439", "#F3ECFA", "#625574", "#B59AF7", "#593D84", "#2B2439", "#AC94F1", "#231935",
+    "#30273F", "#7E708F", "#B59AF7",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    pub button: i32,
+    pub icon: i32,
+    pub radius: i32,
+    pub dropdown_radius: i32,
+    pub scroll_opacity: i32,
+    pub card_picture_position: i32,
+    pub text_alignment: i32,
+    pub spacing: i32,
+    pub text: i32,
+    pub dark: bool,
+    pub light: [String; 13],
+    pub night: [String; 13],
+    pub extra_light: [String; 4],
+    pub extra_night: [String; 4],
+    pub widgets_light: [String; 11],
+    pub widgets_night: [String; 11],
+    pub interface_font: String,
+    pub reading_font: String,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            button: 39,
+            icon: 18,
+            radius: 10,
+            dropdown_radius: 10,
+            scroll_opacity: 78,
+            card_picture_position: 0,
+            text_alignment: 0,
+            spacing: 12,
+            text: 14,
+            dark: false,
+            light: LIGHT.map(str::to_owned),
+            night: DARK.map(str::to_owned),
+            extra_light: EXTRA_LIGHT.map(str::to_owned),
+            extra_night: EXTRA_DARK.map(str::to_owned),
+            widgets_light: WIDGETS_LIGHT.map(str::to_owned),
+            widgets_night: WIDGETS_DARK.map(str::to_owned),
+            interface_font: String::new(),
+            reading_font: String::new(),
+        }
+    }
+}
+
+impl Appearance {
+    pub fn palette(&self) -> &[String; 13] {
+        if self.dark {
+            &self.night
+        } else {
+            &self.light
+        }
+    }
+
+    pub fn set_colour(&mut self, index: usize, value: &str) -> Result<()> {
+        if !valid_colour(value) || index >= PALETTE_NAMES.len() {
+            return Err("Введите цвет в формате #RRGGBB.".into());
+        }
+        let (palette, extra, widgets) = if self.dark {
+            (
+                &mut self.night,
+                &mut self.extra_night,
+                &mut self.widgets_night,
+            )
+        } else {
+            (
+                &mut self.light,
+                &mut self.extra_light,
+                &mut self.widgets_light,
+            )
+        };
+        let slot = palette
+            .iter_mut()
+            .chain(extra)
+            .chain(widgets)
+            .nth(index)
+            .unwrap();
+        *slot = value.to_ascii_uppercase();
+        Ok(())
+    }
+
+    pub fn all_colours(&self) -> impl Iterator<Item = &String> {
+        self.palette()
+            .iter()
+            .chain(if self.dark {
+                &self.extra_night
+            } else {
+                &self.extra_light
+            })
+            .chain(self.widget_palette())
+    }
+
+    pub fn widget_palette(&self) -> &[String; 11] {
+        if self.dark {
+            &self.widgets_night
+        } else {
+            &self.widgets_light
+        }
+    }
+
+    pub fn reset_palette(&mut self) {
+        if self.dark {
+            self.night = DARK.map(str::to_owned);
+            self.extra_night = EXTRA_DARK.map(str::to_owned);
+            self.widgets_night = WIDGETS_DARK.map(str::to_owned);
+        } else {
+            self.light = LIGHT.map(str::to_owned);
+            self.extra_light = EXTRA_LIGHT.map(str::to_owned);
+            self.widgets_light = WIDGETS_LIGHT.map(str::to_owned);
+        }
+    }
+
+    pub fn normalize(&mut self) {
+        self.button = self.button.clamp(30, 60);
+        self.icon = self.icon.clamp(12, 28);
+        self.radius = self.radius.clamp(0, 24);
+        self.dropdown_radius = self.dropdown_radius.clamp(0, 24);
+        self.scroll_opacity = self.scroll_opacity.clamp(0, 100);
+        self.card_picture_position = self.card_picture_position.clamp(0, 2);
+        self.text_alignment = self.text_alignment.clamp(0, 2);
+        self.spacing = self.spacing.clamp(6, 24);
+        self.text = self.text.clamp(12, 20);
+        for (values, defaults) in [
+            (self.light.as_mut_slice(), LIGHT.as_slice()),
+            (self.night.as_mut_slice(), DARK.as_slice()),
+            (self.extra_light.as_mut_slice(), EXTRA_LIGHT.as_slice()),
+            (self.extra_night.as_mut_slice(), EXTRA_DARK.as_slice()),
+            (self.widgets_light.as_mut_slice(), WIDGETS_LIGHT.as_slice()),
+            (self.widgets_night.as_mut_slice(), WIDGETS_DARK.as_slice()),
+        ] {
+            for (value, default) in values.iter_mut().zip(defaults) {
+                if !valid_colour(value) {
+                    *value = (*default).into();
+                }
+            }
+        }
+    }
+}
+
+pub fn valid_colour(value: &str) -> bool {
+    value.len() == 7
+        && value.starts_with('#')
+        && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportOptions {
+    pub folder: Option<PathBuf>,
+    pub report: bool,
+    pub markdown: bool,
+    pub archived: bool,
+    pub source_text: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Connections {
+    pub webdav_url: String,
+    pub webdav_user: String,
+    pub api_url: String,
+    pub api_model: String,
+}
+
+pub const GRAPH_PALETTE_NAMES: [&str; 6] = [
+    "Фон",
+    "Сетка",
+    "Карточки",
+    "Связи",
+    "Неясный период",
+    "Связь в фокусе",
+];
+const GRAPH_LIGHT: [&str; 5] = ["#EEF2F4", "#D3DDE3", "#FFFFFF", "#476578", "#925923"];
+const GRAPH_DARK: [&str; 5] = ["#111D22", "#24353E", "#1B2A31", "#84B4C0", "#E4AF6E"];
+const GRAPH_FOCUSED_LIGHT: &str = "#A32800";
+const GRAPH_FOCUSED_DARK: &str = "#FFE25D";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GraphPreferences {
+    pub cards: bool,
+    pub directional: bool,
+    pub incoming_on_right: bool,
+    pub depth: i32,
+    pub zoom: i32,
+    pub wheel_zoom: bool,
+    pub grid: bool,
+    pub labels: bool,
+    pub adaptive_spacing: bool,
+    pub layer_layout: i32,
+    pub horizontal_gap: i32,
+    pub vertical_gap: i32,
+    pub card_width: i32,
+    pub card_height: i32,
+    pub light: [String; 5],
+    pub night: [String; 5],
+    focused_link_light: String,
+    focused_link_dark: String,
+    card_colours: BTreeMap<String, BTreeMap<String, String>>,
+    placements: BTreeMap<String, BTreeMap<String, Option<GraphPosition>>>,
+    directional_positions: BTreeMap<String, BTreeMap<String, BTreeMap<String, GraphPosition>>>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct GraphPosition {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ProjectGraphView {
+    card_colours: BTreeMap<String, String>,
+    placements: BTreeMap<String, Option<GraphPosition>>,
+    directional_positions: BTreeMap<String, BTreeMap<String, GraphPosition>>,
+}
+
+impl Default for GraphPreferences {
+    fn default() -> Self {
+        Self {
+            cards: false,
+            directional: true,
+            incoming_on_right: false,
+            depth: 1,
+            zoom: 100,
+            wheel_zoom: true,
+            grid: true,
+            labels: true,
+            adaptive_spacing: true,
+            layer_layout: 1,
+            horizontal_gap: 124,
+            vertical_gap: 30,
+            card_width: 220,
+            card_height: 106,
+            light: GRAPH_LIGHT.map(str::to_owned),
+            night: GRAPH_DARK.map(str::to_owned),
+            focused_link_light: GRAPH_FOCUSED_LIGHT.into(),
+            focused_link_dark: GRAPH_FOCUSED_DARK.into(),
+            card_colours: BTreeMap::new(),
+            placements: BTreeMap::new(),
+            directional_positions: BTreeMap::new(),
+        }
+    }
+}
+
+impl GraphPreferences {
+    pub const MAX_DEPTH: i32 = 8;
+    pub const MIN_ZOOM: i32 = 10;
+    pub const MAX_ZOOM: i32 = 150;
+
+    pub(crate) fn project_view(&self, id: &str) -> ProjectGraphView {
+        ProjectGraphView {
+            card_colours: self.card_colours.get(id).cloned().unwrap_or_default(),
+            placements: self.placements.get(id).cloned().unwrap_or_default(),
+            directional_positions: self
+                .directional_positions
+                .get(id)
+                .cloned()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(crate) fn restore_project_view(
+        &mut self,
+        id: &str,
+        mut view: ProjectGraphView,
+        records: &std::collections::HashSet<&str>,
+    ) {
+        let valid_position =
+            |point: &GraphPosition| point.x.abs() <= 1_000_000.0 && point.y.abs() <= 1_000_000.0;
+        view.card_colours
+            .retain(|record, colour| records.contains(record.as_str()) && valid_colour(colour));
+        view.placements.retain(|record, point| {
+            records.contains(record.as_str()) && point.as_ref().is_none_or(valid_position)
+        });
+        view.directional_positions.retain(|focus, positions| {
+            positions
+                .retain(|record, point| records.contains(record.as_str()) && valid_position(point));
+            records.contains(focus.as_str()) && !positions.is_empty()
+        });
+        self.card_colours.insert(id.into(), view.card_colours);
+        self.placements.insert(id.into(), view.placements);
+        self.directional_positions
+            .insert(id.into(), view.directional_positions);
+    }
+
+    pub fn orient_position(&self, mut position: GraphPosition, width: f32) -> GraphPosition {
+        // Keep saved coordinates in the original orientation with incoming links on the right.
+        if self.directional && !self.incoming_on_right {
+            position.x = -position.x - width;
+        }
+        position
+    }
+
+    pub fn normalize(&mut self) {
+        self.depth = self.depth.clamp(0, Self::MAX_DEPTH);
+        self.zoom = self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.layer_layout = self.layer_layout.clamp(0, 3);
+        self.horizontal_gap = self.horizontal_gap.clamp(40, 540);
+        self.vertical_gap = self.vertical_gap.clamp(12, 340);
+        self.card_width = self.card_width.clamp(160, 460);
+        self.card_height = self.card_height.clamp(90, 280);
+        for (values, defaults) in [
+            (&mut self.light, GRAPH_LIGHT),
+            (&mut self.night, GRAPH_DARK),
+        ] {
+            for (colour, default) in values.iter_mut().zip(defaults) {
+                if !valid_colour(colour) {
+                    *colour = default.into();
+                }
+            }
+        }
+        for (colour, default) in [
+            (&mut self.focused_link_light, GRAPH_FOCUSED_LIGHT),
+            (&mut self.focused_link_dark, GRAPH_FOCUSED_DARK),
+        ] {
+            if !valid_colour(colour) {
+                *colour = default.into();
+            }
+        }
+    }
+
+    pub fn placements(&self, project: &str) -> Option<&BTreeMap<String, Option<GraphPosition>>> {
+        self.placements.get(project)
+    }
+
+    pub fn pin(&mut self, project: &str, record: &str) {
+        self.placements
+            .entry(project.into())
+            .or_default()
+            .entry(record.into())
+            .or_insert(None);
+    }
+
+    pub fn position(&self, project: &str, focus: &str, record: &str) -> Option<GraphPosition> {
+        if self.directional {
+            self.directional_positions
+                .get(project)?
+                .get(focus)?
+                .get(record)
+                .copied()
+        } else {
+            self.placements(project)?.get(record).copied().flatten()
+        }
+    }
+
+    pub fn move_card(&mut self, project: &str, focus: &str, record: &str, position: GraphPosition) {
+        if self.directional {
+            self.pin(project, record);
+            self.directional_positions
+                .entry(project.into())
+                .or_default()
+                .entry(focus.into())
+                .or_default()
+                .insert(record.into(), position);
+        } else {
+            self.placements
+                .entry(project.into())
+                .or_default()
+                .insert(record.into(), Some(position));
+        }
+    }
+
+    pub fn clear_placements(&mut self, project: &str) {
+        self.placements.remove(project);
+        self.directional_positions.remove(project);
+    }
+
+    pub fn palette(&self, dark: bool) -> [&str; 6] {
+        let (base, focused) = if dark {
+            (&self.night, &self.focused_link_dark)
+        } else {
+            (&self.light, &self.focused_link_light)
+        };
+        let [background, grid, cards, links, uncertain] = base.each_ref().map(String::as_str);
+        [background, grid, cards, links, uncertain, focused]
+    }
+
+    pub fn set_colour(&mut self, dark: bool, slot: usize, colour: &str) -> Result<()> {
+        if !valid_colour(colour) || slot >= GRAPH_PALETTE_NAMES.len() {
+            return Err("Укажите цвет графа в формате #RRGGBB.".into());
+        }
+        let colour_slot = match (dark, slot) {
+            (true, 5) => &mut self.focused_link_dark,
+            (false, 5) => &mut self.focused_link_light,
+            (true, index) => &mut self.night[index],
+            (false, index) => &mut self.light[index],
+        };
+        *colour_slot = colour.to_ascii_uppercase();
+        Ok(())
+    }
+
+    pub fn reset_palette(&mut self, dark: bool) {
+        if dark {
+            self.night = GRAPH_DARK.map(str::to_owned);
+            self.focused_link_dark = GRAPH_FOCUSED_DARK.into();
+        } else {
+            self.light = GRAPH_LIGHT.map(str::to_owned);
+            self.focused_link_light = GRAPH_FOCUSED_LIGHT.into();
+        }
+    }
+
+    pub fn card_colour(&self, project: &str, record: &str) -> Option<&str> {
+        self.card_colours
+            .get(project)?
+            .get(record)
+            .map(String::as_str)
+            .filter(|colour| valid_colour(colour))
+    }
+
+    pub fn set_card_colour(
+        &mut self,
+        project: &str,
+        record: &str,
+        colour: Option<&str>,
+    ) -> Result<()> {
+        if let Some(colour) = colour {
+            if !valid_colour(colour) {
+                return Err("Укажите цвет карточки в формате #RRGGBB.".into());
+            }
+            self.card_colours
+                .entry(project.to_owned())
+                .or_default()
+                .insert(record.to_owned(), colour.to_ascii_uppercase());
+        } else if let Some(colours) = self.card_colours.get_mut(project) {
+            colours.remove(record);
+            if colours.is_empty() {
+                self.card_colours.remove(project);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub appearance: Appearance,
+    pub interface_language: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    applied_language_choice: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demo_language: Option<String>,
+    pub onboarding_seen: bool,
+    pub panel_widths: PanelWidths,
+    pub data_folder: Option<PathBuf>,
+    pub export: ExportOptions,
+    pub connections: Connections,
+    pub prompts: PromptOverrides,
+    pub local_model: LocalProfile,
+    pub map_renderer: crate::map_renderer::Profile,
+    pub graph: GraphPreferences,
+    pub timeline_list: bool,
+    pub timeline_horizontal: bool,
+    pub timeline_periods: BTreeMap<String, crate::timeline::Period>,
+    pub writing: WritingPreferences,
+    pub last_project: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelWidths {
+    pub sidebar: i32,
+    pub catalog: i32,
+    pub writing: i32,
+    pub writing_collapsed: bool,
+}
+
+impl Default for PanelWidths {
+    fn default() -> Self {
+        Self {
+            sidebar: 220,
+            catalog: 210,
+            writing: 228,
+            writing_collapsed: false,
+        }
+    }
+}
+
+impl PanelWidths {
+    pub fn new(sidebar: i32, catalog: i32, writing: i32, writing_collapsed: bool) -> Self {
+        Self {
+            sidebar: sidebar.clamp(220, 440),
+            catalog: catalog.clamp(210, 840),
+            writing: writing.clamp(160, 420),
+            writing_collapsed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WritingPreferences {
+    pub font: String,
+    pub size: i32,
+    pub spacing: i32,
+    pub page_width: i32,
+    pub page_margin: i32,
+    pub fit_page: bool,
+    pub show_markup: bool,
+    #[serde(rename = "width", skip_serializing)]
+    legacy_width: Option<i32>,
+    pub paper: String,
+    pub ink: String,
+    pub wrap: bool,
+    pub allow_revise: bool,
+    pub allow_analyze: bool,
+    pub prompts: Vec<RevisionPrompt>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionPrompt {
+    pub name: String,
+    pub system: String,
+}
+
+impl Default for WritingPreferences {
+    fn default() -> Self {
+        Self {
+            font: String::new(), size: 18, spacing: 145,
+            page_width: 1180, page_margin: 32, fit_page: false, show_markup: false, legacy_width: None,
+            paper: String::new(), ink: String::new(), wrap: true, allow_revise: false, allow_analyze: false,
+            prompts: [
+                ("Коррекция текста", "Исправь орфографию, пунктуацию и грамматику. Сохрани голос автора, имена, содержание, реплики и деление на абзацы."),
+                ("Изменение стиля речи", "Сделай изложение более ясным и естественным. Сохрани индивидуальные голоса персонажей, события, факты мира и перспективу рассказчика."),
+                ("Добавление описаний", "Добавь уместные чувственные детали и действия, поддерживающие атмосферу сцены. Опирайся на выделение, сохрани события и особенности персонажей."),
+            ].map(|(name, system)| RevisionPrompt { name: name.into(), system: system.into() }).into(),
+        }
+    }
+}
+
+impl WritingPreferences {
+    pub fn normalize(&mut self) {
+        self.size = self.size.clamp(12, 72);
+        self.spacing = self.spacing.clamp(100, 220);
+        self.page_margin = self.page_margin.clamp(12, 100);
+        if let Some(width) = self.legacy_width.take().filter(|width| *width != 760) {
+            self.page_width = width.saturating_add(2 * self.page_margin);
+        }
+        self.page_width = self.page_width.clamp(420, 2800);
+        for colour in [&mut self.paper, &mut self.ink] {
+            if !valid_colour(colour) {
+                colour.clear();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod writing_preferences_tests {
+    use super::*;
+
+    #[test]
+    fn widens_the_legacy_default_and_preserves_a_custom_text_width() {
+        let mut defaults: WritingPreferences = serde_json::from_str(r#"{"width":760}"#).unwrap();
+        defaults.normalize();
+        assert_eq!(
+            defaults.page_width,
+            WritingPreferences::default().page_width
+        );
+
+        let mut custom: WritingPreferences = serde_json::from_str(r#"{"width":900}"#).unwrap();
+        custom.normalize();
+        assert_eq!(custom.page_width - 2 * custom.page_margin, 900);
+        assert!(serde_json::to_value(custom).unwrap().get("width").is_none());
+    }
+}
+
+pub struct SettingsStore {
+    database: PathBuf,
+}
+
+impl SettingsStore {
+    pub fn open(folder: &Path) -> Result<Self> {
+        fs::create_dir_all(folder)?;
+        Ok(Self {
+            database: folder.join("slint-settings.sqlite3"),
+        })
+    }
+
+    fn connect(&self) -> Result<Connection> {
+        let db = Connection::open(&self.database)?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id=1), payload TEXT NOT NULL)")?;
+        Ok(db)
+    }
+
+    pub fn load(&self) -> Result<Preferences> {
+        let db = self.connect()?;
+        let value: Option<String> = db
+            .query_row("SELECT payload FROM settings WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let mut settings: Preferences = match value {
+            Some(value) => serde_json::from_str(&value)?,
+            None => Preferences::default(),
+        };
+        settings.appearance.normalize();
+        settings.graph.normalize();
+        settings.writing.normalize();
+        Ok(settings)
+    }
+
+    pub fn save(&self, preferences: &Preferences) -> Result<()> {
+        let db = self.connect()?;
+        db.execute(
+            "INSERT INTO settings VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
+            params![serde_json::to_string(preferences)?],
+        )?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn apply_install_language(&self, marker: &Path) -> Result<()> {
+        let contents = match fs::read_to_string(marker) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let value = |key| contents.lines().find_map(|line| line.strip_prefix(key));
+        let (Some(language @ ("en" | "ru")), Some(choice)) =
+            (value("Language="), value("ChoiceId="))
+        else {
+            return Ok(());
+        };
+        if choice.len() != 14 || !choice.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(());
+        }
+        let mut settings = self.load()?;
+        if settings.applied_language_choice != choice {
+            settings.interface_language = language.into();
+            settings.applied_language_choice = choice.into();
+            settings.demo_language = Some(language.into());
+            self.save(&settings)?;
+        } else if settings.demo_language.is_none() {
+            settings.demo_language = Some(language.into());
+            self.save(&settings)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod install_language_tests {
+    use super::*;
+
+    #[test]
+    fn applies_each_install_language_choice_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SettingsStore::open(directory.path())?;
+        let marker = directory.path().join(INSTALL_LANGUAGE_FILE);
+        fs::write(
+            &marker,
+            "[Setup]\r\nLanguage=en\r\nChoiceId=20261202152030\r\n",
+        )?;
+        store.apply_install_language(&marker)?;
+        let mut preferences = store.load()?;
+        assert_eq!(preferences.interface_language, "en");
+        assert_eq!(preferences.demo_language.as_deref(), Some("en"));
+        preferences.interface_language = "ru".into();
+        store.save(&preferences)?;
+        store.apply_install_language(&marker)?;
+        assert_eq!(store.load()?.interface_language, "ru");
+        assert_eq!(store.load()?.demo_language.as_deref(), Some("en"));
+        fs::write(
+            &marker,
+            "[Setup]\r\nLanguage=en\r\nChoiceId=20261202152031\r\n",
+        )?;
+        store.apply_install_language(&marker)?;
+        assert_eq!(store.load()?.interface_language, "en");
+        Ok(())
+    }
+}

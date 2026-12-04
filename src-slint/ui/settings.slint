@@ -1,0 +1,540 @@
+import { ScrollView } from "scroll.slint";
+import { CheckBox, LineEdit, SpinBox, TextEdit } from "inputs.slint";
+import { ComboBox } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+import { LocalAdvice, LocalConfig, LocalModelSettings } from "local_model.slint";
+import { WritingOptions, WritingPrompt, WritingSettings } from "writing.slint";
+import { MapGeneratorOption, MapRenderConfig, MapRenderSettings } from "map_render.slint";
+import { DiagnosticsSettings, UserGuide } from "help.slint";
+import { ColourInput } from "colour_picker.slint";
+
+export struct ColourField { title: string, hex: string, swatch: color }
+
+component Metric inherits HorizontalLayout {
+    in property <string> title;
+    in property <int> min-value;
+    in property <int> max-value;
+    in-out property <int> value <=> number.value;
+    spacing: 12px;
+    Text {
+        text: root.title;
+        color: Style.ink;
+        font-size: Style.text-size * 1px;
+        horizontal-alignment: Style.alignment;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+    }
+    number := SpinBox {
+        width: 108px;
+        accessible-label: root.title;
+        minimum: root.min-value;
+        maximum: root.max-value;
+    }
+}
+
+struct SettingLink { page: int, label: string }
+
+component SettingsGroup inherits VerticalLayout {
+    in property <string> heading;
+    in property <[SettingLink]> links;
+    in property <bool> current;
+    in-out property <int> active;
+    private property <bool> collapsed;
+    private property <bool> expanded: root.current && !root.collapsed;
+    changed current => { root.collapsed = false; }
+    alignment: start;
+    spacing: 4px;
+    ActionButton {
+        text: root.heading;
+        disclosure: true;
+        expanded: root.expanded;
+        fill: Style.dropdown-background;
+        foreground: Style.dropdown-ink;
+        highlight: Style.dropdown-selected;
+        border-radius: Style.dropdown-radius * 1px;
+        clicked => {
+            if root.current { root.collapsed = !root.collapsed; }
+            else { root.collapsed = false; root.active = root.links[0].page; }
+        }
+    }
+    Rectangle {
+        min-height: self.reveal;
+        max-height: self.reveal;
+        clip: true;
+        property <length> reveal: root.expanded ? children.preferred-height : 0px;
+        animate reveal { duration: 180ms; easing: ease-in-out; }
+        children := VerticalLayout {
+            height: self.preferred-height;
+            padding-left: 9px;
+            spacing: 4px;
+            for link in root.links : ActionButton {
+                text: link.label;
+                selected: root.active == link.page;
+                enabled: root.expanded;
+                fill: Style.dropdown-background;
+                foreground: Style.dropdown-ink;
+                highlight: Style.dropdown-selected;
+                border-radius: max(0, Style.dropdown-radius - 3) * 1px;
+                clicked => { root.active = link.page; }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits HorizontalLayout {
+    in-out property <int> tab;
+    in property <[string]> interface-languages;
+    in property <int> interface-language-index;
+    callback select-language(int);
+    callback import-translation();
+    callback export-template();
+    in-out property <int> guide-topic;
+    in property <bool> diagnostics-accepted;
+    in property <bool> diagnostics-enabled;
+    in property <int> diagnostics-events;
+    in property <string> diagnostics-preview;
+    in property <string> diagnostics-status;
+    callback replay-onboarding(int);
+    callback set-diagnostics-consent(bool);
+    callback set-diagnostics-enabled(bool);
+    callback preview-diagnostics();
+    callback export-diagnostics();
+    callback clear-diagnostics();
+    in property <bool> dark;
+    in property <[ColourField]> colours;
+    in property <[string]> fonts;
+    in-out property <int> ui-font-index;
+    in-out property <int> reading-font-index;
+    in-out property <string> database-folder;
+    in-out property <string> export-folder;
+    in-out property <bool> markdown;
+    in-out property <bool> export-report;
+    in-out property <bool> export-archived;
+    in-out property <bool> export-sources;
+    in-out property <string> webdav-url;
+    in-out property <string> webdav-user;
+    in-out property <string> webdav-secret;
+    in-out property <string> api-url;
+    in-out property <string> api-model;
+    in-out property <string> api-secret;
+    in property <bool> network-busy;
+    in property <[string]> prompt-stages;
+    in-out property <int> prompt-stage-index;
+    in-out property <string> prompt-text;
+    in-out property <LocalConfig> local-config;
+    in-out property <LocalAdvice> local-advice;
+    in-out property <bool> local-flags-open;
+    in-out property <WritingOptions> writing-options;
+    in property <[string]> writing-prompts;
+    in-out property <int> writing-settings-prompt-index;
+    in-out property <WritingPrompt> writing-prompt;
+    callback save-writing-options();
+    callback load-writing-prompt(int);
+    callback new-writing-prompt();
+    callback save-writing-prompt();
+    callback remove-writing-prompt();
+    in property <[string]> local-variants;
+    in property <[bool]> local-manual-downloads;
+    in property <[string]> cache-choices;
+    in property <bool> local-busy;
+    in property <string> local-status;
+    in property <MapRenderConfig> map-render-config;
+    in property <[MapGeneratorOption]> map-generator-options;
+    in property <[MapGeneratorOption]> map-engine-options;
+    in property <bool> map-assets-busy;
+    in property <string> map-assets-status;
+    in-out property <int> map-engine-index;
+    callback enable-map-render(bool);
+    callback select-map-generator(int);
+    callback download-map-generator();
+    callback install-map-engine(int);
+    callback browse-map-engine();
+    callback map-render-help(int);
+    callback change-scheme(bool);
+    callback change-colour(int, string);
+    callback open-colour(int);
+    callback reset-palette();
+    callback set-font(bool, int);
+    callback import-font();
+    callback save-appearance();
+    callback browse-folder(bool);
+    callback save-storage(bool);
+    callback test-connection(bool, bool);
+    callback save-connection(bool);
+    callback forget-connection-secret(bool);
+    callback switch-prompt(int);
+    callback restore-prompt();
+    callback save-prompts();
+    callback browse-local(bool);
+    callback install-local-engine();
+    callback download-local-model();
+    callback save-local-profile();
+    callback test-local-profile();
+    callback assess-local-profile();
+    callback cancel-local-job();
+    callback local-help(int);
+
+    spacing: Style.spacing * 1px;
+    Surface {
+        width: 1.3 * clamp(Style.text-size * 11px, 152px, 192px);
+        background: Style.sidebar;
+        ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            VerticalLayout {
+                alignment: start;
+                padding: 8px;
+                spacing: 10px;
+                SettingsGroup { heading: I18n.tr("Оформление"); current: (root.tab >= 0 && root.tab <= 2) || root.tab == 15; active <=> root.tab; links: [
+                    { page: 0, label: I18n.tr("Интерфейс") }, { page: 1, label: I18n.tr("Палитра") }, { page: 2, label: I18n.tr("Шрифты") },
+                    { page: 15, label: I18n.tr("Язык") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10; active <=> root.tab; links: [
+                    { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") }, { page: 4, label: I18n.tr("Синхронизация") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12; active <=> root.tab; links: [
+                    { page: 9, label: I18n.tr("Генератор карт") }, { page: 12, label: I18n.tr("Движок карт") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Языковые модели"); current: root.tab == 5 || root.tab == 6 || root.tab == 7; active <=> root.tab; links: [
+                    { page: 7, label: I18n.tr("Локальная модель") }, { page: 5, label: I18n.tr("Внешний API") }, { page: 6, label: I18n.tr("Промпты анализа") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Рукописи"); current: root.tab == 8 || root.tab == 11; active <=> root.tab; links: [
+                    { page: 8, label: I18n.tr("Редактор") }, { page: 11, label: I18n.tr("Промпты правки") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Справка"); current: root.tab == 13 || root.tab == 14; active <=> root.tab; links: [
+                    { page: 13, label: I18n.tr("Руководство пользователя") }, { page: 14, label: I18n.tr("Диагностика") },
+                ]; }
+            }
+        }
+    }
+
+    if root.tab == 15 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
+        horizontal-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            alignment: start;
+            padding-right: 6px;
+
+            if root.tab == 15 : VerticalLayout {
+                alignment: start;
+                spacing: 9px;
+                SectionTitle { text: I18n.tr("Язык приложения"); }
+                Caption { text: I18n.tr("Выберите язык интерфейса. Язык рукописи по-прежнему задаётся в её свойствах."); }
+                ComboBox {
+                    accessible-label: I18n.tr("Язык приложения");
+                    model: root.interface-languages;
+                    current-index: root.interface-language-index;
+                    selected => { root.select-language(self.current-index); }
+                }
+                Caption { text: I18n.tr("Откройте JSON-файл перевода, чтобы добавить новый язык в список."); }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton { text: I18n.tr("Импортировать перевод…"); clicked => { root.import-translation(); } }
+                    ActionButton { text: I18n.tr("Сохранить шаблон…"); clicked => { root.export-template(); } }
+                }
+            }
+
+    if root.tab == 0 : VerticalLayout {
+        spacing: 10px;
+        SectionTitle { text: I18n.tr("Размеры и отступы"); }
+        Metric { title: I18n.tr("Высота кнопок"); min-value: 30; max-value: 60; value <=> Style.button-size; }
+        Metric { title: I18n.tr("Размер иконок"); min-value: 12; max-value: 28; value <=> Style.icon-size; }
+        Metric { title: I18n.tr("Скругление кнопок и панелей"); min-value: 0; max-value: 24; value <=> Style.rounding; }
+        Metric { title: I18n.tr("Скругление выпадающих списков"); min-value: 0; max-value: 24; value <=> Style.dropdown-radius; }
+        Metric { title: I18n.tr("Отступы интерфейса"); min-value: 6; max-value: 24; value <=> Style.spacing; }
+        Metric { title: I18n.tr("Размер текста"); min-value: 12; max-value: 20; value <=> Style.text-size; }
+        HorizontalLayout {
+            spacing: 12px;
+            Caption { text: I18n.tr("Выравнивание надписей"); vertical-alignment: center; horizontal-stretch: 1; }
+            ComboBox {
+                model: [I18n.tr("По левому краю"), I18n.tr("По центру"), I18n.tr("По правому краю")];
+                current-index <=> Style.text-alignment;
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Caption { text: I18n.tr("Миниатюры карточек"); vertical-alignment: center; horizontal-stretch: 1; }
+            ComboBox {
+                model: [I18n.tr("Справа"), I18n.tr("Слева"), I18n.tr("Только значок")];
+                current-index <=> Style.card-picture-position;
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { icon: "＋"; text: I18n.tr("Образец кнопки"); }
+            ActionButton { icon: "✓"; text: I18n.tr("Сохранить оформление"); primary: true; clicked => { root.save-appearance(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 1 : VerticalLayout {
+        max-width: 640px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Светлая"); selected: !root.dark; clicked => { root.change-scheme(false); } }
+            ActionButton { text: I18n.tr("Тёмная"); selected: root.dark; clicked => { root.change-scheme(true); } }
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: I18n.tr("Сбросить палитру"); clicked => { root.reset-palette(); } }
+        }
+        Metric { title: I18n.tr("Непрозрачность полос прокрутки, %"); min-value: 0; max-value: 100; value <=> Style.scroll-opacity; }
+        for entry[index] in root.colours : HorizontalLayout {
+            spacing: 9px;
+            Text {
+                text: entry.title;
+                color: Style.ink;
+                font-size: Style.text-size * 1px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            ColourInput {
+                label: entry.title;
+                hex: entry.hex;
+                swatch: entry.swatch;
+                edited(value) => { root.change-colour(index, value); }
+                choose => { root.open-colour(index); }
+            }
+        }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: I18n.tr("Сохранить оформление"); primary: true; clicked => { root.save-appearance(); } }
+        }
+    }
+
+    if root.tab == 2 : VerticalLayout {
+        spacing: 10px;
+        SectionTitle { text: I18n.tr("Гарнитуры"); }
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                spacing: 5px;
+                Caption { text: I18n.tr("Интерфейс"); }
+                interface-selector := ComboBox {
+                    model: root.fonts;
+                    current-index <=> root.ui-font-index;
+                    selected => { root.set-font(false, interface-selector.current-index); }
+                }
+            }
+            VerticalLayout {
+                spacing: 5px;
+                Caption { text: I18n.tr("Чтение и заголовки"); }
+                reading-selector := ComboBox {
+                    model: root.fonts;
+                    current-index <=> root.reading-font-index;
+                    selected => { root.set-font(true, reading-selector.current-index); }
+                }
+            }
+        }
+        Text {
+            text: I18n.tr("Съешь ещё этих мягких французских булок.\nThe quick brown fox jumps over the lazy dog.");
+            font-family: Style.reading-font;
+            font-size: (Style.text-size + 5) * 1px;
+            color: Style.ink;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { icon: "＋"; text: I18n.tr("Добавить TTF или OTF"); clicked => { root.import-font(); } }
+            ActionButton { text: I18n.tr("Сохранить оформление"); primary: true; clicked => { root.save-appearance(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 3 : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: I18n.tr("Хранилище SQLite"); }
+        Caption { text: I18n.tr("В выбранной папке хранятся файлы проектов. Смена папки открывает её список проектов."); }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; text <=> root.database-folder; placeholder-text: I18n.tr("Путь к папке проектов"); }
+            ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(false); } }
+        }
+        ActionButton { text: I18n.tr("Применить папку проектов"); primary: true; clicked => { root.save-storage(false); } }
+    }
+
+    if root.tab == 10 : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: I18n.tr("Экспорт проекта"); }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { horizontal-stretch: 1; text <=> root.export-folder; placeholder-text: I18n.tr("Папка по умолчанию"); }
+            ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(true); } }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            Caption { text: I18n.tr("Формат"); vertical-alignment: center; }
+            format-selector := ComboBox {
+                model: [I18n.tr("Архив проекта"), "JSON", "Markdown"];
+                current-index: root.export-report ? (root.markdown ? 2 : 1) : 0;
+                selected => {
+                    let index = format-selector.current-index;
+                    root.export-report = index > 0;
+                    root.markdown = index == 2;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if !root.export-report : Caption {
+            text: I18n.tr("Архив .writerproj переносит весь проект, включая рукописи, источники и изображения. Передавайте файл только тем, кому готовы открыть эти материалы.");
+            wrap: word-wrap;
+        }
+        if root.export-report : CheckBox { text: I18n.tr("Включать архивные записи"); checked <=> root.export-archived; }
+        if root.export-report : CheckBox { text: I18n.tr("Включать полный текст источников"); checked <=> root.export-sources; }
+        HorizontalLayout {
+            Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: I18n.tr("Сохранить параметры экспорта"); primary: true; clicked => { root.save-storage(true); } }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 4 : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: "WebDAV"; }
+        Caption { text: I18n.tr("На этом экране настраивается и проверяется подключение. Автоматический обмен правками требует модуля синхронизации."); }
+        Caption { text: I18n.tr("URL папки WebDAV"); }
+        LineEdit { text <=> root.webdav-url; placeholder-text: "https://example.org/dav/"; }
+        Caption { text: I18n.tr("Пользователь"); }
+        LineEdit { text <=> root.webdav-user; }
+        Caption { text: I18n.tr("Пароль приложения"); }
+        LineEdit { text <=> root.webdav-secret; input-type: password; placeholder-text: I18n.tr("Пустое поле использует сохранённый пароль"); }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Проверить связь"); enabled: !root.network-busy; clicked => { root.test-connection(false, false); } }
+            ActionButton { text: I18n.tr("Сохранить подключение"); primary: true; enabled: !root.network-busy; clicked => { root.save-connection(false); } }
+            ActionButton { text: I18n.tr("Удалить сохранённый пароль"); enabled: !root.network-busy; clicked => { root.forget-connection-secret(false); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 5 : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: I18n.tr("OpenAI-совместимый API"); }
+        Caption { text: I18n.tr("Список моделей и проверка ответа работают без передачи текста проекта."); }
+        Caption { text: I18n.tr("Базовый URL API"); }
+        LineEdit { text <=> root.api-url; placeholder-text: "https://example.org/v1"; }
+        Caption { text: I18n.tr("Идентификатор модели"); }
+        LineEdit { text <=> root.api-model; }
+        Caption { text: I18n.tr("Ключ API"); }
+        LineEdit { text <=> root.api-secret; input-type: password; placeholder-text: I18n.tr("Пустое поле использует сохранённый ключ"); }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Список моделей"); enabled: !root.network-busy; clicked => { root.test-connection(true, false); } }
+            ActionButton { text: I18n.tr("Проверить ответ"); enabled: !root.network-busy; clicked => { root.test-connection(true, true); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Caption { text: I18n.tr("Проверка ответа отправляет на указанный сервер короткую тестовую фразу."); }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Сохранить подключение"); primary: true; enabled: !root.network-busy; clicked => { root.save-connection(true); } }
+            ActionButton { text: I18n.tr("Удалить сохранённый ключ"); enabled: !root.network-busy && !root.local-busy; clicked => { root.forget-connection-secret(true); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 6 : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: I18n.tr("Системные промпты анализа"); }
+        Caption { text: I18n.tr("Выберите этап и отредактируйте инструкцию для модели. Промпты хранятся на этом устройстве."); }
+        prompt-selector := ComboBox {
+            model: root.prompt-stages;
+            current-index <=> root.prompt-stage-index;
+            selected => { root.switch-prompt(prompt-selector.current-index); }
+        }
+        TextEdit {
+            text <=> root.prompt-text;
+            font-size: Style.text-size * 1px;
+            wrap: word-wrap;
+            min-height: 200px;
+            preferred-height: 360px;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Восстановить исходный"); clicked => { root.restore-prompt(); } }
+            ActionButton { text: I18n.tr("Сохранить промпты"); primary: true; clicked => { root.save-prompts(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+        }
+    }
+
+    if root.tab == 7 : LocalModelSettings {
+        horizontal-stretch: 1;
+        config <=> root.local-config;
+        advice <=> root.local-advice;
+        advanced <=> root.local-flags-open;
+        variants: root.local-variants;
+        manual-downloads: root.local-manual-downloads;
+        caches: root.cache-choices;
+        busy: root.local-busy;
+        status: root.local-status;
+        browse(engine) => { root.browse-local(engine); }
+        install-engine => { root.install-local-engine(); }
+        download-model => { root.download-local-model(); }
+        save-profile => { root.save-local-profile(); }
+        test-profile => { root.test-local-profile(); }
+        assess-profile => { root.assess-local-profile(); }
+        cancel-job => { root.cancel-local-job(); }
+        open-help(page) => { root.local-help(page); }
+    }
+
+    if root.tab == 8 || root.tab == 11 : WritingSettings {
+        horizontal-stretch: 1;
+        prompt-page: root.tab == 11;
+        options <=> root.writing-options;
+        fonts: root.fonts;
+        prompts: root.writing-prompts;
+        prompt-index <=> root.writing-settings-prompt-index;
+        prompt <=> root.writing-prompt;
+        save-options => { root.save-writing-options(); }
+        load-prompt(index) => { root.load-writing-prompt(index); }
+        new-prompt => { root.new-writing-prompt(); }
+        save-prompt => { root.save-writing-prompt(); }
+        remove-prompt => { root.remove-writing-prompt(); }
+    }
+
+    if root.tab == 9 || root.tab == 12 : MapRenderSettings {
+        horizontal-stretch: 1;
+        engine-page: root.tab == 12;
+        config: root.map-render-config;
+        models: root.map-generator-options;
+        engines: root.map-engine-options;
+        engine-index <=> root.map-engine-index;
+        busy: root.local-busy;
+        installing: root.map-assets-busy;
+        status: root.map-assets-status;
+        enable(enabled) => { root.enable-map-render(enabled); }
+        select-model(index) => { root.select-map-generator(index); }
+        download => { root.download-map-generator(); }
+        install(index) => { root.install-map-engine(index); }
+        browse => { root.browse-map-engine(); }
+        help(page) => { root.map-render-help(page); }
+        cancel => { root.cancel-local-job(); }
+    }
+    if root.tab == 13 : UserGuide {
+        horizontal-stretch: 1;
+        topic-index <=> root.guide-topic;
+        replay => { root.replay-onboarding(0); }
+        example(step) => { root.replay-onboarding(step); }
+        diagnostics => { root.tab = 14; }
+    }
+    if root.tab == 14 : DiagnosticsSettings {
+        horizontal-stretch: 1;
+        accepted: root.diagnostics-accepted;
+        recording: root.diagnostics-enabled;
+        events: root.diagnostics-events;
+        preview: root.diagnostics-preview;
+        status: root.diagnostics-status;
+        set-consent(accepted) => { root.set-diagnostics-consent(accepted); }
+        set-enabled(enabled) => { root.set-diagnostics-enabled(enabled); }
+        read-preview => { root.preview-diagnostics(); }
+        export-report => { root.export-diagnostics(); }
+        clear => { root.clear-diagnostics(); }
+    }
+}

@@ -1,0 +1,99 @@
+import { ScrollView } from "scroll.slint";
+import { CheckBox } from "inputs.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle } from "style.slint";
+
+export struct MapGeneratorOption { title: string, description: string }
+export struct MapRenderConfig {
+    enabled: bool, model-index: int, weights-ready: bool, ready: bool,
+    sketch: bool, model-name: string, engine: string,
+}
+
+export component MapRenderSettings inherits ScrollView {
+    in property <bool> engine-page;
+    in property <MapRenderConfig> config;
+    in property <[MapGeneratorOption]> models;
+    in property <[MapGeneratorOption]> engines;
+    in property <bool> busy;
+    in property <bool> installing;
+    in property <string> status;
+    in-out property <int> engine-index;
+    callback enable(bool);
+    callback select-model(int);
+    callback download();
+    callback install(int);
+    callback browse();
+    callback help(int);
+    callback cancel();
+
+    content-width: self.visible-width;
+    horizontal-scrollbar-policy: always-off;
+    VerticalLayout {
+        alignment: start;
+        padding-right: 7px;
+        spacing: 9px;
+        if !root.engine-page : VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            SectionTitle { text: I18n.tr("Генерация изображений карт"); }
+            CheckBox {
+                text: I18n.tr("Включить генерацию в разделе «Карта»");
+                checked: root.config.enabled;
+                enabled: !root.busy;
+                toggled => { root.enable(self.checked); }
+            }
+            Caption { text: I18n.tr("Импорт карт и работа с метками доступны при любом выборе. Веса скачиваются по нажатию кнопки."); }
+            for option[index] in root.models : VerticalLayout {
+                spacing: 4px;
+                ActionButton {
+                    text: option.title; selected: index == root.config.model-index;
+                    enabled: !root.busy; clicked => { root.select-model(index); }
+                }
+                Caption { text: option.description; }
+            }
+            if root.config.weights-ready : Caption { text: I18n.tr("Все файлы выбранной модели находятся на устройстве."); }
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton {
+                    text: root.config.weights-ready ? I18n.tr("Проверить файлы") : I18n.tr("Скачать модель");
+                    primary: true; enabled: !root.busy;
+                    clicked => { root.download(); }
+                }
+                ActionButton { text: I18n.tr("Источник и лицензия"); clicked => { root.help(2); } }
+            }
+        }
+        if root.engine-page : VerticalLayout {
+            alignment: start;
+            spacing: 8px;
+            SectionTitle { text: I18n.tr("Движок генерации карт"); }
+            Caption { text: I18n.tr("stable-diffusion.cpp запускает выбранную модель на этом устройстве."); }
+            if root.config.engine != "" : Caption { text: I18n.tr("Подключённый движок"); }
+            if root.config.engine != "" : Caption { text: root.config.engine; wrap: char-wrap; }
+            if root.engines.length == 0 : Caption { text: I18n.tr("Для этой платформы можно подключить собранный sd-cli вручную."); }
+            for build[index] in root.engines : VerticalLayout {
+                spacing: 4px;
+                ActionButton {
+                    text: build.title; selected: index == root.engine-index;
+                    enabled: !root.busy; clicked => { root.engine-index = index; }
+                }
+                Caption { text: build.description; }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                if root.engines.length > 0 : ActionButton {
+                    text: I18n.tr("Установить сборку"); primary: true;
+                    enabled: !root.busy && root.engine-index >= 0;
+                    clicked => { root.install(root.engine-index); }
+                }
+                ActionButton { text: I18n.tr("Выбрать sd-cli…"); enabled: !root.busy; clicked => { root.browse(); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton { text: I18n.tr("Официальные сборки"); clicked => { root.help(0); } }
+                ActionButton { text: I18n.tr("Драйверы и запуск"); clicked => { root.help(1); } }
+            }
+        }
+        if root.installing : ActionButton { text: I18n.tr("Отменить задачу"); clicked => { root.cancel(); } }
+        if root.status != "" : Caption { text: I18n.tr(root.status); }
+    }
+}

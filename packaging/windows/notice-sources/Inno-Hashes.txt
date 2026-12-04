@@ -1,0 +1,23 @@
+Components/MD5.pas
+{
+  MD5.pas: System.Hash.pas wrapper in the style of the old version of this file:
+
+  MD5.pas: Translated from C to Delphi by Jordan Russell on 2004-03-16.
+  Still in the public domain. The original C code was taken from dpkg.
+}
+
+Components/SHA1.pas
+{
+  SHA1.pas: System.Hash.pas wrapper in the style of the old version of this file:
+
+  SHA1.pas: SHA-1 hash implementation, based on RFC 3174 and MD5.pas
+  Author: Jordan Russell, 2010-02-24
+  License for SHA1.pas: Public domain, no copyright claimed
+}
+
+Components/SHA256.pas
+{
+  SHA256.pas: System.Hash.pas wrapper in the style of the old versions of MD5.pas and SHA1.pas
+  Author: Martijn Laan
+  License for SHA256.pas: Public domain, no copyright claimed
+}

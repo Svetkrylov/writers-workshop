@@ -1,0 +1,159 @@
+import { Item } from "item.slint";
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { ActionButton, Caption, CardPicture, SectionTitle, Style, Surface } from "style.slint";
+
+export struct TimelineMoment { key: string, label: string, tint: color, events: [Item] }
+
+export component TimelineCard inherits Surface {
+    in property <Item> item;
+    callback open(string);
+    min-height: contents.preferred-height;
+    border-color: hit.has-hover || keys.has-focus ? Style.accent : Style.border;
+    accessible-role: button;
+    accessible-label: root.item.title;
+    accessible-action-default => { root.open(root.item.key); }
+    forward-focus: keys;
+
+    contents := HorizontalLayout {
+        padding: 10px;
+        spacing: 9px;
+        if root.item.picture.width > 0 && Style.card-picture-position == 1 : CardPicture {
+            picture: root.item.picture; cross-axis-self-alignment: center;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            SectionTitle { text: root.item.title; horizontal-alignment: left; }
+            if root.item.summary != "" : Text {
+                text: root.item.summary; color: Style.ink; font-size: Style.text-size * 1px;
+                wrap: word-wrap; max-height: 44px; overflow: elide;
+            }
+            if root.item.tags != "" : Caption { text: root.item.tags; color: Style.tag-ink; horizontal-alignment: left; }
+        }
+        if root.item.picture.width > 0 && Style.card-picture-position != 1 : CardPicture {
+            picture: root.item.picture; cross-axis-self-alignment: center;
+        }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space { root.open(root.item.key); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { keys.focus(); root.open(root.item.key); } }
+}
+
+component Tick inherits Rectangle {
+    in property <TimelineMoment> moment;
+    in property <bool> selected;
+    callback choose();
+    height: 74px;
+    accessible-role: button;
+    accessible-label: root.moment.label + " · " + root.moment.events.length;
+    accessible-action-default => { root.choose(); }
+    forward-focus: focus;
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 1px;
+        width: root.selected || hover.has-hover || focus.has-focus ? 4px : 2px;
+        height: root.selected ? 29px : 20px;
+        border-radius: 2px;
+        background: root.selected || hover.has-hover || focus.has-focus ? Style.accent : root.moment.tint;
+        animate height, width, background { duration: 180ms; easing: ease-out; }
+    }
+    if root.moment.events.length > 1 : Text {
+        x: parent.width / 2 + 9px; y: 2px;
+        text: root.moment.events.length;
+        color: Style.accent;
+        font-size: (Style.text-size - 2) * 1px;
+    }
+    Caption {
+        x: 5px; y: 34px;
+        width: parent.width - 10px; height: 37px;
+        text: root.moment.label;
+        horizontal-alignment: center;
+        color: root.selected ? Style.accent : Style.ink;
+        overflow: elide;
+    }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space { root.choose(); return accept; }
+            return reject;
+        }
+    }
+    hover := TouchArea { mouse-cursor: pointer; clicked => { focus.focus(); root.choose(); } }
+}
+
+export component HorizontalTimeline inherits VerticalLayout {
+    in property <[TimelineMoment]> moments;
+    in-out property <string> selected;
+    in property <[Item]> events;
+    callback select(string);
+    callback open(string);
+    private property <length> tick-width: max(116px, Style.text-size * 8px);
+    spacing: 6px;
+
+    Rectangle {
+        vertical-stretch: 1;
+        min-height: 105px;
+        clip: true;
+        property <float> reveal: root.events.length > 0 ? 1 : 0;
+        animate reveal { duration: 210ms; easing: ease-out; }
+        if root.events.length > 0 : ScrollView {
+            x: 0px;
+            y: parent.height - self.height + 10px * (1 - parent.reveal);
+            width: parent.width; height: min(parent.height, moment-cards.preferred-height);
+            opacity: parent.reveal;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            moment-cards := VerticalLayout {
+                alignment: start;
+                spacing: 7px;
+                for entry in root.events : HorizontalLayout {
+                    TimelineCard { item: entry; max-width: 700px; horizontal-stretch: 2; open(id) => { root.open(id); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+        if root.events.length == 0 : Caption {
+            text: root.moments.length == 0 ? I18n.tr("Пока нет событий.") : I18n.tr("Выберите отметку на ленте времени.");
+            vertical-alignment: center;
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        ActionButton {
+            text: "‹"; accessible-label: I18n.tr("Предыдущие события"); text-alignment: center;
+            width: 32px; height: self.min-height; cross-axis-self-alignment: center;
+            enabled: rail.content-x < 0px;
+            clicked => { rail.content-x = min(0px, rail.content-x + rail.visible-width * 0.8); }
+        }
+        rail := ScrollView {
+            height: 95px;
+            vertical-scrollbar-policy: always-off;
+            mouse-drag-pan-enabled: true;
+            content-width: max(self.visible-width, root.tick-width * root.moments.length);
+            content-height: self.visible-height;
+            Rectangle {
+                x: 0px; y: 5px; height: 2px;
+                width: rail.content-width;
+                background: Style.accent;
+            }
+            for moment[index] in root.moments : Tick {
+                x: index * root.tick-width; y: 5px;
+                width: root.tick-width;
+                moment: moment;
+                selected: moment.key == root.selected;
+                choose => { root.select(root.selected == moment.key ? "" : moment.key); }
+            }
+        }
+        ActionButton {
+            text: "›"; accessible-label: I18n.tr("Следующие события"); text-alignment: center;
+            width: 32px; height: self.min-height; cross-axis-self-alignment: center;
+            enabled: rail.content-x > rail.visible-width - rail.content-width;
+            clicked => { rail.content-x = max(rail.visible-width - rail.content-width, rail.content-x - rail.visible-width * 0.8); }
+        }
+    }
+}

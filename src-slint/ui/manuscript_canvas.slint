@@ -1,0 +1,223 @@
+import { ScrollView } from "scroll.slint";
+import { Style, Surface } from "style.slint";
+
+export struct WritingCanvasRequest {
+    source: string, font: string, size: int, spacing: int, ink: color, wrap: bool, width: float,
+    view-x: float, view-y: float, view-width: float, view-height: float, scale: float,
+    anchor: int, caret: int, selection-colour: color,
+}
+
+export struct WritingCanvasFrame {
+    image: image, content-width: float, content-height: float, caret-x: float,
+    caret-y: float, caret-height: float,
+}
+
+export struct CanvasSelection { start: int, end: int }
+
+export component ManuscriptCanvas inherits ScrollView {
+    in property <string> source;
+    in property <string> plain;
+    in property <string> font;
+    in property <int> size;
+    in property <int> spacing;
+    in property <length> page-width;
+    in property <length> inset;
+    in property <color> paper;
+    in property <color> ink;
+    in property <bool> archived;
+    in property <bool> preview;
+    in property <bool> wrap;
+    in property <string> label;
+    out property <int> anchor;
+    out property <int> caret;
+    out property <bool> has-selection: root.anchor != root.caret;
+
+    pure callback draw(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback measure(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback hit(float, float, bool) -> CanvasSelection;
+    pure callback move-vertically(int, int) -> int;
+    callback edited(string, int, int);
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    private property <length> page-left: max(18px, (root.visible-width - root.page-width) / 2);
+    private property <length> page-top: 14px;
+    private property <length> text-left: root.page-left + root.inset;
+    private property <length> text-top: root.page-top + root.inset;
+    private property <bool> blink: true;
+    private property <length> editing-x;
+    private property <length> editing-y;
+    private property <WritingCanvasFrame> metrics: !root.visible ? {} : root.measure({
+        source: root.source, font: root.font, size: root.size, spacing: root.spacing, ink: root.ink,
+        wrap: root.wrap, width: max(1px, root.page-width - 2 * root.inset) / 1px,
+        scale: 1px / 1phx, caret: root.caret,
+    });
+    private property <WritingCanvasFrame> frame: !root.visible ? {} : root.draw({
+        source: root.source, font: root.font, size: root.size, spacing: root.spacing, ink: root.ink,
+        wrap: root.wrap, width: max(1px, root.page-width - 2 * root.inset) / 1px,
+        view-x: (-root.content-x - root.text-left) / 1px,
+        view-y: (-root.content-y - root.text-top) / 1px,
+        view-width: root.visible-width / 1px, view-height: root.visible-height / 1px,
+        scale: 1px / 1phx,
+        anchor: root.anchor, caret: root.caret, selection-colour: Style.field-selection,
+    });
+
+    content-width: max(self.visible-width, sheet.x + sheet.width + 18px);
+    content-height: max(self.visible-height, sheet.y + sheet.height + 14px);
+    horizontal-scrollbar-policy: root.wrap ? always-off : as-needed;
+    forward-focus: input;
+
+    init => { root.sync-text(); }
+    changed plain => { root.sync-text(); }
+    function sync-text() {
+        if input.text != root.plain { input.text = root.plain; }
+    }
+
+    public function focus-editor() {
+        if !input.has-focus {
+            root.sync-text();
+            input.focus();
+            input.set-selection-offsets(root.anchor, root.caret);
+        }
+    }
+    public function select-text(start: int, end: int) {
+        root.sync-text();
+        input.set-selection-offsets(start, end);
+        root.read-selection();
+    }
+    function read-selection() {
+        root.anchor = input.anchor-position-byte-offset;
+        root.caret = input.cursor-position-byte-offset;
+    }
+    public function clipboard(action: int) {
+        root.focus-editor();
+        if action == 1 { input.cut(); }
+        if action == 2 { input.copy(); }
+        if action == 3 { input.paste(); }
+        if action == 4 { input.select-all(); }
+    }
+
+    function reveal-caret() {
+        if !root.visible || !input.has-focus { return; }
+        let x = root.text-left + root.metrics.caret-x * 1px;
+        let y = root.text-top + root.metrics.caret-y * 1px;
+        let bottom = y + root.metrics.caret-height * 1px;
+        if bottom + root.content-y > root.visible-height - 14px {
+            root.content-y = clamp(root.visible-height - bottom - 14px, root.visible-height - root.content-height, 0px);
+        } else if y + root.content-y < 14px {
+            root.content-y = min(0px, 14px - y);
+        }
+        if !root.wrap {
+            if x + root.content-x > root.visible-width - 18px {
+                root.content-x = clamp(root.visible-width - x - 18px, root.visible-width - root.content-width, 0px);
+            } else if x + root.content-x < 18px { root.content-x = min(0px, 18px - x); }
+        }
+    }
+
+    changed caret => { root.blink = true; root.reveal-caret(); }
+    changed preview => {
+        if root.preview {
+            root.editing-x = root.content-x;
+            root.editing-y = root.content-y;
+            root.content-x = 0px;
+            root.content-y = 0px;
+        } else {
+            root.content-x = root.editing-x;
+            root.content-y = root.editing-y;
+        }
+    }
+
+    Timer {
+        interval: 530ms;
+        running: root.visible && input.has-focus && !root.preview && !root.archived && !root.has-selection;
+        triggered => { root.blink = !root.blink; }
+    }
+
+    sheet := Surface {
+        x: root.page-left;
+        y: root.page-top;
+        width: root.wrap ? root.page-width : max(root.page-width, root.metrics.content-width * 1px + 2 * root.inset);
+        height: max(root.visible-height - 28px, root.metrics.content-height * 1px + 2 * root.inset);
+        background: root.paper;
+        border-color: input.has-focus && !root.preview ? Style.field-focus : Style.field-border;
+    }
+
+    Image {
+        x: -root.content-x; y: -root.content-y;
+        width: root.visible-width; height: root.visible-height;
+        image-fit: fill;
+        source: root.frame.image;
+        accessible-role: none;
+    }
+
+    Rectangle {
+        x: root.text-left + root.metrics.caret-x * 1px;
+        y: root.text-top + root.metrics.caret-y * 1px;
+        width: clamp(self.height / 14, 1px, 5px);
+        height: root.metrics.caret-height * 1px;
+        background: root.ink;
+        visible: root.visible && root.blink && input.has-focus && !root.preview && !root.archived && !root.has-selection;
+        accessible-role: none;
+    }
+
+    input := TextInput {
+        x: root.text-left + root.metrics.caret-x * 1px;
+        y: root.text-top + root.metrics.caret-y * 1px;
+        width: 1px; height: max(1px, root.metrics.caret-height * 1px);
+        opacity: 0;
+        enabled: root.visible;
+        single-line: false;
+        wrap: no-wrap;
+        read-only: root.archived;
+        accessible-label: root.label;
+        edited => {
+            root.read-selection();
+            root.edited(self.text, root.anchor, root.caret);
+        }
+        cursor-position-changed(_) => { if self.has-focus { root.read-selection(); } }
+        changed has-selection => { if self.has-focus { root.read-selection(); } }
+        changed has-focus => { root.blink = true; }
+        key-pressed(event) => {
+            if !event.modifiers.control && !event.modifiers.meta
+                && (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                let at = root.move-vertically(root.caret, event.text == Key.UpArrow ? -1 : 1);
+                root.select-text(event.modifiers.shift ? root.anchor : at, at);
+                return accept;
+            }
+            return root.key-pressed(event);
+        }
+    }
+
+    if input.preedit-text != "" && input.has-focus : Text {
+        x: input.x; y: input.y;
+        text: input.preedit-text;
+        font-family: root.font; font-size: root.size * 1px;
+        color: root.ink;
+        accessible-role: none;
+    }
+
+    pointer := TouchArea {
+        x: -root.content-x; y: -root.content-y;
+        width: root.visible-width; height: root.visible-height;
+        mouse-cursor: text;
+        property <int> drag-anchor;
+        function pick(word: bool) -> CanvasSelection {
+            return root.hit((self.x + self.mouse-x - root.text-left) / 1px,
+                (self.y + self.mouse-y - root.text-top) / 1px, word);
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                let selection = self.pick(false);
+                self.drag-anchor = event.modifiers.shift ? root.anchor : selection.start;
+                root.focus-editor();
+                root.select-text(self.drag-anchor, selection.end);
+            }
+        }
+        moved => {
+            if self.pressed { root.select-text(self.drag-anchor, self.pick(false).end); }
+        }
+        double-clicked => {
+            let selection = self.pick(true);
+            root.select-text(selection.start, selection.end);
+        }
+    }
+}

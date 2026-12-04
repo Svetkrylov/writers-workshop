@@ -1,0 +1,1235 @@
+use crate::{
+    connections::{self, AnalysisRequest},
+    diagnostics::{Measurement, Operation, Outcome as DiagnosticOutcome},
+    local_model::{self, JobControl, LocalProfile, CACHE_TYPES, RESERVE_CHOICES},
+    map_prompt::{MapContext, MapPrompt},
+    map_renderer::{self, RenderInput, Rendered},
+    model_assets,
+    settings::Result,
+    view,
+    writing_workflow::WritingRevision,
+    AnalysisItem, App, ArchiveWindow, LocalAdvice, LocalConfig, MapGeneratorOption,
+    MapRenderConfig,
+};
+use slint::{ComponentHandle, Model, TimerMode};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::{mpsc, Arc},
+    thread,
+    time::Duration,
+};
+use writer_archive_core::{
+    analysis::{
+        pipeline::{AnalysisDraft, MAX_INPUT_BYTES},
+        AnalysisLanguage, Excerpt,
+    },
+    model::{RelativeOrder, World},
+};
+
+pub struct PendingAnalysis {
+    project: String,
+    title: String,
+    body: String,
+    draft: AnalysisDraft,
+    marked: HashSet<String>,
+}
+
+struct AnalysisInput {
+    title: String,
+    body: String,
+    language: AnalysisLanguage,
+    via_api: bool,
+}
+
+pub struct LocalJob {
+    receiver: mpsc::Receiver<Update>,
+    control: Arc<JobControl>,
+    map_project: Option<String>,
+    map_assets: bool,
+    measurement: Option<Measurement>,
+}
+
+enum Update {
+    Progress(String),
+    Done(std::result::Result<Outcome, String>),
+}
+
+enum Outcome {
+    Tested(String),
+    Assessed(local_model::Assessment),
+    Engine(PathBuf, bool),
+    Model(PathBuf),
+    Draft(Box<PendingAnalysis>),
+    Revision(Box<WritingRevision>),
+    MapPrompt(String, MapPrompt),
+    MapImage(String, Rendered),
+    MapWeights,
+    MapEngine(PathBuf, String),
+}
+
+impl Drop for LocalJob {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+
+pub fn start_polling(window: &ArchiveWindow, app: &Rc<RefCell<App>>) {
+    let weak_app = Rc::downgrade(app);
+    let weak_window = window.as_weak();
+    app.borrow()
+        .model_timer
+        .start(TimerMode::Repeated, Duration::from_millis(150), move || {
+            if let Some((app, window)) = weak_app.upgrade().zip(weak_window.upgrade()) {
+                if let Ok(mut state) = app.try_borrow_mut() {
+                    state.poll_local(&window);
+                    state.poll_writing(&window);
+                    state.poll_project_transfer(&window);
+                }
+            }
+        });
+}
+
+fn profile(config: LocalConfig) -> Result<LocalProfile> {
+    let context = u32::try_from(config.context_tokens)
+        .map_err(|_| "Укажите длину контекста от 4K до 256K.")?;
+    local_model::validate_context(context)?;
+    let cache = *CACHE_TYPES
+        .get(config.cache_index as usize)
+        .ok_or("Выберите тип KV-кэша.")?;
+    let profile = LocalProfile {
+        server: PathBuf::from(config.server.trim()),
+        model: PathBuf::from(config.model.trim()),
+        gpu: config.gpu,
+        context,
+        cache: cache.into(),
+        flags: config.flags.trim().into(),
+        reserve: *RESERVE_CHOICES
+            .get(config.reserve_index as usize)
+            .ok_or("Выберите запас производительности.")?,
+    };
+    profile.validate_flags()?;
+    Ok(profile)
+}
+
+impl App {
+    pub fn enqueue_map_prompt(
+        &mut self,
+        window: &ArchiveWindow,
+        project: String,
+        context: MapContext,
+        external: bool,
+    ) -> Result<()> {
+        let net = &self.preferences.connections;
+        let api = if external {
+            if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
+                return Err("Сохраните URL и модель в настройках внешнего API.".into());
+            }
+            Some((
+                crate::connections::endpoint(&net.api_url)?,
+                net.api_model.clone(),
+            ))
+        } else {
+            None
+        };
+        let profile = self.preferences.local_model.clone();
+        let project_id = project.clone();
+        self.spawn_local(
+            window,
+            Operation::MapPrompt,
+            "Подготовка промпта карты…",
+            move |control, _| {
+                let prompt = if let Some((url, model)) = api {
+                    crate::connections::map_prompt(url, &model, &context)?
+                } else {
+                    local_model::map_prompt(&profile, &context, control)?
+                };
+                Ok(Outcome::MapPrompt(project, prompt))
+            },
+        )?;
+        self.mark_map_job(window, project_id, "Подготовка промпта карты…");
+        Ok(())
+    }
+
+    fn mark_map_job(&mut self, window: &ArchiveWindow, project: String, message: &str) {
+        if let Some(job) = &mut self.local_job {
+            job.map_project = Some(project);
+        }
+        window.set_map_busy(true);
+        window.set_map_status(message.into());
+    }
+
+    fn map_renderer_folder(&self) -> PathBuf {
+        self.local_storage.join("map-renderer")
+    }
+
+    pub fn setup_map_renderer(&self, window: &ArchiveWindow) {
+        let config = &self.preferences.map_renderer;
+        let index = config.model.min(map_renderer::MODELS.len() - 1);
+        let model = &map_renderer::MODELS[index];
+        let weights_ready = model.installed(&self.map_renderer_folder());
+        let engine_ready = config.engine.as_ref().is_some_and(|path| path.is_file());
+        window.set_map_render_config(MapRenderConfig {
+            enabled: config.enabled,
+            model_index: index as i32,
+            weights_ready,
+            ready: config.enabled && engine_ready && weights_ready,
+            sketch: model.sketch,
+            model_name: model.name.into(),
+            engine: config
+                .engine
+                .as_ref()
+                .map(|path| path.to_string_lossy().as_ref().into())
+                .unwrap_or_default(),
+        });
+        window.set_map_generator_options(view::rows(
+            map_renderer::MODELS
+                .iter()
+                .map(|model| MapGeneratorOption {
+                    title: model.name.into(),
+                    description: crate::i18n::text(model.description).into(),
+                })
+                .collect(),
+        ));
+        window.set_map_engine_options(view::rows(
+            map_renderer::builds()
+                .iter()
+                .map(|build| MapGeneratorOption {
+                    title: build.label.into(),
+                    description: crate::i18n::text(build.description).into(),
+                })
+                .collect(),
+        ));
+    }
+
+    pub fn enable_map_render(&mut self, window: &ArchiveWindow, enabled: bool) -> Result<()> {
+        let mut next = self.preferences.clone();
+        next.map_renderer.enabled = enabled;
+        self.persist(next)?;
+        self.setup_map_renderer(window);
+        Ok(())
+    }
+
+    pub fn select_map_generator(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        let index = usize::try_from(index)?;
+        map_renderer::MODELS
+            .get(index)
+            .ok_or("Выберите генератор карт.")?;
+        let mut next = self.preferences.clone();
+        next.map_renderer.model = index;
+        self.persist(next)?;
+        self.setup_map_renderer(window);
+        Ok(())
+    }
+
+    fn mark_map_assets_job(&mut self, window: &ArchiveWindow, message: &str) {
+        if let Some(job) = &mut self.local_job {
+            job.map_assets = true;
+        }
+        window.set_map_assets_busy(true);
+        window.set_map_assets_status(message.into());
+    }
+
+    pub fn download_map_generator(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let model = map_renderer::MODELS
+            .get(self.preferences.map_renderer.model)
+            .ok_or("Выберите генератор карт.")?;
+        let folder = self.map_renderer_folder();
+        let message = "Подготовка загрузки модели карт…";
+        self.spawn_local(
+            window,
+            Operation::DownloadWeights,
+            message,
+            move |control, progress| {
+                model.download(&folder, control, progress)?;
+                Ok(Outcome::MapWeights)
+            },
+        )?;
+        self.mark_map_assets_job(window, message);
+        Ok(())
+    }
+
+    pub fn install_map_engine(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        let build = map_renderer::builds()
+            .get(index as usize)
+            .ok_or("Выберите сборку движка карт.")?;
+        let folder = self.map_renderer_folder();
+        let message = "Установка движка карт…";
+        self.spawn_local(
+            window,
+            Operation::InstallEngine,
+            message,
+            move |control, progress| {
+                Ok(Outcome::MapEngine(
+                    build.install(&folder, control, progress)?,
+                    build.backend.into(),
+                ))
+            },
+        )?;
+        self.mark_map_assets_job(window, message);
+        Ok(())
+    }
+
+    pub fn browse_map_engine(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let dialog = rfd::FileDialog::new().set_title(crate::i18n::text("Выберите sd-cli"));
+        let dialog = if cfg!(windows) {
+            dialog.add_filter(crate::i18n::text("Программа"), &["exe"])
+        } else {
+            dialog
+        };
+        let Some(program) = dialog.pick_file() else {
+            return Ok(());
+        };
+        let expected = if cfg!(windows) {
+            "sd-cli.exe"
+        } else {
+            "sd-cli"
+        };
+        if program.file_name().and_then(|name| name.to_str()) != Some(expected) {
+            return Err(format!("Выберите файл {expected} из распакованной сборки.").into());
+        }
+        let message = "Проверка движка карт…";
+        self.spawn_local(
+            window,
+            Operation::InstallEngine,
+            message,
+            move |control, _| {
+                map_renderer::validate_engine(&program, control)?;
+                Ok(Outcome::MapEngine(program, String::new()))
+            },
+        )?;
+        self.mark_map_assets_job(window, message);
+        Ok(())
+    }
+
+    pub fn map_render_help(&self, page: i32) -> Result<()> {
+        let url = match page {
+            0 => map_renderer::RELEASES,
+            1 => map_renderer::INSTALL_GUIDE,
+            _ => {
+                map_renderer::MODELS
+                    .get(self.preferences.map_renderer.model)
+                    .ok_or("Выберите генератор карт.")?
+                    .source
+            }
+        };
+        open_help_url(url)
+    }
+
+    pub fn enqueue_map_render(
+        &mut self,
+        window: &ArchiveWindow,
+        project: String,
+        input: RenderInput,
+    ) -> Result<()> {
+        let profile = self.preferences.map_renderer.clone();
+        let folder = self.map_renderer_folder();
+        let project_id = project.clone();
+        let message = "Подготовка генерации карты…";
+        self.spawn_local(
+            window,
+            Operation::MapImage,
+            message,
+            move |control, progress| {
+                Ok(Outcome::MapImage(
+                    project,
+                    map_renderer::render(&folder, &profile, input, control, progress)?,
+                ))
+            },
+        )?;
+        self.mark_map_job(window, project_id, message);
+        Ok(())
+    }
+
+    pub fn setup_local_profile(&self, window: &ArchiveWindow) {
+        let current = &self.preferences.local_model;
+        window.set_local_config(LocalConfig {
+            server: current.server.to_string_lossy().as_ref().into(),
+            model: current.model.to_string_lossy().as_ref().into(),
+            gpu: current.gpu,
+            context_tokens: local_model::normalize_context(current.context) as i32,
+            cache_index: CACHE_TYPES
+                .iter()
+                .position(|kind| *kind == current.cache)
+                .unwrap_or(1) as i32,
+            reserve_index: RESERVE_CHOICES
+                .iter()
+                .position(|reserve| *reserve == current.reserve)
+                .unwrap_or(2) as i32,
+            variant: 0,
+            flags: current.flags.as_str().into(),
+        });
+        self.show_local_variants(window);
+    }
+
+    pub fn show_local_variants(&self, window: &ArchiveWindow) {
+        window.set_local_variants(view::strings(model_assets::model_labels()));
+        window.set_local_manual_downloads(slint::ModelRc::new(slint::VecModel::from(
+            model_assets::manual_downloads(),
+        )));
+        window.set_cache_choices(view::strings(CACHE_TYPES.map(str::to_owned)));
+        self.show_local_model_name(window);
+    }
+
+    fn show_local_model_name(&self, window: &ArchiveWindow) {
+        let profile = &self.preferences.local_model;
+        let name = profile
+            .model
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or_default();
+        window.set_local_model_name(
+            if profile.server.as_os_str().is_empty() || name.is_empty() {
+                "".into()
+            } else {
+                format!(
+                    "{name} · {} · {}",
+                    if profile.gpu { "GPU" } else { "CPU" },
+                    profile.context
+                )
+                .into()
+            },
+        );
+    }
+
+    pub fn choose_local_file(&self, window: &ArchiveWindow, engine: bool) -> Result<()> {
+        let mut dialog = rfd::FileDialog::new();
+        if engine && cfg!(windows) {
+            dialog = dialog.add_filter("llama-server", &["exe"]);
+        }
+        if !engine {
+            dialog = dialog.add_filter(crate::i18n::text("Модели"), &["gguf"]);
+        }
+        if let Some(path) = dialog.pick_file() {
+            let mut config = window.get_local_config();
+            if engine {
+                config.server = local_model::validate_server(&path)?
+                    .to_string_lossy()
+                    .as_ref()
+                    .into();
+            } else {
+                config.model = local_model::validate_model(&path)?
+                    .to_string_lossy()
+                    .as_ref()
+                    .into();
+            }
+            window.set_local_config(config);
+        }
+        Ok(())
+    }
+
+    pub fn save_local_profile(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let mut chosen = profile(window.get_local_config())?;
+        if !chosen.server.as_os_str().is_empty() {
+            chosen.server = local_model::validate_server(&chosen.server)?;
+        }
+        if !chosen.model.as_os_str().is_empty() {
+            chosen.model = local_model::validate_model(&chosen.model)?;
+        }
+        let mut preferences = self.preferences.clone();
+        preferences.local_model = chosen;
+        self.persist(preferences)?;
+        self.show_local_model_name(window);
+        window.set_local_status("Профиль локальной модели сохранён.".into());
+        Ok(())
+    }
+
+    pub fn download_local_engine(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let storage = self.local_storage.clone();
+        let gpu = window.get_local_config().gpu;
+        self.spawn_local(
+            window,
+            Operation::InstallEngine,
+            "Подготовка установки llama.cpp…",
+            move |control, progress| {
+                Ok(Outcome::Engine(
+                    model_assets::install_engine(&storage, gpu, control, progress)?,
+                    gpu,
+                ))
+            },
+        )
+    }
+
+    pub fn download_local_model(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let storage = self.local_storage.clone();
+        let index = window.get_local_config().variant as usize;
+        self.spawn_local(
+            window,
+            Operation::DownloadWeights,
+            "Подготовка загрузки модели…",
+            move |control, progress| {
+                Ok(Outcome::Model(model_assets::download_model(
+                    &storage, index, control, progress,
+                )?))
+            },
+        )
+    }
+
+    pub fn test_local_model(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let profile = profile(window.get_local_config())?;
+        self.spawn_local(
+            window,
+            Operation::TestModel,
+            "Проверка запуска llama.cpp и модели…",
+            move |control, _| Ok(Outcome::Tested(local_model::probe(&profile, control)?)),
+        )
+    }
+
+    pub fn assess_local_model(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let profile = profile(window.get_local_config())?;
+        window.set_local_advice(LocalAdvice::default());
+        self.spawn_local(
+            window,
+            Operation::AssessModel,
+            "Оценка памяти через llama.cpp…",
+            move |control, _| Ok(Outcome::Assessed(local_model::assess(&profile, control)?)),
+        )
+    }
+
+    pub fn cancel_local_job(&self, window: &ArchiveWindow) {
+        if let Some(job) = &self.local_job {
+            job.control.cancel();
+            window.set_local_status("Отмена задачи…".into());
+            if window.get_map_busy() {
+                window.set_map_status("Отмена задачи карты…".into());
+            }
+            if window.get_map_assets_busy() {
+                window.set_map_assets_status("Отмена загрузки или проверки…".into());
+            }
+        }
+    }
+
+    pub fn refresh_analysis_sources(&self, window: &ArchiveWindow) {
+        if let Some(world) = &self.world {
+            window.set_analysis_sources(view::strings(
+                std::iter::once(crate::i18n::text("Вставленный текст"))
+                    .chain(world.sources.iter().map(|source| source.title.clone())),
+            ));
+        }
+    }
+
+    pub fn open_analysis(&mut self, window: &ArchiveWindow, source_id: Option<&str>) -> Result<()> {
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        self.refresh_analysis_sources(window);
+        if let Some(id) = source_id {
+            let index = world
+                .sources
+                .iter()
+                .position(|source| source.id == id)
+                .ok_or("Источник не найден.")?;
+            window.set_analysis_source_index(index as i32 + 1);
+        }
+        window.set_form(0);
+        window.set_page(5);
+        Ok(())
+    }
+
+    pub fn reset_analysis_form(&self, window: &ArchiveWindow) {
+        window.set_analysis_source_index(0);
+        window.set_analysis_title("".into());
+        window.set_analysis_text("".into());
+        self.show_analysis_draft(window);
+    }
+
+    pub fn start_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        if self.local_drafts.contains_key(&world.project.id) {
+            return Err("Сохраните текущий черновик или начните новый разбор.".into());
+        }
+        let index = window.get_analysis_source_index();
+        let (title, body) = if index > 0 {
+            let source = world
+                .sources
+                .get(index as usize - 1)
+                .ok_or("Источник не найден.")?;
+            let source = self.archive.source(&world.project.id, &source.id)?;
+            (source.info.title, source.body)
+        } else {
+            let title = window.get_analysis_title().trim().to_owned();
+            let title = if title.is_empty() {
+                "Заметки для анализа".into()
+            } else {
+                title
+            };
+            (title, window.get_analysis_text().to_string())
+        };
+        let language = match window.get_analysis_language() {
+            1 => AnalysisLanguage::Russian,
+            2 => AnalysisLanguage::English,
+            _ => AnalysisLanguage::Source,
+        };
+        self.enqueue_analysis(
+            window,
+            AnalysisInput {
+                title,
+                body,
+                language,
+                via_api: window.get_analysis_via_api(),
+            },
+        )
+    }
+
+    pub fn start_writing_analysis(
+        &mut self,
+        window: &ArchiveWindow,
+        title: String,
+        body: String,
+        english: bool,
+        via_api: bool,
+    ) -> Result<()> {
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        if self.local_drafts.contains_key(&world.project.id) {
+            return Err("Сохраните текущий черновик или начните новый разбор.".into());
+        }
+        let language = if english {
+            AnalysisLanguage::English
+        } else {
+            AnalysisLanguage::Russian
+        };
+        if !via_api {
+            self.enqueue_analysis(
+                window,
+                AnalysisInput {
+                    title: title.clone(),
+                    body: body.clone(),
+                    language,
+                    via_api,
+                },
+            )?;
+        }
+        window.set_analysis_source_index(0);
+        window.set_analysis_via_api(via_api);
+        window.set_analysis_language(if english { 2 } else { 1 });
+        window.set_analysis_title(title.into());
+        window.set_analysis_text(body.into());
+        window.set_form(0);
+        window.set_page(5);
+        Ok(())
+    }
+
+    fn enqueue_analysis(&mut self, window: &ArchiveWindow, input: AnalysisInput) -> Result<()> {
+        let AnalysisInput {
+            title,
+            body,
+            language,
+            via_api,
+        } = input;
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        if self.local_drafts.contains_key(&world.project.id) {
+            return Err("Сохраните текущий черновик или начните новый разбор.".into());
+        }
+        if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
+            return Err("Вставьте текст или выберите источник объёмом до 8 МиБ.".into());
+        }
+        if title.chars().count() > 180 {
+            return Err("В названии допустимо до 180 символов.".into());
+        }
+        let project = world.project.id.clone();
+        let profile = self.preferences.local_model.clone();
+        let api = if via_api {
+            let net = &self.preferences.connections;
+            if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
+                return Err("Сохраните URL и модель внешнего API в настройках.".into());
+            }
+            Some((connections::endpoint(&net.api_url)?, net.api_model.clone()))
+        } else {
+            None
+        };
+        let period = self.period(&project);
+        let mut prompts = self.preferences.prompts.clone();
+        for stage in writer_archive_core::analysis::PromptStage::ALL {
+            prompts.set(stage, &crate::localized_prompt(&self.preferences, stage))?;
+        }
+        let folder = self.data_folder().to_owned();
+        self.spawn_local(
+            window,
+            Operation::Analysis,
+            if via_api {
+                "Подготовка анализа через API…"
+            } else {
+                "Подготовка локального анализа…"
+            },
+            move |control, progress| {
+                let context = period.filter_context(
+                    writer_archive_core::storage::Archive::new(folder)?.world(&project)?,
+                );
+                let draft = match api {
+                    Some((url, model)) => connections::analyze(
+                        url,
+                        &model,
+                        AnalysisRequest {
+                            body: &body,
+                            prompts: &prompts,
+                            world: Some(&context),
+                            language,
+                        },
+                        control,
+                        progress,
+                    )?,
+                    None => local_model::analyze(
+                        &profile,
+                        &body,
+                        &prompts,
+                        Some(&context),
+                        language,
+                        control,
+                        progress,
+                    )?,
+                };
+                Ok(Outcome::Draft(Box::new(PendingAnalysis {
+                    project,
+                    title,
+                    body,
+                    draft,
+                    marked: HashSet::new(),
+                })))
+            },
+        )
+    }
+
+    pub fn start_writing_revision(
+        &mut self,
+        window: &ArchiveWindow,
+        mut request: WritingRevision,
+        instruction: String,
+    ) -> Result<()> {
+        let profile = self.preferences.local_model.clone();
+        self.spawn_local(
+            window,
+            Operation::EditorRevision,
+            "Подготовка локальной правки…",
+            move |control, progress| {
+                progress("Локальная модель редактирует выделение…".into());
+                request.replacement =
+                    local_model::rewrite(&profile, &instruction, &request.selected, control)?;
+                Ok(Outcome::Revision(Box::new(request)))
+            },
+        )
+    }
+
+    pub fn discard_analysis(&mut self, window: &ArchiveWindow) {
+        if let Some(world) = &self.world {
+            self.local_drafts.remove(&world.project.id);
+        }
+        self.show_analysis_draft(window);
+        window.set_local_status("Можно запустить новый разбор.".into());
+    }
+
+    pub fn mark_analysis_item(&mut self, window: &ArchiveWindow, index: i32, checked: bool) {
+        let rows = window.get_analysis_items();
+        if let Some(mut item) = rows.row_data(index as usize) {
+            if !item.selectable {
+                return;
+            }
+            if let Some(draft) = self
+                .world
+                .as_ref()
+                .and_then(|world| self.local_drafts.get_mut(&world.project.id))
+            {
+                if checked {
+                    draft.marked.insert(item.key.to_string());
+                } else {
+                    draft.marked.remove(item.key.as_str());
+                }
+            }
+            item.checked = checked;
+            rows.set_row_data(index as usize, item);
+            window.set_analysis_marked(rows.iter().filter(|entry| entry.checked).count() as i32);
+        }
+    }
+
+    pub fn apply_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        let draft = self
+            .local_drafts
+            .get(&world.project.id)
+            .ok_or("Нет готового черновика.")?;
+        let keys: HashSet<_> = window
+            .get_analysis_items()
+            .iter()
+            .filter(|entry| entry.checked)
+            .map(|entry| entry.key.to_string())
+            .collect();
+        let reviewed = draft.draft.selected(&keys)?;
+        let applied = self.archive.append_reviewed_analysis(
+            &world.project.id,
+            draft.title.clone(),
+            draft.body.clone(),
+            reviewed,
+        )?;
+        self.local_drafts.remove(&world.project.id);
+        self.reload(window)?;
+        self.refresh_analysis_sources(window);
+        self.reset_analysis_form(window);
+        window.set_local_status(
+            format!(
+                "Сохранено в проекте · карточек {} · сведений {} · связей {} · тегов {}.",
+                applied.records, applied.facts, applied.relations, applied.tags
+            )
+            .into(),
+        );
+        Ok(())
+    }
+
+    fn spawn_local(
+        &mut self,
+        window: &ArchiveWindow,
+        operation: Operation,
+        status: &str,
+        task: impl FnOnce(&JobControl, &mut dyn FnMut(String)) -> Result<Outcome> + Send + 'static,
+    ) -> Result<()> {
+        if self.local_job.is_some() {
+            return Err("Дождитесь завершения текущей задачи модели.".into());
+        }
+        let measurement = self.diagnostics.begin(operation);
+        let (sender, receiver) = mpsc::channel();
+        let control = Arc::new(JobControl::default());
+        let worker = control.clone();
+        thread::Builder::new()
+            .name("archive-local-model".into())
+            .spawn(move || {
+                let mut progress = |message| {
+                    let _ = sender.send(Update::Progress(message));
+                };
+                let result = task(&worker, &mut progress);
+                let result = worker
+                    .check()
+                    .and(result)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(Update::Done(result));
+            })?;
+        self.local_job = Some(LocalJob {
+            receiver,
+            control,
+            map_project: None,
+            map_assets: false,
+            measurement,
+        });
+        window.set_local_busy(true);
+        window.set_local_status(status.into());
+        Ok(())
+    }
+
+    fn poll_local(&mut self, window: &ArchiveWindow) {
+        while let Some(job) = self.local_job.as_mut() {
+            let map_assets = job.map_assets;
+            let map_job = job.map_project.as_ref().is_some_and(|id| {
+                self.world
+                    .as_ref()
+                    .is_some_and(|world| &world.project.id == id)
+            });
+            match job.receiver.try_recv() {
+                Ok(Update::Progress(message)) => {
+                    if map_job {
+                        window.set_map_status(message.as_str().into());
+                    }
+                    if map_assets {
+                        window.set_map_assets_status(message.as_str().into());
+                    }
+                    window.set_local_status(message.into());
+                }
+                Ok(Update::Done(result)) => {
+                    let measurement = job.measurement.take();
+                    let cancelled = job.control.check().is_err();
+                    self.local_job = None;
+                    window.set_local_busy(false);
+                    window.set_map_busy(false);
+                    window.set_map_assets_busy(false);
+                    let result = result
+                        .map_err(|error| -> Box<dyn std::error::Error> { error.into() })
+                        .and_then(|outcome| {
+                            if cancelled && matches!(outcome, Outcome::Draft(_)) {
+                                return Err("Задача отменена.".into());
+                            }
+                            self.complete_local(window, outcome)
+                        });
+                    self.diagnostics.complete(
+                        measurement,
+                        match (result.is_ok(), cancelled) {
+                            (true, _) => DiagnosticOutcome::Ok,
+                            (false, true) => DiagnosticOutcome::Cancelled,
+                            (false, false) => DiagnosticOutcome::Error,
+                        },
+                    );
+                    if let Err(error) = result {
+                        window.set_local_status(error.to_string().into());
+                        if map_job {
+                            window.set_map_status(error.to_string().into());
+                        }
+                        if map_assets {
+                            window.set_map_assets_status(error.to_string().into());
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.diagnostics
+                        .complete(job.measurement.take(), DiagnosticOutcome::Interrupted);
+                    self.local_job = None;
+                    window.set_local_busy(false);
+                    window.set_map_busy(false);
+                    window.set_map_assets_busy(false);
+                    if map_job {
+                        window.set_map_status("Задача карты прервалась.".into());
+                    }
+                    if map_assets {
+                        window
+                            .set_map_assets_status("Установка генератора карт прервалась.".into());
+                    }
+                    window
+                        .set_local_status("Задача локальной модели неожиданно завершилась.".into());
+                }
+            }
+        }
+    }
+
+    fn complete_local(&mut self, window: &ArchiveWindow, result: Outcome) -> Result<()> {
+        match result {
+            Outcome::Tested(message) => window.set_local_status(message.into()),
+            Outcome::MapPrompt(project, prompt) => {
+                self.show_map_prompt(window, &project, prompt);
+                window.set_local_status("Промпт карты готов.".into());
+            }
+            Outcome::MapImage(project, result) => {
+                self.show_generated_map(window, &project, result)?;
+                window.set_local_status("Изображение карты готово.".into());
+            }
+            Outcome::MapWeights => {
+                self.setup_map_renderer(window);
+                window.set_map_assets_status("Все файлы модели проверены и готовы.".into());
+            }
+            Outcome::MapEngine(path, backend) => {
+                let mut next = self.preferences.clone();
+                next.map_renderer.engine = Some(path);
+                next.map_renderer.backend = backend;
+                self.persist(next)?;
+                self.setup_map_renderer(window);
+                window.set_map_assets_status("Движок карт подключён.".into());
+            }
+            Outcome::Revision(revision) => {
+                self.finish_writing_revision(window, *revision);
+                window.set_local_status("Правка готова к просмотру.".into());
+            }
+            Outcome::Assessed(assessment) => {
+                let mut advice = LocalAdvice {
+                    summary: assessment.summary.into(),
+                    ..Default::default()
+                };
+                if let Some(recommended) = assessment.recommended {
+                    advice.context_tokens = recommended.context as i32;
+                    advice.cache_index = CACHE_TYPES
+                        .iter()
+                        .position(|cache| *cache == recommended.cache)
+                        .unwrap_or_default() as i32;
+                    advice.flags = recommended.flags.into();
+                    advice.gpu = recommended.gpu;
+                    advice.reserve_index = RESERVE_CHOICES
+                        .iter()
+                        .position(|reserve| *reserve == recommended.reserve)
+                        .unwrap_or(2) as i32;
+                }
+                window.set_local_advice(advice);
+                window.set_local_status("Оценка памяти завершена.".into());
+            }
+            Outcome::Engine(path, gpu) => {
+                let mut config = window.get_local_config();
+                config.server = path.to_string_lossy().as_ref().into();
+                config.gpu = gpu;
+                window.set_local_config(config);
+                self.save_local_profile(window)?;
+                window.set_local_status("Сборка llama.cpp установлена.".into());
+            }
+            Outcome::Model(path) => {
+                let mut config = window.get_local_config();
+                config.model = path.to_string_lossy().as_ref().into();
+                window.set_local_config(config);
+                self.save_local_profile(window)?;
+                window.set_local_status("Модель GGUF загружена и проверена.".into());
+            }
+            Outcome::Draft(mut draft) => {
+                draft
+                    .draft
+                    .match_project(&self.archive.world(&draft.project)?);
+                self.local_drafts.insert(draft.project.clone(), *draft);
+                self.show_analysis_draft(window);
+                window.set_local_status(
+                    "Черновик готов. Проверьте цитаты и отметьте нужные предложения.".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn show_analysis_draft(&self, window: &ArchiveWindow) {
+        let draft = self.world.as_ref().and_then(|world| {
+            self.local_drafts
+                .get(&world.project.id)
+                .map(|draft| (world, draft))
+        });
+        let (rows, notes) = draft.map_or_else(
+            || (Vec::new(), String::new()),
+            |(world, draft)| {
+                (
+                    proposal_rows(&draft.draft, world)
+                        .into_iter()
+                        .map(|mut item| {
+                            item.checked = draft.marked.contains(item.key.as_str());
+                            item
+                        })
+                        .collect(),
+                    draft
+                        .draft
+                        .notes
+                        .iter()
+                        .take(100)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                )
+            },
+        );
+        window.set_analysis_has_draft(draft.is_some());
+        window.set_analysis_detail(
+            rows.first()
+                .map_or_else(Default::default, |item| item.detail.clone()),
+        );
+        window.set_analysis_marked(rows.iter().filter(|item| item.checked).count() as i32);
+        window.set_analysis_items(view::rows(rows));
+        window.set_analysis_notes(notes.into());
+        window.set_analysis_row_index(0);
+    }
+}
+
+fn evidence(items: &[Excerpt]) -> String {
+    items
+        .iter()
+        .take(10)
+        .map(|item| format!("§{} · «{}»", item.paragraph, item.quote))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn proposal_rows(draft: &AnalysisDraft, world: &World) -> Vec<AnalysisItem> {
+    let names: HashMap<_, _> = draft
+        .packet
+        .records
+        .iter()
+        .map(|entry| (entry.key.as_str(), entry.title.as_str()))
+        .chain(
+            draft
+                .packet
+                .references
+                .iter()
+                .map(|entry| (entry.key.as_str(), entry.title.as_str())),
+        )
+        .collect();
+    let item = |key: &str, title: &str, category: &str, detail: String| AnalysisItem {
+        key: key.into(),
+        title: title.into(),
+        category: crate::i18n::text(category).into(),
+        detail: if let Some(review) = draft.review.get(key) {
+            format!("{detail}\n\n{review}").into()
+        } else {
+            detail.into()
+        },
+        checked: false,
+        selectable: !draft.rejected.contains(key),
+    };
+    let cards = draft.packet.records.iter().map(|entry| {
+        let mut fields = entry
+            .properties
+            .iter()
+            .map(|(name, value)| format!("{name} — {value}"))
+            .collect::<Vec<_>>();
+        if let Some(year) = entry.year {
+            fields.push(format!("Год — {year}"));
+        }
+        if let Some(chapter) = entry.chapter {
+            fields.push(format!("Глава — {chapter}"));
+        }
+        if !entry.time_label.is_empty() {
+            fields.push(entry.time_label.clone());
+        }
+        if let Some(relative) = &entry.relative {
+            let anchor = names
+                .get(relative.key.as_str())
+                .copied()
+                .unwrap_or("опорное событие");
+            fields.push(format!(
+                "Время — {} «{anchor}».",
+                if relative.order == RelativeOrder::Before {
+                    "до"
+                } else {
+                    "после"
+                }
+            ));
+        }
+        item(
+            &entry.key,
+            &entry.title,
+            &crate::i18n::text(if draft.identity_choices.contains_key(&entry.key) {
+                "Отдельная карточка"
+            } else {
+                entry.kind.label()
+            }),
+            format!(
+                "{}\n{}\n\n{}",
+                entry.summary,
+                fields.join("\n"),
+                evidence(&entry.evidence)
+            ),
+        )
+    });
+    let references = draft.packet.references.iter().map(|entry| {
+        item(
+            &entry.key,
+            &entry.title,
+            "Карточка проекта",
+            format!(
+                "Карточка проекта. Отметьте её для сохранения связи.\n\n{}",
+                evidence(std::slice::from_ref(&entry.evidence))
+            ),
+        )
+    });
+    let records_by_id: HashMap<_, _> = world
+        .records
+        .iter()
+        .map(|record| (record.id.as_str(), record))
+        .collect();
+    let choices = draft.identity_choices.iter().flat_map(|(key, options)| {
+        options.iter().enumerate().map(|(index, choice)| {
+            let mention = names.get(key.as_str()).copied().unwrap_or(&choice.title);
+            let details =
+                records_by_id
+                    .get(choice.record_id.as_str())
+                    .map_or_else(String::new, |record| {
+                        format!(
+                            "{}\n{}\n{}\n",
+                            crate::i18n::text(record.kind.label()),
+                            record.aliases.join(", "),
+                            record.summary,
+                        )
+                    });
+            item(
+                &AnalysisDraft::choice_key(key, index),
+                &choice.title,
+                "Уточнить совпадение",
+                format!(
+                    "«{mention}» · выберите совпадение или отдельную карточку.\n\n{details}\n{}",
+                    evidence(std::slice::from_ref(&choice.evidence)),
+                ),
+            )
+        })
+    });
+    let facts = draft.packet.facts.iter().map(|fact| {
+        let subject = names
+            .get(fact.record_key.as_str())
+            .copied()
+            .unwrap_or("Карточка");
+        let instruction = if draft.identity_choices.contains_key(&fact.record_key) {
+            "Уточните совпадение, отметив один вариант карточки."
+        } else if draft
+            .packet
+            .references
+            .iter()
+            .any(|reference| reference.key == fact.record_key)
+        {
+            "Дополнение существующей карточки. Предыдущие значения сохраняются."
+        } else {
+            "Отметьте и карточку, к которой относится сведение."
+        };
+        let detail = format!(
+            "{subject}\n{}\n\n{instruction}\n\n{}",
+            view::claim_description(&fact.claim),
+            evidence(&fact.claim.evidence)
+        );
+        item(
+            &fact.key,
+            &format!("{subject} · {}", fact.claim.field),
+            "Сведение",
+            detail,
+        )
+    });
+    let links = draft
+        .packet
+        .relations
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            let (from, to) = names
+                .get(entry.from.as_str())
+                .zip(names.get(entry.to.as_str()))?;
+            let start = entry
+                .start
+                .as_deref()
+                .and_then(|key| names.get(key))
+                .copied()
+                .unwrap_or("не указано");
+            let until = entry
+                .end
+                .as_deref()
+                .and_then(|key| names.get(key))
+                .copied()
+                .unwrap_or(if entry.end_unknown {
+                    "не установлено"
+                } else {
+                    "связь продолжается"
+                });
+            Some(item(
+                &AnalysisDraft::relation_key(index),
+                &entry.label,
+                "Связь",
+                format!(
+                    "{from} {} {to}\nНачало — {start}. Окончание — {until}.\n\n{}",
+                    if entry.directed { "→" } else { "↔" },
+                    evidence(std::slice::from_ref(&entry.evidence))
+                ),
+            ))
+        });
+    let tags = draft.packet.tags.iter().map(|tag| {
+        let subject = names
+            .get(tag.record_key.as_str())
+            .copied()
+            .unwrap_or("Карточка");
+        item(
+            &tag.key,
+            &format!("{subject} · #{}", tag.name),
+            "Тег",
+            evidence(std::slice::from_ref(&tag.evidence)),
+        )
+    });
+    cards
+        .chain(references)
+        .chain(choices)
+        .chain(facts)
+        .chain(links)
+        .chain(tags)
+        .collect()
+}
+
+pub fn vendor_help(page: i32) -> Result<()> {
+    let url = match page {
+        0 => "https://github.com/ggml-org/llama.cpp/releases/tag/b12864",
+        1 => "https://www.nvidia.com/en-us/drivers/",
+        2 => "https://www.amd.com/en/support/download/drivers.html",
+        3 => "https://www.intel.com/content/www/us/en/download-center/home.html",
+        4 => model_assets::GEMMA_E2B_DOWNLOAD,
+        _ => return Ok(()),
+    };
+    open_help_url(url)
+}
+
+fn open_help_url(url: &str) -> Result<()> {
+    std::process::Command::new(if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+    .arg(url)
+    .spawn()?;
+    Ok(())
+}

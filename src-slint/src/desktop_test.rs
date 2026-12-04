@@ -1,0 +1,1936 @@
+use super::*;
+use slint::{
+    platform::{Key, PointerEventButton, WindowEvent},
+    LogicalPosition,
+};
+use std::{io::BufWriter, time::Duration};
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn opens_about_and_reads_notices_from_main_sidebar() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (window, _) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(880.0, 640.0));
+
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let about_button = (105.0, 563.0);
+                let notices_button = (300.0, 523.0);
+                let close_button = (580.0, 523.0);
+                let page = window.get_page();
+                assert_eq!(window.get_app_version(), env!("CARGO_PKG_VERSION"));
+                assert_eq!(window.get_app_author(), env!("CARGO_PKG_AUTHORS"));
+                let notices = window.get_about_notices();
+                assert_eq!(notices.row_count(), 5);
+                assert!(notices.row_data(0).unwrap().body.contains("Key_of_Stars"));
+                assert!(notices.row_data(1).unwrap().body.contains("Slint Royalty-free"));
+                assert!(notices
+                    .iter()
+                    .skip(2)
+                    .all(|notice| notice.body.contains("SIL OPEN FONT LICENSE")));
+                assert!(!window.get_about_open());
+                drag(&window, &[about_button]);
+                assert!(window.get_about_open());
+                snapshot(&window, "about-ru-light.png")?;
+                drag(&window, &[notices_button]);
+                snapshot(&window, "notices-ru-light.png")?;
+                window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+                window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+                assert!(!window.get_about_open());
+                assert_eq!(window.get_page(), page);
+
+                window.invoke_select_interface_language(1);
+                window.invoke_change_scheme(true);
+                drag(&window, &[about_button]);
+                assert!(window.get_about_open());
+                snapshot(&window, "about-en-dark.png")?;
+                drag(&window, &[notices_button]);
+                drag(&window, &[(231.0, 182.0)]);
+                snapshot(&window, "notices-en-dark.png")?;
+                drag(&window, &[notices_button]);
+                assert!(window.get_about_open());
+                drag(&window, &[close_button]);
+                assert!(!window.get_about_open());
+                Ok(())
+            };
+            output.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn centers_the_directional_graph_and_pans_when_it_fits() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Направление связей".into(), String::new(), true)?;
+    let template = archive
+        .world(&project.id)?
+        .records
+        .into_iter()
+        .find(|record| record.kind == Kind::Place)
+        .unwrap();
+    let card = |title: &str, kind| {
+        archive.save_record(
+            &project.id,
+            Record {
+                id: String::new(),
+                title: title.into(),
+                kind,
+                tags: Vec::new(),
+                ..template.clone()
+            },
+        )
+    };
+    let center = card("Фокус", Kind::Character)?;
+    let incoming = card("Входящая", Kind::Organization)?;
+    let outgoing = card("Исходящая", Kind::Lore)?;
+    let reciprocal = card("Взаимная", Kind::Place)?;
+    let link = |source: &Record, target: &Record| {
+        archive.save_relation(
+            &project.id,
+            Relation {
+                id: String::new(),
+                source_id: source.id.clone(),
+                target_id: target.id.clone(),
+                label: "связь".into(),
+                directed: true,
+                start_event_id: None,
+                end_event_id: None,
+                end_unknown: false,
+                evidence: None,
+            },
+        )
+    };
+    link(&incoming, &center)?;
+    link(&center, &outgoing)?;
+    link(&center, &reciprocal)?;
+    link(&reciprocal, &center)?;
+    let (window, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_page(2);
+    window.invoke_focus_graph_node(center.id.as_str().into());
+    let mut display = window.get_graph_display();
+    assert!(display.directional);
+    assert!(!display.incoming_on_right);
+    display.cards = true;
+    window.set_graph_display(display);
+    window.invoke_save_graph_display();
+    window.invoke_set_graph_card_colour("#811759".into());
+    window.invoke_set_graph_colour(0, "#0B5D77".into());
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1450.0, 900.0));
+
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let graph = window.get_graph_board();
+                let node = |id: &str| graph.nodes.iter().find(|node| node.key == id).unwrap();
+                assert!(node(&incoming.id).x + node(&incoming.id).width <= node(&center.id).x);
+                assert!(node(&outgoing.id).x >= node(&center.id).x + node(&center.id).width);
+                assert!(node(&reciprocal.id).x + node(&reciprocal.id).width <= node(&center.id).x);
+                assert_eq!(graph.edges.row_count(), 4);
+                assert_eq!(graph.focused_edge, view::color("#A32800"));
+                assert_ne!(graph.focused_edge, graph.edge);
+
+                let scale = window.window().scale_factor();
+                let bounds = |frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+                              colour: (u8, u8, u8)| {
+                    let mut bounds = (f32::MAX, f32::MAX, 0.0_f32, 0.0_f32);
+                    for (i, pixel) in frame.as_slice().iter().enumerate() {
+                        if (pixel.r, pixel.g, pixel.b) == colour {
+                            let x = (i % frame.width() as usize) as f32 / scale;
+                            let y = (i / frame.width() as usize) as f32 / scale;
+                            bounds = (
+                                bounds.0.min(x),
+                                bounds.1.min(y),
+                                bounds.2.max(x),
+                                bounds.3.max(y),
+                            );
+                        }
+                    }
+                    bounds
+                };
+                let before = window.window().take_snapshot()?;
+                let canvas = bounds(&before, (11, 93, 119));
+                let header = bounds(&before, (129, 23, 89));
+                assert!(graph.width < canvas.2 - canvas.0 && graph.height < canvas.3 - canvas.1);
+                assert!(((header.0 + header.2) / 2.0 - (canvas.0 + canvas.2) / 2.0).abs() <= 3.0);
+                assert!(
+                    (header.1 - 2.0 + node(&center.id).height / 2.0 - (canvas.1 + canvas.3) / 2.0)
+                        .abs()
+                        <= 3.0
+                );
+                snapshot(&window, "graph-directional-centered.png")?;
+                assert!(
+                    bounds(&before, (163, 40, 0)).0.is_finite()
+                        && bounds(&before, (163, 40, 0)).0 < f32::MAX
+                );
+
+                let x = (canvas.0 + canvas.2) / 2.0;
+                let y = canvas.1 + 35.0;
+                drag(
+                    &window,
+                    &[(x, y), (x + 25.0, y + 20.0), (x + 60.0, y + 45.0)],
+                );
+                let after = window.window().take_snapshot()?;
+                let shifted = bounds(&after, (129, 23, 89));
+                assert!((shifted.0 - header.0 - 60.0).abs() <= 2.0);
+                assert!((shifted.1 - header.1 - 45.0).abs() <= 2.0);
+                snapshot(&window, "graph-directional-panned.png")?;
+
+                let left_tint = node(&incoming.id).tint;
+                let left = bounds(
+                    &after,
+                    (left_tint.red(), left_tint.green(), left_tint.blue()),
+                );
+                drag(&window, &[((left.0 + left.2) / 2.0, left.1 + 8.0)]);
+                assert_eq!(window.get_graph_board().root, incoming.id);
+
+                window.invoke_focus_graph_node(center.id.as_str().into());
+                let initial = node(&incoming.id);
+                let (x, y) = (initial.x - 25.0, initial.y + 15.0);
+                for commit in [false, true] {
+                    window.invoke_move_graph_card(incoming.id.as_str().into(), x, y, commit);
+                    let moved = window
+                        .get_graph_board()
+                        .nodes
+                        .iter()
+                        .find(|node| node.key == incoming.id)
+                        .unwrap();
+                    assert_eq!((moved.x, moved.y), (x, y));
+                }
+
+                window.set_graph_options_open(true);
+                let next_layout = || {
+                    drag(&window, &[(520.0, 299.0)]);
+                    for key in [Key::DownArrow, Key::Return] {
+                        window
+                            .window()
+                            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                        window
+                            .window()
+                            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                    }
+                };
+                next_layout();
+                let flipped = window.get_graph_board();
+                let right = flipped
+                    .nodes
+                    .iter()
+                    .find(|node| node.key == incoming.id)
+                    .unwrap();
+                let left = flipped
+                    .nodes
+                    .iter()
+                    .find(|node| node.key == outgoing.id)
+                    .unwrap();
+                assert_eq!((right.x, right.y), (-x - initial.width, y));
+                assert!(right.x > flipped.focus_x && left.x < flipped.focus_x);
+                let (reopened, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert!(reopened.get_graph_display().incoming_on_right);
+                snapshot(&window, "graph-directional-reversed.png")?;
+
+                next_layout();
+                let classic = window.get_graph_board();
+                assert!(classic
+                    .nodes
+                    .iter()
+                    .filter(|node| !node.focused)
+                    .all(|node| node.x > classic.focus_x));
+                let (reopened, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert!(!reopened.get_graph_display().directional);
+
+                let mut display = window.get_graph_display();
+                display.zoom = 20;
+                window.set_graph_display(display);
+                window.invoke_save_graph_display();
+                drag(&window, &[(710.0, 220.0)]);
+                assert_eq!(window.get_graph_display().zoom, 10);
+                let (reopened, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert_eq!(reopened.get_graph_display().zoom, 10);
+                window.invoke_set_graph_colour(5, "#8D176A".into());
+                assert_eq!(
+                    window.get_graph_board().focused_edge,
+                    view::color("#8D176A")
+                );
+
+                let mut display = window.get_graph_display();
+                display.zoom = 100;
+                window.set_graph_display(display);
+                window.invoke_save_graph_display();
+                let mut wide = window.get_graph_board();
+                wide.width = 14_000.0;
+                wide.height = 5_000.0;
+                let mut centre = wide.nodes.iter().find(|node| node.focused).unwrap();
+                centre.x = (wide.width - centre.width) / 2.0;
+                centre.y = (wide.height - centre.height) / 2.0;
+                let expected_width = centre.width / 10.0;
+                wide.nodes = view::rows(vec![centre]);
+                wide.edges = Default::default();
+                wide.bands = Default::default();
+                window.set_graph_board(wide);
+                drag(&window, &[(798.0, 220.0)]);
+                let fitted = window.window().take_snapshot()?;
+                let header = bounds(&fitted, (129, 23, 89));
+                snapshot(&window, "graph-fit-at-10-percent.png")?;
+                assert!(
+                    (header.2 - header.0 - expected_width).abs() <= 4.0,
+                    "fitted card bounds {header:?}, expected width {expected_width}"
+                );
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn groups_timeline_events_and_edits_pictured_graph_cards() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Проверка ленты и графа".into(), String::new(), true)?;
+    let sample = archive
+        .world(&project.id)?
+        .records
+        .into_iter()
+        .find(|record| record.kind == Kind::Event)
+        .unwrap();
+    let event = |title: &str| {
+        archive.save_record(
+            &project.id,
+            Record {
+                id: String::new(),
+                title: title.into(),
+                timing: Timing {
+                    year: Some(5),
+                    label: "Утро пятого года".into(),
+                    ..Default::default()
+                },
+                ..sample.clone()
+            },
+        )
+    };
+    let first = event("Общий час: ворота")?;
+    let second = event("Общий час: маяк")?;
+    let image_path = root.join("карточка.png");
+    image::RgbaImage::from_pixel(120, 80, image::Rgba([91, 158, 195, 255])).save(&image_path)?;
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1100.0, 760.0));
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                window.invoke_select_record(first.id.as_str().into());
+                window.invoke_begin_edit(3);
+                app.borrow_mut()
+                    .add_card_images(&window, std::slice::from_ref(&image_path))?;
+                assert_eq!(window.get_draft_pictures().row_count(), 1);
+                window.invoke_save_draft();
+                let asset = &archive.record_thumbnails(&project.id, Some(&first.id))?[0];
+                assert_eq!(
+                    archive.record_image(&project.id, &first.id, asset.image_id)?,
+                    Some(fs::read(&image_path)?)
+                );
+                assert_eq!(
+                    window
+                        .get_selected_pictures()
+                        .row_data(0)
+                        .unwrap()
+                        .size()
+                        .width,
+                    120
+                );
+                assert_eq!(window.get_selected().picture.size().width, 96);
+                snapshot(&window, "catalog-picture-right.png")?;
+                window.global::<Style>().set_card_picture_position(1);
+                window.invoke_save_appearance();
+                snapshot(&window, "catalog-picture-left.png")?;
+
+                window.set_page(1);
+                window.set_status("".into());
+                window.set_timeline_horizontal(true);
+                window.invoke_save_timeline_view();
+                let group = window
+                    .get_timeline_moments()
+                    .row_data(0)
+                    .expect("grouped timeline markers");
+                assert_eq!(group.label, "Утро пятого года");
+                assert_eq!(group.events.row_count(), 2);
+                snapshot(&window, "horizontal-timeline-closed.png")?;
+                drag(&window, &[(340.0, 660.0)]);
+                assert_eq!(window.get_timeline_moment(), group.key);
+                assert_eq!(window.get_timeline_moment_events().row_count(), 2);
+                snapshot(&window, "horizontal-timeline-open.png")?;
+
+                window.set_page(2);
+                window.set_graph_editing(true);
+                let mut display = window.get_graph_display();
+                display.cards = true;
+                display.directional = false;
+                display.card_width = 250;
+                display.card_height = 124;
+                display.horizontal_gap = 160;
+                display.vertical_gap = 42;
+                window.set_graph_display(display);
+                window.invoke_save_graph_display();
+                drag(&window, &[(316.0, 207.0)]);
+                assert_eq!(window.get_form(), 2);
+                let mut draft = window.get_draft();
+                draft.title = "Новая вершина".into();
+                draft.description = "Подробное описание карточки с длинными предложениями. Этот текст занимает несколько строк и должен оставаться внутри карточки при любом масштабе.".into();
+                window.set_draft(draft);
+                window.invoke_save_draft();
+                let created = window.get_graph_board().root;
+                assert_eq!(window.get_graph_board().title, "Новая вершина");
+                let pin = window
+                    .get_graph_roots()
+                    .iter()
+                    .position(|label| label.starts_with(&second.title))
+                    .unwrap();
+                window.invoke_pin_graph_card(pin as i32);
+                let header_position = |colour: (u8, u8, u8)| -> Result<(f32, f32)> {
+                    let frame = window.window().take_snapshot()?;
+                    let scale = window.window().scale_factor();
+                    let width = frame.width() as usize;
+                    let index = frame
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .find(|(index, pixel)| {
+                            (index % width) as f32 / scale > 244.0
+                                && (index / width) as f32 / scale > 278.0
+                                && (pixel.r, pixel.g, pixel.b) == colour
+                        })
+                        .map(|(index, _)| index)
+                        .ok_or("Graph header is outside the viewport")?;
+                    Ok((
+                        (index % width + 8) as f32 / scale,
+                        (index / width + 10) as f32 / scale,
+                    ))
+                };
+                window.invoke_set_graph_card_colour("#A5523E".into());
+                drag(&window, &[(470.0, 207.0)]);
+                drag(&window, &[header_position((165, 82, 62))?]);
+                drag(&window, &[header_position((156, 100, 31))?]);
+                assert_eq!(window.get_form(), 4);
+                let mut link = window.get_draft();
+                link.title = "Зажигает маяк вместе со смотрителем долгой зимней ночью".into();
+                window.set_draft(link);
+                window.invoke_save_draft();
+                let original = window.get_graph_board();
+                let from = original
+                    .nodes
+                    .iter()
+                    .find(|node| node.key == created)
+                    .unwrap();
+                assert_eq!(from.width, 250.0);
+                assert_eq!(from.height, 124.0);
+                let wire = original.edges.row_data(0).expect("saved relation");
+                assert!(wire.label.starts_with("Зажигает маяк"));
+                assert!(wire.label_width > 160.0);
+                let target = original
+                    .nodes
+                    .iter()
+                    .find(|node| node.key == second.id)
+                    .unwrap();
+                assert!(target.x - (from.x + from.width) >= wire.label_width);
+
+                let (x, y) = header_position((165, 82, 62))?;
+                drag(
+                    &window,
+                    &[(x, y), (x + 38.0, y + 32.0), (x + 82.0, y + 76.0)],
+                );
+                let current = window.get_graph_board();
+                let moved = current
+                    .nodes
+                    .iter()
+                    .find(|node| node.key == created)
+                    .unwrap();
+                assert!(
+                    (moved.x - from.x - 82.0).abs() <= 2.0,
+                    "{} -> {}",
+                    from.x,
+                    moved.x
+                );
+                assert!((moved.y - from.y - 76.0).abs() <= 2.0);
+                assert_ne!(current.edges.row_data(0).unwrap().command, wire.command);
+                snapshot(&window, "graph-edited.png")?;
+                let (x, y) = header_position((165, 82, 62))?;
+                assert!(window.get_graph_display().wheel_zoom);
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(x, y),
+                        delta_x: 0.0,
+                        delta_y: 120.0,
+                    });
+                assert_eq!(window.get_graph_display().zoom, 110);
+                let (new_x, new_y) = header_position((165, 82, 62))?;
+                assert!((new_x - x).abs() <= 4.0 && (new_y - y).abs() <= 24.0);
+                let mut display = window.get_graph_display();
+                display.card_height = 90;
+                display.zoom = 80;
+                display.wheel_zoom = false;
+                window.set_graph_display(display);
+                window.invoke_save_graph_display();
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(510.0, 400.0),
+                        delta_x: 0.0,
+                        delta_y: 120.0,
+                    });
+                assert_eq!(window.get_graph_display().zoom, 80);
+                snapshot(&window, "graph-clipped-description.png")?;
+
+                let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert!(fresh.get_timeline_horizontal());
+                assert_eq!(fresh.global::<Style>().get_card_picture_position(), 1);
+                fresh.set_page(2);
+                fresh.invoke_focus_graph_node(created.clone());
+                assert!(fresh
+                    .get_graph_board()
+                    .nodes
+                    .iter()
+                    .any(|node| node.key == created && node.x == moved.x));
+                fresh.set_page(0);
+                fresh.invoke_select_record(first.id.as_str().into());
+                assert_eq!(
+                    fresh
+                        .get_selected_pictures()
+                        .row_data(0)
+                        .unwrap()
+                        .size()
+                        .width,
+                    120
+                );
+                fresh.invoke_begin_edit(3);
+                fresh.invoke_remove_card_picture(0);
+                fresh.invoke_save_draft();
+                assert!(archive
+                    .record_image(&project.id, &first.id, asset.image_id)?
+                    .is_none());
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn opens_card_gallery_and_closes_viewer_three_ways() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Проверка галереи".into(), String::new(), true)?;
+    let card = archive
+        .world(&project.id)?
+        .records
+        .into_iter()
+        .find(|record| record.kind == Kind::Character)
+        .unwrap();
+    let mut image_paths = Vec::new();
+    let colours = [
+        [74, 160, 192, 255],
+        [192, 92, 83, 255],
+        [102, 151, 96, 255],
+        [147, 97, 158, 255],
+        [203, 140, 66, 255],
+    ];
+    for (index, colour) in colours.into_iter().enumerate() {
+        let file = root.join(format!("иллюстрация-{index}.png"));
+        image::RgbaImage::from_pixel(320, 180, image::Rgba(colour)).save(&file)?;
+        image_paths.push(file);
+    }
+
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1800.0, 900.0));
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                window.invoke_select_record(card.id.as_str().into());
+                window.invoke_begin_edit(3);
+                app.borrow_mut()
+                    .add_card_images(&window, &image_paths[..1])?;
+                window.invoke_change_scheme(true);
+                let remove_control = LogicalPosition::new(312.0, 185.0);
+                let pixel_scale = window.window().scale_factor();
+                let fill = |frame: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                    let x = (304.0 * pixel_scale) as usize;
+                    let y = (185.0 * pixel_scale) as usize;
+                    frame.as_slice()[y * frame.width() as usize + x]
+                };
+                let plain = window.window().take_snapshot()?;
+                snapshot(&window, "gallery-remove-control.png")?;
+                window.window().dispatch_event(WindowEvent::PointerMoved {
+                    position: remove_control,
+                });
+                let hovered = window.window().take_snapshot()?;
+                assert_ne!(fill(&plain), fill(&hovered));
+                snapshot(&window, "gallery-remove-hover.png")?;
+                drag(&window, &[(remove_control.x, remove_control.y)]);
+                assert_eq!(window.get_draft_pictures().row_count(), 0);
+                assert_eq!(window.get_viewer_picture().size().width, 0);
+                window.invoke_change_scheme(false);
+                app.borrow_mut()
+                    .add_card_images(&window, &image_paths[..1])?;
+                window.invoke_save_draft();
+                let single = window.window().take_snapshot()?;
+                let scale = window.window().scale_factor();
+                let width = single.width() as usize;
+                let detail_start = (500.0 * scale) as usize;
+                let picture_rows = single
+                    .as_slice()
+                    .chunks_exact(width)
+                    .filter(|row| {
+                        row[detail_start..]
+                            .iter()
+                            .any(|pixel| (pixel.r, pixel.g, pixel.b) == (74, 160, 192))
+                    })
+                    .count();
+                snapshot(&window, "wide-single-card-image.png")?;
+                assert!(
+                    (357.0..=362.0).contains(&(picture_rows as f32 / scale)),
+                    "painted height {}",
+                    picture_rows as f32 / scale
+                );
+
+                let open = || {
+                    drag(&window, &[(520.0, 350.0)]);
+                    assert_eq!(window.get_viewer_picture().size().width, 320);
+                };
+                open();
+                snapshot(&window, "card-image-modal.png")?;
+                window.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::Escape.into(),
+                });
+                assert_eq!(window.get_viewer_picture().size().width, 0);
+                open();
+                drag(&window, &[(12.0, 12.0)]);
+                assert_eq!(window.get_viewer_picture().size().width, 0);
+                open();
+                drag(&window, &[(900.0, 56.0)]);
+                assert_eq!(window.get_viewer_picture().size().width, 320);
+                drag(&window, &[(1724.0, 55.0)]);
+                assert_eq!(window.get_viewer_picture().size().width, 0);
+
+                window.invoke_begin_edit(3);
+                app.borrow_mut()
+                    .add_card_images(&window, &image_paths[1..])?;
+                assert_eq!(window.get_draft_pictures().row_count(), 5);
+                window.invoke_save_draft();
+                assert_eq!(window.get_selected_pictures().row_count(), 5);
+                let before = window.window().take_snapshot()?;
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(560.0, 360.0),
+                        delta_x: 0.0,
+                        delta_y: -450.0,
+                    });
+                let after = window.window().take_snapshot()?;
+                let width = before.width() as usize;
+                assert!((300..465).any(|line| {
+                    let row = line * width;
+                    before.as_slice()[row + 480..row + 880]
+                        != after.as_slice()[row + 480..row + 880]
+                }));
+                snapshot(&window, "scrolled-card-gallery.png")?;
+                let assets = archive.record_thumbnails(&project.id, Some(&card.id))?;
+                let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                fresh.invoke_select_record(card.id.as_str().into());
+                assert_eq!(fresh.get_selected_pictures().row_count(), 5);
+                fresh.invoke_begin_edit(3);
+                fresh.invoke_remove_card_picture(1);
+                assert_eq!(fresh.get_draft_pictures().row_count(), 4);
+                fresh.invoke_save_draft();
+                assert_eq!(fresh.get_selected_pictures().row_count(), 4);
+                assert!(archive
+                    .record_image(&project.id, &card.id, assets[1].image_id)?
+                    .is_none());
+                assert_eq!(
+                    archive.record_image(&project.id, &card.id, assets[0].image_id)?,
+                    Some(fs::read(&image_paths[0])?)
+                );
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn focuses_themed_controls_and_scrolls_in_the_right_gutter() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Проверка элементов".into(), String::new(), true)?;
+    seed_pan_test_graph(&archive, &project.id)?;
+    let (window, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_page(4);
+    window.set_settings_tab(5);
+    window.invoke_change_scheme(true);
+    window.invoke_change_colour(20, "#58C9A6".into());
+    window.invoke_change_colour(23, "#864ABC".into());
+    window.invoke_change_colour(25, "#392A49".into());
+    window.invoke_change_colour(26, "#8E709F".into());
+    window.invoke_change_colour(27, "#E19F58".into());
+    window.global::<Style>().set_scroll_opacity(100);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let focus = (88, 201, 166);
+                let active = (225, 159, 88);
+                let colour_in = |snapshot: &slint::SharedPixelBuffer<slint::Rgba8Pixel>,
+                                 rgb,
+                                 x: std::ops::Range<usize>,
+                                 y: std::ops::Range<usize>| {
+                    let width = snapshot.width() as usize;
+                    y.into_iter().any(|row| {
+                        x.clone().any(|col| {
+                            let pixel = snapshot.as_slice()[row * width + col];
+                            (pixel.r, pixel.g, pixel.b) == rgb
+                        })
+                    })
+                };
+                drag(&window, &[(550.0, 268.0)]);
+                window.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: "model-check".into(),
+                });
+                assert_eq!(window.get_api_model(), "model-check");
+                assert!(colour_in(
+                    &window.window().take_snapshot()?,
+                    focus,
+                    470..825,
+                    252..259
+                ));
+                snapshot(&window, "focused-input-dark.png")?;
+
+                window.set_settings_tab(10);
+                drag(&window, &[(467.0, 222.0)]);
+                assert!(window.get_export_archived());
+                assert!(colour_in(
+                    &window.window().take_snapshot()?,
+                    (134, 74, 188),
+                    456..478,
+                    213..231
+                ));
+                snapshot(&window, "focused-checkbox-dark.png")?;
+                window.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::Space.into(),
+                });
+                assert!(!window.get_export_archived());
+                window.window().dispatch_event(WindowEvent::KeyReleased {
+                    text: Key::Space.into(),
+                });
+
+                window.set_page(0);
+                window.invoke_refresh_view();
+                let selected = window.get_selected().key;
+                let before = window.window().take_snapshot()?;
+                assert!(colour_in(&before, (142, 112, 159), 443..453, 202..400));
+                drag(&window, &[(448.0, 240.0), (448.0, 395.0)]);
+                let after = window.window().take_snapshot()?;
+                let width = before.width() as usize;
+                assert!((210..540).any(|line| {
+                    let row = line * width;
+                    before.as_slice()[row + 244..row + 439]
+                        != after.as_slice()[row + 244..row + 439]
+                }));
+                assert_eq!(window.get_selected().key, selected);
+                assert!(colour_in(&after, active, 443..453, 202..600));
+                assert!(!colour_in(&after, active, 244..439, 202..600));
+                window.global::<Style>().set_scroll_opacity(55);
+                assert!(!colour_in(
+                    &window.window().take_snapshot()?,
+                    active,
+                    443..453,
+                    202..600
+                ));
+                snapshot(&window, "catalog-right-scrollbar-dark.png")?;
+
+                window.invoke_save_appearance();
+                let (reopened, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert_eq!(reopened.global::<Style>().get_scroll_opacity(), 55);
+                assert_eq!(
+                    reopened.global::<Style>().get_field_focus(),
+                    view::color("#58C9A6")
+                );
+                assert_eq!(
+                    reopened.global::<Style>().get_scroll_active(),
+                    view::color("#E19F58")
+                );
+                reopened.invoke_change_scheme(false);
+                assert_eq!(
+                    reopened.global::<Style>().get_field_focus(),
+                    view::color("#6645CA")
+                );
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn picks_palette_colours_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let (window, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_page(4);
+    window.set_settings_tab(1);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let hex = |index| window.get_colours().row_data(index).unwrap().hex;
+                let accent = || window.global::<Style>().get_accent();
+                snapshot(&window, "palette-light.png")?;
+                drag(&window, &[(816.0, 420.0)]);
+                assert_eq!(window.get_palette_popup_index(), 5);
+                snapshot(&window, "palette-dialog.png")?;
+
+                // Select green on the hue strip, then vary saturation and brightness.
+                drag(&window, &[(368.0, 410.0)]);
+                drag(&window, &[(480.0, 270.0), (575.0, 247.0)]);
+                let green = accent();
+                assert!(green.green() > green.red().saturating_add(40));
+                assert!(green.green() > green.blue().saturating_add(40));
+                assert_eq!(view::color(&hex(5)), green);
+                drag(&window, &[(575.0, 247.0), (575.0, 295.0)]);
+                assert!(accent().green() < green.green());
+                drag(&window, &[(575.0, 295.0), (307.0, 295.0)]);
+                assert!(accent().green().saturating_sub(accent().red()) < 45);
+                snapshot(&window, "palette-preview.png")?;
+                let custom = hex(5);
+
+                drag(&window, &[(623.0, 450.0)]);
+                assert_eq!(window.get_palette_popup_index(), -1);
+
+                window.invoke_change_scheme(true);
+                assert_eq!(hex(5), "#A68AF0");
+                window.invoke_change_colour(5, "#277D6B".into());
+                window.invoke_change_colour(13, "#40334B".into());
+                window.invoke_change_colour(16, "#FFAC4B".into());
+                assert_eq!(accent(), view::color("#277D6B"));
+                assert_eq!(
+                    window.global::<Style>().get_dropdown_background(),
+                    view::color("#40334B")
+                );
+                window.invoke_select_interface_language(1);
+                assert_eq!(window.get_colours().row_data(5).unwrap().title, "Accent");
+                snapshot(&window, "palette-dark-english.png")?;
+                window.invoke_change_scheme(false);
+                assert_eq!(hex(5), custom);
+                window.set_settings_tab(0);
+                drag(&window, &[(742.0, 385.0)]);
+                snapshot(&window, "dropdown-open.png")?;
+                for key in [Key::DownArrow, Key::Return] {
+                    window
+                        .window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                    window
+                        .window()
+                        .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                }
+                assert_eq!(window.global::<Style>().get_text_alignment(), 1);
+                window.global::<Style>().set_dropdown_radius(18);
+                window.invoke_save_appearance();
+
+                let (reopened, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert_eq!(reopened.get_colours().row_data(5).unwrap().hex, custom);
+                assert_eq!(reopened.global::<Style>().get_text_alignment(), 1);
+                assert_eq!(reopened.global::<Style>().get_dropdown_radius(), 18);
+                reopened.invoke_change_scheme(true);
+                assert_eq!(reopened.get_colours().row_data(5).unwrap().hex, "#277D6B");
+                assert_eq!(
+                    reopened.global::<Style>().get_tag_ink(),
+                    view::color("#FFAC4B")
+                );
+                reopened.invoke_reset_palette();
+                assert_eq!(reopened.get_colours().row_data(5).unwrap().hex, "#A68AF0");
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn timeline_cutoff_and_source_scrolling() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Проверка хронологии".into(), String::new(), true)?;
+    let body = (1..=240)
+        .map(|index| format!("Абзац {index}. Текст для прокрутки источника."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let source = archive.import_source(&project.id, "Длинный источник".into(), body)?;
+    let (window, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_page(1);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                assert!(window.get_timeline().row_count() > 1);
+                let first = window.get_timeline().row_data(0).unwrap();
+                snapshot(&window, "timeline-cards.png")?;
+                window.invoke_select_timeline_boundary(true, 1);
+                assert_eq!(window.get_timeline().row_count(), 1);
+                assert_eq!(window.get_timeline().row_data(0).unwrap().key, first.key);
+                window.set_timeline_list(true);
+                window.invoke_save_timeline_view();
+                snapshot(&window, "timeline-list-cutoff.png")?;
+                let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert_eq!(fresh.get_timeline_end(), 1);
+                assert!(fresh.get_timeline_list());
+
+                window.set_page(3);
+                window.invoke_open_source(source.id.as_str().into());
+                let before = window.window().take_snapshot()?;
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(610.0, 360.0),
+                        delta_x: 0.0,
+                        delta_y: -420.0,
+                    });
+                let after = window.window().take_snapshot()?;
+                assert_ne!(before.as_bytes(), after.as_bytes());
+                snapshot(&window, "source-scrolled.png")?;
+                window.invoke_open_source_fragment(source.id.as_str().into(), 240);
+                assert_eq!(
+                    window.get_reader_body(),
+                    "Абзац 240. Текст для прокрутки источника."
+                );
+                assert!(window.get_reader_fragment());
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn switches_and_imports_interface_languages() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let original = archive.create(String::new(), String::new(), true)?;
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let output = Rc::new(RefCell::new(None));
+    let result = output.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                let locale = window.global::<I18n>();
+                assert_eq!(locale.invoke_lookup("Настройки".into(), 0), "Настройки");
+                window.invoke_select_interface_language(1);
+                assert_eq!(locale.invoke_lookup("Настройки".into(), 0), "Settings");
+                assert_eq!(window.get_catalog_kinds().row_data(0).unwrap(), "All types");
+                assert!(window
+                    .get_prompt_text()
+                    .starts_with("Draft a fictional-world catalog"));
+                assert!(archive
+                    .world(&original.id)?
+                    .records
+                    .iter()
+                    .any(|record| record.title == "Эйра Вальд"));
+                snapshot(&window, "english-catalog.png")?;
+                window.set_page(4);
+                window.set_settings_tab(15);
+                snapshot(&window, "english-language-settings.png")?;
+                window.set_settings_tab(13);
+                snapshot(&window, "english-guide.png")?;
+                window.set_settings_tab(14);
+                snapshot(&window, "english-diagnostics.png")?;
+                window.set_onboarding_open(true);
+                snapshot(&window, "english-welcome.png")?;
+                window.invoke_finish_onboarding(2, true);
+                assert_eq!(window.get_project_name(), "The Northern Crown");
+                assert!(window
+                    .get_records()
+                    .iter()
+                    .any(|record| record.title == "Eira Wald"));
+
+                let translation = root.join("fr-test.json");
+                fs::write(
+                    &translation,
+                    r#"{"code":"fr","name":"Français","messages":{"Настройки":"Paramètres"}}"#,
+                )?;
+                {
+                    let mut state = app.borrow_mut();
+                    let code = state.languages.import(&translation)?;
+                    state.select_language(&window, code)?;
+                }
+                assert_eq!(locale.invoke_lookup("Настройки".into(), 0), "Paramètres");
+                assert_eq!(locale.invoke_lookup("Каталог".into(), 0), "Catalog");
+                let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert_eq!(fresh.get_interface_language_index(), 2);
+                assert_eq!(
+                    fresh.global::<I18n>().invoke_lookup("Настройки".into(), 0),
+                    "Paramètres"
+                );
+                window.invoke_select_interface_language(0);
+                assert_eq!(locale.invoke_lookup("Настройки".into(), 0), "Настройки");
+                Ok(())
+            };
+            result.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    output
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn onboarding_animates_and_opens_examples_from_the_guide() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (window, _) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
+    window.set_onboarding_open(true);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        let Some(window) = weak.upgrade() else { return };
+        let before = window.window().take_snapshot();
+        let weak = window.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(4840), move || {
+            if let Some(window) = weak.upgrade() {
+                let verify = || -> Result<()> {
+                    let before = before?;
+                    let after = window.window().take_snapshot()?;
+                    let width = before.width() as usize;
+                    let changed = before
+                        .as_slice()
+                        .chunks_exact(width)
+                        .zip(after.as_slice().chunks_exact(width))
+                        .skip(160)
+                        .take(300)
+                        .map(|(a, b)| {
+                            a[130..750]
+                                .iter()
+                                .zip(&b[130..750])
+                                .filter(|(p, q)| p != q)
+                                .count()
+                        })
+                        .sum::<usize>();
+                    assert!(
+                        changed > 10_000,
+                        "only {changed} pixels changed during autoplay"
+                    );
+                    snapshot(&window, "onboarding-animated-result.png")?;
+
+                    drag(&window, &[(271.0, 561.0)]);
+                    snapshot(&window, "onboarding-enlarged.png")?;
+                    window.window().dispatch_event(WindowEvent::KeyPressed {
+                        text: Key::Escape.into(),
+                    });
+
+                    window.invoke_finish_onboarding(3, true);
+                    window.set_guide_topic(4);
+                    drag(&window, &[(500.0, 184.0)]);
+                    assert!(window.get_onboarding_open());
+                    snapshot(&window, "onboarding-from-writing-guide.png")?;
+                    drag(&window, &[(657.0, 42.0)]);
+                    for key in [Key::DownArrow, Key::Return] {
+                        window
+                            .window()
+                            .dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+                        window
+                            .window()
+                            .dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+                    }
+                    assert_eq!(window.get_interface_language_index(), 1);
+                    snapshot(&window, "onboarding-writing-english.png")?;
+                    Ok(())
+                };
+                output.replace(Some(verify()));
+            }
+            let _ = slint::quit_event_loop();
+        });
+    });
+    window.run()?;
+    result
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn onboarding_guide_and_diagnostics_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert!(!app.borrow().preferences.onboarding_seen);
+    window.set_onboarding_open(true);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                snapshot(&window, "onboarding-start.png")?;
+                assert!(window.get_onboarding_open());
+                window.invoke_finish_onboarding(3, true);
+                assert!(!window.get_onboarding_open());
+                assert_eq!(window.get_page(), 4);
+                assert_eq!(window.get_settings_tab(), help_workflow::GUIDE_TAB);
+                assert!(app.borrow().store.load()?.onboarding_seen);
+                window.set_guide_topic(2);
+                snapshot(&window, "guide-graph.png")?;
+                window.set_settings_tab(14);
+                snapshot(&window, "diagnostics-off.png")?;
+                assert!(!window.get_diagnostics_enabled());
+                let db = root.join("appdata/diagnostics.sqlite3");
+                assert!(!db.exists());
+                window.invoke_set_diagnostics_enabled(true);
+                assert!(!db.exists());
+                window.invoke_set_diagnostics_consent(true);
+                assert_eq!(window.get_diagnostics_events(), 0);
+                window.invoke_set_diagnostics_enabled(true);
+                assert!(window.get_diagnostics_enabled());
+                window.invoke_create_sample();
+                window.invoke_begin_edit(2);
+                let private_title = "Личная заметка X919XYZ";
+                let mut draft = window.get_draft();
+                draft.title = private_title.into();
+                draft.description = "Закрытое содержание X812XYZ".into();
+                window.set_draft(draft);
+                window.invoke_save_draft();
+                window.set_page(4);
+                window.set_settings_tab(14);
+                window.invoke_preview_diagnostics();
+                let preview = window.get_diagnostics_preview();
+                assert!(preview.contains("save_card"));
+                assert!(!preview.contains(private_title));
+                assert!(!preview.contains("X812XYZ"));
+                snapshot(&window, "diagnostics-on.png")?;
+                let destination = root.join("diagnostics-export.json");
+                app.borrow().diagnostics.export(&destination)?;
+                let report = fs::read_to_string(destination)?;
+                assert!(report.contains("sample_project"));
+                assert!(!report.contains(private_title));
+                assert!(!report.contains("X812XYZ"));
+                window.invoke_set_diagnostics_consent(false);
+                assert!(!window.get_diagnostics_enabled());
+                let events = window.get_diagnostics_events();
+                window.invoke_open_project(0);
+                assert_eq!(app.borrow().diagnostics.status()?.events, events as usize);
+                window.invoke_clear_diagnostics();
+                assert_eq!(window.get_diagnostics_events(), 0);
+                Ok(())
+            };
+            output.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn resizes_panels_and_drags_graph_with_mouse() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let archive = Archive::new(root.join("appdata/projects"))?;
+    let project = archive.create("Проверка панелей".into(), String::new(), true)?;
+    let (graph_root, graph_target) = seed_pan_test_graph(&archive, &project.id)?;
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1550.0, 900.0));
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some(verify_panel_and_graph_drag(
+                &window,
+                &app,
+                &root,
+                &graph_root,
+                &graph_target,
+            )));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+pub(crate) fn drag(window: &ArchiveWindow, points: &[(f32, f32)]) {
+    let position = |(x, y)| LogicalPosition::new(x, y);
+    let start = position(points[0]);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button: PointerEventButton::Left,
+    });
+    for &point in &points[1..] {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: position(point),
+        });
+    }
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: position(*points.last().unwrap()),
+            button: PointerEventButton::Left,
+        });
+}
+
+fn seed_pan_test_graph(archive: &Archive, project: &str) -> Result<(String, String)> {
+    let template = archive
+        .world(project)?
+        .records
+        .into_iter()
+        .find(|entry| entry.kind == Kind::Place)
+        .ok_or("Missing a place in the sample project")?;
+    let record = |title: String| {
+        archive.save_record(
+            project,
+            Record {
+                id: String::new(),
+                title,
+                ..template.clone()
+            },
+        )
+    };
+    let link = |from: &str, to: &str| {
+        archive.save_relation(
+            project,
+            Relation {
+                id: String::new(),
+                source_id: from.into(),
+                target_id: to.into(),
+                label: "путь".into(),
+                directed: true,
+                start_event_id: None,
+                end_event_id: None,
+                end_unknown: false,
+                evidence: None,
+            },
+        )
+    };
+    let root = record("Начало пути".into())?.id;
+    let mut previous = root.clone();
+    let mut target = String::new();
+    for depth in 1..=7 {
+        let next = record(format!("Участок пути {depth}"))?.id;
+        link(&previous, &next)?;
+        if depth == 2 {
+            target = next.clone();
+        }
+        previous = next;
+    }
+    for branch in 1..=10 {
+        let next = record(format!("Ответвление {branch}"))?.id;
+        link(&root, &next)?;
+    }
+    Ok((root, target))
+}
+
+fn verify_panel_and_graph_drag(
+    window: &ArchiveWindow,
+    app: &RefCell<App>,
+    root: &Path,
+    graph_root: &str,
+    graph_target: &str,
+) -> Result<()> {
+    assert_eq!(window.get_sidebar_preferred(), 220);
+    assert_eq!(window.get_catalog_preferred(), 210);
+    snapshot(window, "panels-original.png")?;
+
+    drag(window, &[(220.0, 410.0), (255.0, 410.0), (300.0, 410.0)]);
+    assert_eq!(window.get_sidebar_preferred(), 300);
+    drag(window, &[(540.0, 420.0), (620.0, 420.0), (1380.0, 420.0)]);
+    assert_eq!(window.get_catalog_preferred(), 840);
+    snapshot(window, "panels-expanded.png")?;
+
+    drag(window, &[(300.0, 410.0), (600.0, 410.0)]);
+    assert_eq!(window.get_sidebar_preferred(), 440);
+    drag(window, &[(440.0, 410.0), (100.0, 410.0)]);
+    assert_eq!(window.get_sidebar_preferred(), 220);
+    assert_eq!(window.get_catalog_preferred(), 840);
+    drag(window, &[(1090.0, 420.0), (330.0, 420.0)]);
+    assert_eq!(window.get_catalog_preferred(), 210);
+
+    drag(window, &[(460.0, 420.0), (660.0, 420.0)]);
+    assert_eq!(window.get_catalog_preferred(), 410);
+    let preferences = app.borrow().store.load()?;
+    assert_eq!(preferences.panel_widths.catalog, 410);
+    let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert_eq!(fresh.get_sidebar_preferred(), 220);
+    assert_eq!(fresh.get_catalog_preferred(), 410);
+
+    window.set_page(2);
+    window.set_graph_display(GraphDisplay {
+        directional: false,
+        zoom: 100,
+        grid: true,
+        cards: true,
+        depth: 7,
+        ..window.get_graph_display()
+    });
+    window.invoke_save_graph_display();
+    {
+        let mut state = app.borrow_mut();
+        state.focus_graph_node(window, graph_target)?;
+        state.set_graph_card_colour(window, "#BD2075")?;
+        state.focus_graph_node(window, graph_root)?;
+    }
+    let board = window.get_graph_board();
+    assert!(board.width > 1600.0 && board.height > 900.0);
+    let before = window.window().take_snapshot()?;
+    snapshot(window, "graph-before-drag.png")?;
+
+    drag(window, &[(1215.0, 485.0), (1173.0, 455.0), (1071.0, 389.0)]);
+    let after = window.window().take_snapshot()?;
+    snapshot(window, "graph-dragged.png")?;
+    let scale = window.window().scale_factor();
+    let node_position =
+        |buffer: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| -> Result<(f32, f32)> {
+            let tint = buffer
+                .as_slice()
+                .iter()
+                .position(|pixel| (pixel.r, pixel.g, pixel.b) == (189, 32, 117))
+                .ok_or("The graph node is not visible")?;
+            let x = (tint % buffer.width() as usize + 8) as f32 / scale;
+            let y = (tint / buffer.width() as usize + 10) as f32 / scale;
+            Ok((x, y))
+        };
+    let (before_x, before_y) = node_position(&before)?;
+    let (x, y) = node_position(&after)?;
+    let (dx, dy) = (before_x - x, before_y - y);
+    assert!(
+        (120.0..=155.0).contains(&dx) && (75.0..=110.0).contains(&dy),
+        "graph movement: ({dx}, {dy})"
+    );
+    drag(window, &[(x, y)]);
+    assert_eq!(window.get_graph_board().root, graph_target);
+    window.set_graph_options_open(true);
+    snapshot(window, "graph-appearance.png")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn settings_navigation_and_button_layout() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let archive = Archive::new(temp.path().join("appdata/projects"))?;
+    archive.create("Проверка интерфейса".into(), String::new(), true)?;
+    let (window, app) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(880.0, 640.0));
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    let root = temp.path().to_owned();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            let verify = || -> Result<()> {
+                assert!(window.get_has_project());
+                let viewport = window
+                    .window()
+                    .size()
+                    .to_logical(window.window().scale_factor());
+                assert!(viewport.width <= 882.0, "window width {}", viewport.width);
+                window.invoke_open_writing();
+                window.invoke_new_writing(false);
+                window.invoke_open_maps();
+                let fixture = root.join("Карта мира.png");
+                image::RgbImage::from_pixel(800, 480, image::Rgb([182, 199, 183]))
+                    .save(&fixture)?;
+                app.borrow_mut().import_map_file(&window, &fixture)?;
+                for page in [0, 1, 2, 3, 5, 6, 7] {
+                    window.set_page(page);
+                    snapshot(&window, &format!("audit-page-{page}.png"))?;
+                }
+                window.set_page(5);
+                let analysis = window.window().take_snapshot()?;
+                let fill = window.global::<Style>().get_field_background();
+                let width = analysis.width() as usize;
+                let row = analysis.height() as usize * 2 / 3;
+                let pixel = analysis.as_slice()[row * width + width * 19 / 20];
+                assert_eq!(
+                    (pixel.r, pixel.g, pixel.b),
+                    (fill.red(), fill.green(), fill.blue()),
+                    "the pasted-text field reaches the right side of the analysis workspace"
+                );
+                window.set_page(0);
+                for form in 1..=5 {
+                    window.invoke_begin_edit(form);
+                    snapshot(&window, &format!("audit-form-{form}.png"))?;
+                    window.set_form(0);
+                }
+                window.set_page(4);
+                for tab in 0..=12 {
+                    window.set_settings_tab(tab);
+                    snapshot(&window, &format!("audit-settings-{tab}.png"))?;
+                }
+
+                assert!(!window.get_map_render_config().enabled);
+                assert_eq!(window.get_map_generator_options().row_count(), 4);
+                window.invoke_select_map_generator(2);
+                assert!(window.get_map_render_config().sketch);
+                assert!(!window.get_map_render_config().ready);
+                window.invoke_enable_map_render(true);
+                assert!(window.get_map_render_config().enabled);
+                assert!(!window.get_map_render_config().ready);
+                assert_eq!(app.borrow().store.load()?.map_renderer.model, 2);
+                assert!(app.borrow().store.load()?.map_renderer.enabled);
+                window.invoke_enable_map_render(false);
+                assert!(!app.borrow().store.load()?.map_renderer.enabled);
+
+                let style = window.global::<Style>();
+                style.set_text_size(20);
+                style.set_button_size(30);
+                style.set_spacing(24);
+                window.invoke_change_scheme(true);
+                window.set_settings_tab(5);
+                snapshot(&window, "audit-settings-large-text.png")?;
+                window.set_page(6);
+                snapshot(&window, "audit-writing-large-text.png")?;
+                window.set_page(2);
+                snapshot(&window, "audit-graph-large-text.png")?;
+                window.set_page(7);
+                snapshot(&window, "audit-map-large-text.png")?;
+                Ok(())
+            };
+            output.replace(Some(verify()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result
+        .take()
+        .expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn settings_round_trip_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_page(4);
+    window.set_settings_tab(2);
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(25), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some(verify(&root, &window, &app)));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result
+        .take()
+        .expect("the desktop event loop ran the verification")
+}
+
+fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()> {
+    let before = window.window().take_snapshot()?;
+    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    for filename in ["GolosText.ttf", "SourceSerif4-Regular.otf"] {
+        let path = assets.join(filename);
+        let bytes = fs::read(&path)?;
+        let face = ttf_parser::Face::parse(&bytes, 0)?;
+        let glyphs =
+            "Съешь ещё этих мягких французских булок. The quick brown fox jumps over the lazy dog.";
+        assert!(glyphs
+            .chars()
+            .filter(|character| character.is_alphabetic())
+            .all(|character| face.glyph_index(character).is_some()));
+        let mut state = app.borrow_mut();
+        let imported = state.fonts.import(&path)?;
+        state.font_options = state.fonts.options()?;
+        let index = state
+            .font_options
+            .iter()
+            .position(|option| option.0 == imported)
+            .unwrap() as i32;
+        state.font_list(window);
+        drop(state);
+        window.invoke_set_font(filename.ends_with(".otf"), index);
+    }
+    assert_eq!(window.global::<Style>().get_ui_font(), "Golos Text");
+    assert_eq!(
+        window.global::<Style>().get_reading_font(),
+        "Source Serif 4"
+    );
+    let after = window.window().take_snapshot()?;
+    assert_ne!(before.as_bytes(), after.as_bytes());
+    snapshot(window, "fonts.png")?;
+
+    window.invoke_change_scheme(true);
+    window.invoke_change_colour(5, "#8ED8BF".into());
+    let style = window.global::<Style>();
+    style.set_button_size(50);
+    style.set_icon_size(23);
+    style.set_rounding(15);
+    style.set_spacing(14);
+    style.set_text_size(16);
+    window.invoke_save_appearance();
+    window.set_settings_tab(0);
+    snapshot(window, "settings.png")?;
+    verify_prompts(window)?;
+
+    let database = root.join("Миры и проекты");
+    window.set_database_folder(database.to_str().unwrap().into());
+    window.set_export_folder(root.to_str().unwrap().into());
+    window.set_markdown(true);
+    window.set_export_archived(true);
+    window.invoke_save_files();
+    window.invoke_begin_edit(1);
+    window.set_draft(Draft {
+        title: "Новый мир / New World".into(),
+        ..Default::default()
+    });
+    window.invoke_save_draft();
+    window.invoke_begin_edit(2);
+    window.set_draft(Draft {
+        title: "Лира / Lyra".into(),
+        aliases: "Северная, North".into(),
+        ..Default::default()
+    });
+    window.invoke_save_draft();
+    assert_eq!(window.get_records().row_count(), 1);
+    window.set_query("северная".into());
+    window.invoke_refresh_view();
+    assert_eq!(window.get_records().row_count(), 1);
+    verify_catalog(window)?;
+
+    let manuscript = root.join("Рукопись.txt");
+    fs::write(&manuscript, "Рукопись / Manuscript")?;
+    app.borrow_mut().import_document(&manuscript, window)?;
+    let source = window.get_sources().row_data(0).unwrap();
+    window.invoke_open_source_fragment(source.key, 1);
+    assert_eq!(window.get_page(), 3);
+    assert!(window.get_reader_title().ends_with("абзац 1"));
+    assert_eq!(window.get_reader_body(), "Рукопись / Manuscript");
+    let state = app.borrow();
+    let world = state.world.as_ref().unwrap();
+    let output = root.join("export.md");
+    export::save(&output, &state.preferences.export, world, &state.archive)?;
+    let text = fs::read_to_string(output)?;
+    assert!(text.contains("Лира / Lyra"));
+    assert!(text.contains("Подкатегория — Главные герои"));
+    assert!(text.contains("Теги — Поворот, Сюжет"));
+    assert!(!text.contains("Рукопись / Manuscript"));
+    let with_source = settings::ExportOptions {
+        markdown: false,
+        source_text: true,
+        ..state.preferences.export.clone()
+    };
+    export::save(
+        &root.join("export.json"),
+        &with_source,
+        world,
+        &state.archive,
+    )?;
+    let payload: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("export.json"))?)?;
+    assert_eq!(payload["sources"][0]["body"], "Рукопись / Manuscript");
+    assert_eq!(
+        payload["subcategories"][0]["id"],
+        payload["records"][0]["subcategoryId"]
+    );
+    assert_eq!(
+        payload["tags"],
+        serde_json::json!(["Отдельный тег", "Поворот", "Сюжет"])
+    );
+    drop(state);
+
+    window.set_webdav_url("https://example.org/dav/".into());
+    window.set_webdav_user("writer".into());
+    window.invoke_save_connection(false);
+    window.set_api_url("https://example.org/v1".into());
+    window.set_api_model("example-model".into());
+    window.invoke_save_connection(true);
+    let (fresh, reopened) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert_eq!(fresh.get_project_name(), "Новый мир / New World");
+    assert_eq!(fresh.get_selected().title, "Лира / Lyra");
+    assert_eq!(fresh.get_selected().category, "Персонаж / Главные герои");
+    assert_eq!(fresh.get_selected().tags, "#Поворот · #Сюжет");
+    assert_eq!(reopened.borrow().data_folder(), database);
+    assert_eq!(fresh.get_export_folder(), root.to_str().unwrap());
+    assert!(fresh.get_markdown() && fresh.get_export_archived() && !fresh.get_export_sources());
+    assert!(fresh.get_dark());
+    assert_eq!(fresh.get_colours().row_data(5).unwrap().hex, "#8ED8BF");
+    assert_eq!(fresh.global::<Style>().get_button_size(), 50);
+    assert_eq!(fresh.global::<Style>().get_icon_size(), 23);
+    assert_eq!(fresh.global::<Style>().get_rounding(), 15);
+    assert_eq!(fresh.global::<Style>().get_spacing(), 14);
+    assert_eq!(fresh.global::<Style>().get_text_size(), 16);
+    assert_eq!(fresh.global::<Style>().get_ui_font(), "Golos Text");
+    assert_eq!(fresh.global::<Style>().get_reading_font(), "Source Serif 4");
+    assert_eq!(fresh.get_webdav_url(), "https://example.org/dav/");
+    assert_eq!(fresh.get_webdav_user(), "writer");
+    assert_eq!(fresh.get_api_url(), "https://example.org/v1");
+    assert_eq!(fresh.get_api_model(), "example-model");
+    assert_eq!(
+        fresh.get_prompt_text(),
+        "Проверка пользовательского промпта."
+    );
+    fresh.invoke_switch_prompt(1);
+    assert_eq!(
+        fresh.get_prompt_text(),
+        PromptStage::Chronology.default_prompt()
+    );
+    verify_custom_types(root, window, app)?;
+    window.set_page(4);
+    window.set_settings_tab(7);
+    let variants: Vec<_> = window.get_local_variants().iter().collect();
+    for quant in ["Q4_K_M", "Q6_K", "Q8_0"] {
+        assert!(variants
+            .iter()
+            .any(|label| label.starts_with("Gemma 4 E2B") && label.contains(quant)));
+    }
+    assert!(variants[0].starts_with("Gemma 4 12B · culturerevolt · Q4_K_M"));
+    assert_eq!(window.get_local_config().variant, 0);
+    let manual = window.get_local_manual_downloads();
+    for (index, label) in variants.iter().enumerate() {
+        assert!(!label.starts_with("Qwen"));
+        assert_eq!(
+            manual.row_data(index),
+            Some(label.starts_with("Gemma 4 E2B"))
+        );
+    }
+    assert!(window.get_local_model_name().is_empty());
+    let mut profile = window.get_local_config();
+    profile.context_tokens = 262_144;
+    profile.flags = "--threads 6\n--batch-size 512\n--ubatch-size 128".into();
+    window.set_local_config(profile);
+    window.invoke_save_local_profile();
+    let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert_eq!(fresh.get_local_config().context_tokens, 262_144);
+    assert_eq!(
+        fresh.get_local_config().flags,
+        "--threads 6\n--batch-size 512\n--ubatch-size 128"
+    );
+    snapshot(window, "local-model-settings.png")?;
+    window.set_local_flags_open(true);
+    window.set_local_advice(LocalAdvice {
+        summary: "Логических потоков CPU — 24 · RAM 22,3 ГиБ из 31,5 ГиБ свободно\nРекомендация · GPU · 32768 токенов · Q8_0 · RAM ≈ 0,9 ГиБ · VRAM ≈ 9,6 ГиБ".into(),
+        flags: "--threads 12\n--batch-size 1024\n--ubatch-size 256".into(),
+        gpu: true,
+        context_tokens: 32_768,
+        cache_index: 1,
+        reserve_index: 2,
+    });
+    snapshot(window, "local-flags.png")?;
+    window.set_local_flags_open(false);
+    window.invoke_open_analysis("".into());
+    assert_eq!(window.get_page(), 5);
+    assert_eq!(
+        window.get_analysis_sources().row_data(0).unwrap(),
+        "Вставленный текст"
+    );
+    window.set_analysis_title("Проверка анализа".into());
+    window.set_analysis_text("Мира Вейл живёт в Лирене.".into());
+    snapshot(window, "local-analysis.png")?;
+    Ok(())
+}
+
+fn verify_custom_types(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()> {
+    window.set_page(0);
+    window.set_query("".into());
+    window.invoke_select_filter(0, 0);
+    window.invoke_select_filter(2, 0);
+    window.invoke_begin_edit(5);
+    window.set_type_base_index(view::kind_index(Kind::Character) as i32);
+    window.set_record_type_name("Хранитель".into());
+    window.invoke_create_record_type();
+    assert_eq!(
+        window
+            .get_manager_kinds()
+            .row_data(window.get_manager_kind_index() as usize)
+            .unwrap(),
+        "Хранитель"
+    );
+    window.set_subcategory_name("Главные герои".into());
+    window.invoke_create_subcategory();
+    snapshot(window, "custom-types.png")?;
+
+    window.set_form(0);
+    window.invoke_begin_edit(3);
+    assert_eq!(
+        window.get_draft_kinds().iter().collect::<Vec<_>>(),
+        ["Персонаж", "Хранитель"]
+    );
+    let mut draft = window.get_draft();
+    draft.kind = 1;
+    window.set_draft(draft);
+    window.invoke_draft_kind_changed(1);
+    window.set_draft_subcategory_index(1);
+    window.invoke_save_draft();
+    assert_eq!(window.get_selected().category, "Хранитель / Главные герои");
+    assert_eq!(window.get_selected().tags, "#Поворот · #Сюжет");
+    let index = window
+        .get_catalog_kinds()
+        .iter()
+        .position(|label| label == "Хранитель")
+        .unwrap();
+    window.invoke_select_filter(0, index as i32);
+    assert_eq!(window.get_records().row_count(), 1);
+    assert_eq!(
+        window.get_catalog_subcategories().row_data(2).unwrap(),
+        "Главные герои"
+    );
+
+    window.invoke_begin_edit(5);
+    window.set_type_base_index(view::kind_index(Kind::Event) as i32);
+    window.set_record_type_name("Сражение".into());
+    window.invoke_create_record_type();
+    window.set_form(0);
+    window.invoke_begin_edit(2);
+    let index = window
+        .get_draft_kinds()
+        .iter()
+        .position(|label| label == "Сражение")
+        .unwrap() as i32;
+    window.set_draft(Draft {
+        kind: index,
+        title: "Битва за пролив".into(),
+        year: "415".into(),
+        ..Default::default()
+    });
+    window.invoke_draft_kind_changed(index);
+    assert!(window.get_draft_has_dates());
+    window.invoke_save_draft();
+    let event = window.get_timeline().row_data(0).unwrap();
+    assert_eq!(event.title, "Битва за пролив");
+    assert_eq!(event.stamp, "415 г.");
+    assert_eq!(event.category, "Сражение");
+
+    let (fresh, fresh_app) = open_window(root.join("appdata"), &root.join("config"))?;
+    assert!(fresh
+        .get_catalog_kinds()
+        .iter()
+        .any(|label| label == "Хранитель"));
+    assert_eq!(
+        fresh.get_timeline().row_data(0).unwrap().category,
+        "Сражение"
+    );
+    let state = fresh_app.borrow();
+    let world = state.world.as_ref().unwrap();
+    let file = root.join("custom-export.json");
+    let json_options = settings::ExportOptions {
+        markdown: false,
+        ..state.preferences.export.clone()
+    };
+    export::save(&file, &json_options, world, &state.archive)?;
+    let payload: serde_json::Value = serde_json::from_str(&fs::read_to_string(file)?)?;
+    let types = payload["customRecordTypes"].as_array().unwrap();
+    let event_type = types
+        .iter()
+        .find(|entry| entry["name"] == "Сражение")
+        .unwrap();
+    assert!(payload["records"].as_array().unwrap().iter().any(|entry| {
+        entry["title"] == "Битва за пролив" && entry["customTypeId"] == event_type["id"]
+    }));
+    assert_eq!(app.borrow().world.as_ref().unwrap().records.len(), 2);
+    Ok(())
+}
+
+fn verify_prompts(window: &ArchiveWindow) -> Result<()> {
+    window.set_settings_tab(6);
+    assert!(window.get_prompt_text().contains("иллюстративный пример"));
+    snapshot(window, "prompts.png")?;
+    window.set_prompt_text("Проверка пользовательского промпта.".into());
+    window.invoke_switch_prompt(1);
+    assert!(window.get_prompt_text().contains("observed_at"));
+    window.set_prompt_text("Черновик второго промпта.".into());
+    window.invoke_switch_prompt(0);
+    assert_eq!(
+        window.get_prompt_text(),
+        "Проверка пользовательского промпта."
+    );
+    window.invoke_switch_prompt(1);
+    assert_eq!(window.get_prompt_text(), "Черновик второго промпта.");
+    window.invoke_restore_prompt();
+    window.invoke_save_prompts();
+    assert_eq!(window.get_status(), "Системные промпты сохранены.");
+    Ok(())
+}
+
+fn verify_catalog(window: &ArchiveWindow) -> Result<()> {
+    window.invoke_begin_edit(5);
+    assert_eq!(window.get_form(), 5);
+    window.set_subcategory_name("Главные герои".into());
+    window.invoke_create_subcategory();
+    assert_eq!(
+        window.get_manager_subcategories().row_data(0).unwrap(),
+        "Главные герои"
+    );
+    for tag in ["Сюжет", "Отдельный тег"] {
+        window.set_project_tag_name(tag.into());
+        window.invoke_create_tag(false);
+    }
+    snapshot(window, "catalog-manager.png")?;
+    window.set_form(0);
+    window.invoke_begin_edit(3);
+    window.set_draft_subcategory_index(1);
+    let story_tag = window
+        .get_draft_tags()
+        .iter()
+        .position(|tag| tag.name == "Сюжет")
+        .unwrap();
+    window.invoke_toggle_draft_tag(story_tag as i32, true);
+    window.set_card_tag_name("Поворот".into());
+    window.invoke_create_tag(true);
+    snapshot(window, "catalog-edit.png")?;
+    window.invoke_save_draft();
+    assert_eq!(window.get_selected().category, "Персонаж / Главные герои");
+    assert_eq!(window.get_selected().tags, "#Поворот · #Сюжет");
+
+    window.invoke_select_filter(0, 1);
+    window.invoke_select_filter(1, 1);
+    assert_eq!(window.get_records().row_count(), 0);
+    window.invoke_select_filter(1, 2);
+    assert_eq!(window.get_records().row_count(), 1);
+    window.invoke_select_filter(2, 1);
+    assert_eq!(window.get_records().row_count(), 0);
+    window.invoke_select_filter(2, 3);
+    assert_eq!(window.get_records().row_count(), 1);
+    window.set_query("несуществующее".into());
+    window.invoke_refresh_view();
+    assert_eq!(window.get_records().row_count(), 0);
+    window.set_query("Поворот".into());
+    window.invoke_refresh_view();
+    assert_eq!(window.get_records().row_count(), 1);
+    snapshot(window, "catalog-filters.png")?;
+    window.invoke_begin_edit(2);
+    assert_eq!(window.get_draft_subcategory_index(), 1);
+    window.set_form(0);
+    Ok(())
+}
+
+pub(crate) fn snapshot(window: &ArchiveWindow, name: &str) -> Result<()> {
+    let Some(folder) = std::env::var_os("WRITER_ARCHIVE_CAPTURE_DIR") else {
+        return Ok(());
+    };
+    let path = PathBuf::from(folder).join(name);
+    let pixels = window.window().take_snapshot()?;
+    let mut png = png::Encoder::new(
+        BufWriter::new(fs::File::create(path)?),
+        pixels.width(),
+        pixels.height(),
+    );
+    png.set_color(png::ColorType::Rgba);
+    png.write_header()?.write_image_data(pixels.as_bytes())?;
+    Ok(())
+}

@@ -1,0 +1,177 @@
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { Style, Surface } from "style.slint";
+
+component PictureCloseButton inherits Rectangle {
+    callback clicked();
+    border-radius: min(Style.rounding, 8) * 1px;
+    border-width: 1px;
+    border-color: keys.has-focus || hit.has-hover ? Style.accent : Style.border;
+    background: hit.has-hover || keys.has-focus ? Style.dropdown-selected : Style.paper;
+    accessible-role: button;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: keys;
+
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px; height: 16px;
+        source: @image-url("icons/clear.svg");
+        colorize: Style.ink;
+        accessible-role: none;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { keys.focus(); root.clicked(); } }
+}
+
+component PictureTile inherits Rectangle {
+    in property <image> picture;
+    in property <int> index;
+    in property <bool> editable;
+    callback open();
+    callback remove();
+    clip: true;
+    border-radius: Style.rounding * 1px;
+    background: Style.sidebar;
+    accessible-role: button;
+    accessible-label: I18n.tr("Открыть изображение") + " " + (root.index + 1);
+    accessible-action-default => { root.open(); }
+    forward-focus: keys;
+
+    Image {
+        source: root.picture.width > 0 ? root.picture : @image-url("icons/picture.svg");
+        width: parent.width; height: parent.height;
+        image-fit: cover;
+        accessible-role: none;
+    }
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: keys.has-focus || hit.has-hover ? 2px : 0px;
+        border-color: Style.accent;
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space { root.open(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { keys.focus(); root.open(); } }
+    if root.editable : PictureCloseButton {
+        x: parent.width - self.width - 4px; y: 4px;
+        width: 29px; height: 29px;
+        accessible-label: I18n.tr("Убрать изображение") + " " + (root.index + 1);
+        clicked => { root.remove(); }
+    }
+}
+
+export component PictureGallery inherits VerticalLayout {
+    in property <[image]> pictures;
+    in property <bool> editable;
+    callback open(int);
+    callback remove(int);
+    min-width: 0px;
+    preferred-width: 0px;
+    horizontal-stretch: 1;
+    private property <bool> single: root.pictures.length == 1 && !root.editable;
+    private property <float> single-ratio: root.single ? root.aspect(root.pictures[0]) : 1;
+    private property <float> wide: clamp((root.width - 650px) / 450px, 0, 1);
+    private property <length> single-height: min(300px + 60px * root.wide,
+        min(root.width, 720px + 144px * root.wide) / root.single-ratio);
+    private property <length> tile-height: root.editable ? 86px : clamp(root.width * 0.22, 136px, 218px);
+    function aspect(picture: image) -> float {
+        return picture.width > 0 && picture.height > 0 ? picture.width / picture.height : 1.0;
+    }
+
+    if root.single : Rectangle {
+        height: root.single-height;
+        PictureTile {
+            x: 0px; y: 0px;
+            index: 0;
+            picture: root.pictures[0];
+            width: root.single-height * root.single-ratio;
+            height: root.single-height;
+            open => { root.open(0); }
+        }
+    }
+    if root.pictures.length > 0 && !root.single : strip-scroll := ScrollView {
+        vertical-scrollbar-policy: always-off;
+        horizontal-scrollbar-policy: self.overflowing ? as-needed : always-off;
+        height: root.tile-height + (self.overflowing ? 15px : 0px);
+        content-width: max(self.visible-width, tile-row.preferred-width);
+        content-height: self.visible-height;
+        mouse-drag-pan-enabled: true;
+        property <bool> overflowing: tile-row.preferred-width > self.visible-width;
+        TouchArea {
+            x: -strip-scroll.content-x; y: 0px;
+            width: strip-scroll.visible-width; height: strip-scroll.visible-height;
+            enabled: strip-scroll.overflowing;
+            scroll-event(event) => {
+                let delta = event.delta-x != 0px ? event.delta-x : event.delta-y;
+                let next = clamp(strip-scroll.content-x + delta, strip-scroll.visible-width - strip-scroll.content-width, 0px);
+                if next == strip-scroll.content-x { return reject; }
+                strip-scroll.content-x = next;
+                return accept;
+            }
+        }
+        tile-row := HorizontalLayout {
+            x: 0px; y: 0px;
+            width: self.preferred-width;
+            height: root.tile-height;
+            spacing: 9px;
+            for picture[index] in root.pictures : PictureTile {
+                index: index;
+                picture: picture;
+                editable: root.editable;
+                width: root.editable ? root.tile-height : min(strip-scroll.visible-width,
+                    clamp(root.tile-height * root.aspect(picture), 110px, 405px));
+                height: root.tile-height;
+                open => { root.open(index); }
+                remove => { root.remove(index); }
+            }
+        }
+    }
+}
+
+export component PictureViewer inherits Rectangle {
+    in property <image> picture;
+    callback close();
+    background: #100d18cc;
+    forward-focus: keys;
+    init => { keys.focus(); }
+    TouchArea {
+        clicked => { root.close(); }
+        scroll-event(_) => { return accept; }
+    }
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            if event.text == Key.Tab || event.text == Key.Backtab { dismiss.focus(); return accept; }
+            return reject;
+        }
+        Surface {
+            width: parent.width - clamp(parent.width * 0.055, 36px, 112px);
+            height: parent.height - clamp(parent.height * 0.075, 36px, 100px);
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            TouchArea { scroll-event(_) => { return accept; } }
+            Image {
+                x: 12px; y: 48px;
+                width: parent.width - 24px; height: parent.height - 60px;
+                source: root.picture;
+                image-fit: contain;
+                accessible-label: I18n.tr("Увеличенное изображение");
+            }
+            dismiss := PictureCloseButton {
+                x: parent.width - self.width - 9px; y: 8px;
+                width: 35px; height: 34px;
+                accessible-label: I18n.tr("Закрыть изображение");
+                clicked => { root.close(); }
+            }
+        }
+    }
+}

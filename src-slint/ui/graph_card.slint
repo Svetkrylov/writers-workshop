@@ -1,0 +1,100 @@
+import { Item } from "item.slint";
+import { ScrollView } from "scroll.slint";
+import { PictureGallery } from "picture_gallery.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export component GraphCardViewer inherits Rectangle {
+    in property <Item> card;
+    in property <[image]> pictures;
+    in property <bool> picture-open;
+    callback close();
+    callback open-picture(int);
+    callback open-source(string, int);
+    callback focus-card(string);
+    background: #100d18a8;
+    forward-focus: keys;
+
+    init => { keys.focus(); }
+    changed picture-open => { if !root.picture-open { keys.focus(); } }
+    TouchArea {
+        clicked => { root.close(); }
+        scroll-event(_) => { return accept; }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape { root.close(); return accept; }
+            if event.text == Key.UpArrow || event.text == Key.DownArrow || event.text == Key.PageUp || event.text == Key.PageDown {
+                let delta = event.text == Key.UpArrow ? 36px : event.text == Key.DownArrow ? -36px
+                    : event.text == Key.PageUp ? details.visible-height : -details.visible-height;
+                details.content-y = clamp(details.content-y + delta, min(0px, details.visible-height - details.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+        Surface {
+            width: min(840px, parent.width - 44px);
+            height: min(720px, parent.height - 44px, max(268px, body.preferred-height + header.preferred-height + actions.preferred-height + 50px));
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            clip: true;
+            TouchArea { scroll-event(_) => { return accept; } }
+            VerticalLayout {
+                padding: 16px; spacing: 9px;
+                header := HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Caption { text: root.card.category; }
+                        SectionTitle { text: root.card.title; }
+                    }
+                    dismiss := ActionButton {
+                        compact: true; text: "×"; text-alignment: center;
+                        width: 35px; height: 34px;
+                        cross-axis-self-alignment: start;
+                        accessible-label: I18n.tr("Закрыть карточку");
+                        clicked => { root.close(); }
+                    }
+                }
+                details := ScrollView {
+                    vertical-stretch: 1;
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    content-height: body.preferred-height;
+                    body := VerticalLayout {
+                        width: details.visible-width;
+                        height: self.preferred-height;
+                        padding-right: 4px; spacing: 9px; alignment: start;
+                        if root.pictures.length > 0 : PictureGallery {
+                            pictures: root.pictures;
+                            open(index) => { root.open-picture(index); }
+                        }
+                        if root.card.aliases != "" : Caption { text: root.card.aliases; }
+                        Text { text: root.card.summary; color: Style.ink; font-size: Style.text-size * 1px; wrap: word-wrap; }
+                        if root.card.tags != "" : Caption { text: root.card.tags; color: Style.tag-ink; }
+                        if root.card.stamp != "" : Caption { text: root.card.stamp; }
+                    }
+                }
+                actions := HorizontalLayout {
+                    spacing: 7px;
+                    centre := ActionButton {
+                        compact: true; text: I18n.tr("Сделать карточку фокусом");
+                        clicked => { root.focus-card(root.card.key); root.close(); }
+                    }
+                    if root.card.source-key != "" : ActionButton {
+                        compact: true;
+                        text: root.card.source-paragraph > 0 ? I18n.tr("Открыть абзац ") + root.card.source-paragraph : I18n.tr("Открыть источник");
+                        clicked => {
+                            let key = root.card.source-key;
+                            let paragraph = root.card.source-paragraph;
+                            root.close();
+                            root.open-source(key, paragraph);
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+        }
+    }
+}

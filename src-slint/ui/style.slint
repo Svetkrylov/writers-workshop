@@ -1,0 +1,276 @@
+export global Style {
+    in-out property <int> button-size: 39;
+    in-out property <int> icon-size: 18;
+    in-out property <int> rounding: 10;
+    in-out property <int> dropdown-radius: 10;
+    in-out property <int> text-alignment;
+    out property <TextHorizontalAlignment> alignment: text-alignment == 1 ? center : text-alignment == 2 ? right : left;
+    in-out property <int> spacing: 12;
+    in-out property <int> text-size: 14;
+    out property <length> compact-text-size: max(10, text-size - 2) * 1px;
+    out property <length> compact-control-height: max(26px, (button-size - 10) * 1px, compact-text-size + 10px);
+    out property <length> compact-icon-size: max(11, icon-size - 4) * 1px;
+    in property <color> background: #f7f5fa;
+    in property <color> paper: #ffffff;
+    in property <color> sidebar: #efe9f8;
+    in property <color> ink: #28223a;
+    in property <color> muted: #685e7a;
+    in property <color> accent: #6645ca;
+    in property <color> accent-ink: white;
+    in property <color> border: #ded6eb;
+    in property <color> dropdown-background: white;
+    in property <color> dropdown-ink: #28223a;
+    in property <color> dropdown-selected: #eae1fa;
+    in property <color> tag-ink: #5c3ba7;
+    in property <color> field-background: white;
+    in property <color> field-ink: #28223a;
+    in property <color> field-border: #c7bbd9;
+    in property <color> field-focus: #6645ca;
+    in property <color> field-selection: #e5d9fa;
+    in property <color> checkbox-background: white;
+    in property <color> checkbox-checked: #6645ca;
+    in property <color> checkbox-mark: white;
+    in property <color> scroll-track: #ede7f4;
+    in property <color> scroll-thumb: #a79ab9;
+    in property <color> scroll-active: #6645ca;
+    in-out property <int> scroll-opacity: 78;
+    in-out property <int> card-picture-position;
+    in property <string> ui-font;
+    in property <string> reading-font;
+}
+
+export component CardPicture inherits Rectangle {
+    in property <image> picture;
+    in property <length> tile-size: 40px;
+    width: Style.card-picture-position == 2 ? 19px : root.tile-size;
+    height: self.width;
+    border-radius: min(Style.rounding, 8) * 1px;
+    clip: true;
+    if Style.card-picture-position != 2 : Image {
+        source: root.picture;
+        image-fit: cover;
+        width: parent.width; height: parent.height;
+        accessible-role: none;
+    }
+    if Style.card-picture-position == 2 : Image {
+        source: @image-url("icons/picture.svg");
+        colorize: Style.accent;
+        width: parent.width; height: parent.height;
+        accessible-role: none;
+    }
+}
+
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <image> icon-image;
+    in property <image> picture;
+    in property <TextHorizontalAlignment> text-alignment: Style.alignment;
+    in property <bool> wrap-label: true;
+    in property <bool> compact;
+    in property <bool> disclosure;
+    in property <bool> expanded;
+    in property <color> fill: Style.paper;
+    in property <color> foreground: Style.ink;
+    in property <color> highlight: Style.accent.with-alpha(0.14);
+    in property <bool> selected;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    in property <bool> focus-on-click: true;
+    out property <length> label-height: label.preferred-height;
+    callback clicked();
+
+    private property <length> side-padding: min(Style.spacing, root.compact ? 7 : 10) * 1px;
+    private property <length> glyph-size: root.compact ? Style.compact-icon-size : Style.icon-size * 1px;
+    private property <length> item-gap: root.compact ? 4px : 6px;
+    private property <length> arrow-size: root.compact ? 11px : 14px;
+    min-height: max(root.compact ? Style.compact-control-height : Style.button-size * 1px,
+        label.preferred-height + (root.compact ? 6px : 8px), root.picture.width > 0 ? 42px : 0px);
+    max-width: 360px;
+    preferred-width: label.preferred-width + 2 * root.side-padding
+        + (root.has-icon ? root.glyph-size + root.item-gap : 0px)
+        + (root.disclosure ? root.arrow-size + root.item-gap : 0px)
+        + (root.picture.width > 0 ? 44px : 0px);
+    private property <bool> has-icon: root.icon != "" || root.icon-image.width > 0;
+    border-radius: Style.rounding * 1px;
+    border-width: 1px;
+    border-color: focus.has-focus || root.selected ? Style.accent : Style.border;
+    background: !root.enabled ? Style.sidebar : root.primary ? Style.accent
+        : touch.has-hover || root.selected ? root.highlight : root.fill;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    forward-focus: focus;
+
+    HorizontalLayout {
+        padding-left: root.side-padding;
+        padding-right: root.side-padding;
+        spacing: root.item-gap;
+        if root.picture.width > 0 && Style.card-picture-position == 1 : CardPicture {
+            picture: root.picture; tile-size: 34px; cross-axis-self-alignment: center;
+        }
+        if root.icon-image.width > 0 : Image {
+            width: root.glyph-size;
+            height: root.glyph-size;
+            cross-axis-self-alignment: center;
+            source: root.icon-image;
+            colorize: root.primary ? Style.accent-ink : Style.accent;
+        }
+        if root.icon-image.width == 0 && root.icon != "" : Text {
+            min-width: root.glyph-size;
+            text: root.icon;
+            font-size: root.glyph-size;
+            color: !root.enabled ? Style.muted : root.primary ? Style.accent-ink : Style.accent;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+        label := Text {
+            text: root.text;
+            font-size: root.compact ? Style.compact-text-size : Style.text-size * 1px;
+            font-weight: 590;
+            color: !root.enabled ? Style.muted : root.primary ? Style.accent-ink : root.foreground;
+            horizontal-alignment: root.text-alignment;
+            vertical-alignment: center;
+            wrap: root.wrap-label ? word-wrap : no-wrap;
+            overflow: root.wrap-label ? clip : elide;
+        }
+        if root.picture.width > 0 && Style.card-picture-position != 1 : CardPicture {
+            picture: root.picture; tile-size: 34px; cross-axis-self-alignment: center;
+        }
+        if root.disclosure : Image {
+            source: @image-url("icons/chevron.svg");
+            colorize: root.foreground;
+            width: root.arrow-size;
+            height: root.arrow-size;
+            cross-axis-self-alignment: center;
+            transform-rotation: root.expanded ? 180deg : 0deg;
+            animate transform-rotation { duration: 160ms; easing: ease-in-out; }
+        }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { if root.focus-on-click { focus.focus(); } root.clicked(); }
+    }
+}
+
+export component HeaderButton inherits VerticalLayout {
+    in property <string> text <=> action.text;
+    in property <string> icon <=> action.icon;
+    in property <bool> primary <=> action.primary;
+    in property <bool> enabled: true;
+    callback clicked();
+    alignment: center;
+
+    action := ActionButton {
+        enabled: root.enabled;
+        min-width: max(120px, (Style.text-size * 7 + Style.icon-size) * 1px);
+        min-height: max((Style.button-size - 4) * 1px, self.label-height + 6px);
+        max-height: self.min-height;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PanelDivider inherits Rectangle {
+    in property <string> label;
+    in property <length> value;
+    in property <length> minimum;
+    in property <length> maximum;
+    callback resize(length);
+    callback commit();
+    private property <bool> adjusted;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value / 1px;
+    accessible-value-minimum: root.minimum / 1px;
+    accessible-value-maximum: root.maximum / 1px;
+    accessible-action-increment => { root.adjust(16px); root.finish(); }
+    accessible-action-decrement => { root.adjust(-16px); root.finish(); }
+    forward-focus: keyboard;
+
+    function adjust(delta: length) {
+        let next = clamp(root.value + delta, root.minimum, root.maximum);
+        if next != root.value {
+            root.adjusted = true;
+            root.resize(next);
+        }
+    }
+
+    function finish() {
+        if root.adjusted {
+            root.adjusted = false;
+            root.commit();
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: drag.has-hover || drag.pressed || keyboard.has-focus ? 3px : 1px;
+        height: parent.height;
+        background: drag.has-hover || drag.pressed || keyboard.has-focus ? Style.accent : Style.border;
+    }
+
+    keyboard := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                root.adjust(event.text == Key.LeftArrow ? -16px : 16px);
+                root.finish();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    drag := TouchArea {
+        mouse-cursor: ew-resize;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.adjusted = false;
+                keyboard.focus();
+            }
+            if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left)
+                || event.kind == PointerEventKind.cancel {
+                root.finish();
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.adjust(self.mouse-x - self.pressed-x);
+            }
+        }
+    }
+}
+
+export component Surface inherits Rectangle {
+    background: Style.paper;
+    border-color: Style.border;
+    border-width: 1px;
+    border-radius: Style.rounding * 1px;
+}
+
+export component Caption inherits Text {
+    color: Style.muted;
+    font-size: (Style.text-size - 1) * 1px;
+    wrap: word-wrap;
+    horizontal-alignment: Style.alignment;
+}
+
+export component SectionTitle inherits Text {
+    color: Style.ink;
+    font-size: (Style.text-size + 5) * 1px;
+    font-weight: 650;
+    wrap: word-wrap;
+    horizontal-alignment: Style.alignment;
+}

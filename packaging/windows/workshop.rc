@@ -1,0 +1,25 @@
+1 ICON "../packaging/windows/branding/workshop.ico"
+
+1 VERSIONINFO
+ FILEVERSION 0,3,11,0
+ PRODUCTVERSION 0,3,11,0
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Writer's Workshop"
+            VALUE "FileVersion", "0.3.11"
+            VALUE "ProductName", "Writer's Workshop"
+            VALUE "ProductVersion", "0.3.11"
+            VALUE "InternalName", "Writer's Workshop"
+            VALUE "OriginalFilename", "Writer's Workshop.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

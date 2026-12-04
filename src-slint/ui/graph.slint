@@ -1,0 +1,912 @@
+import { ScrollView } from "scroll.slint";
+import { CheckBox, SpinBox } from "inputs.slint";
+import { ComboBox, RibbonTab, SearchField } from "controls.slint";
+import { ColourInput } from "colour_picker.slint";
+import { TagChoice } from "catalog.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, CardPicture, Style, Surface } from "style.slint";
+
+export struct GraphDisplay {
+    cards: bool, directional: bool, incoming-on-right: bool, depth: int, zoom: int, min-zoom: int, max-zoom: int,
+    grid: bool, labels: bool, wheel-zoom: bool,
+    adaptive-spacing: bool, layer-layout: int, horizontal-gap: int, vertical-gap: int, card-width: int, card-height: int,
+}
+
+export struct GraphColour { hex: string, colour: color }
+
+export struct GraphFilterState {
+    tag-count: int, require-all-tags: bool, kind-index: int, relation-label: string, period-mode: int,
+    start-index: int, end-index: int, include-undated: bool, active: bool,
+}
+
+component GraphTagPicker inherits Rectangle {
+    in property <[TagChoice]> tags;
+    in property <int> count;
+    in property <bool> require-all;
+    callback toggle(string, bool);
+    callback match-all(bool);
+    private property <bool> opened;
+    min-width: 115px;
+    preferred-width: 190px;
+    max-width: 240px;
+    min-height: button.min-height;
+
+    button := ActionButton {
+        compact: true;
+        text: root.count > 0 ? I18n.tr("Теги") + " · " + root.count : I18n.tr("Все теги");
+        accessible-label: I18n.tr("Теги карточек в графе");
+        disclosure: true; expanded: root.opened;
+        enabled: root.tags.length > 0;
+        clicked => { picker.show(); }
+    }
+    picker := PopupWindow {
+        x: 0px; y: root.height + 4px;
+        width: max(root.width, 260px);
+        height: min(root.tags.length, 8) * (Style.compact-control-height + 3px) + 52px;
+        close-policy: close-on-click-outside;
+        forward-focus: keys;
+
+        keys := FocusScope {
+            focus-changed-event => { root.opened = self.has-focus; }
+            key-pressed(event) => {
+                if event.text == Key.Escape { picker.close(); return accept; }
+                return reject;
+            }
+            Surface {
+                background: Style.dropdown-background;
+                VerticalLayout {
+                    padding: 8px; spacing: 5px;
+                    CheckBox {
+                        compact: true; text: I18n.tr("Все выбранные теги");
+                        checked: root.require-all;
+                        toggled => { root.match-all(self.checked); }
+                    }
+                    ScrollView {
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            spacing: 3px; alignment: start;
+                            for tag in root.tags : CheckBox {
+                                compact: true; min-height: Style.compact-control-height;
+                                text: "#" + tag.name; checked: tag.assigned;
+                                toggled => { root.toggle(tag.name, self.checked); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export struct GraphNode {
+    key: string, title: string, kind: string, tags: string, summary: string,
+    x: float, y: float, width: float, height: float,
+    tint: color, header-ink: color, focused: bool,
+    picture: image,
+}
+
+export struct GraphEdge {
+    key: string, command: string, arrow: string, label: string, heading: string, period: string,
+    from-key: string, to-key: string, directed: bool, spread: float,
+    x: float, y: float, width: float, height: float, label-x: float, label-y: float,
+    label-width: float, label-height: float,
+    uncertain: bool, source-key: string, source-paragraph: int,
+}
+
+export struct GraphBand { x: float, y: float, width: float, height: float, steps: int }
+
+export struct GraphBoard {
+    root: string, title: string, custom-colour: string, status: string,
+    nodes: [GraphNode], edges: [GraphEdge], edge-names: [string],
+    bands: [GraphBand],
+    width: float, height: float, background: color, grid: color, surface: color,
+    left: float, top: float, focus-x: float, focus-y: float,
+    edge: color, uncertain: color, focused-edge: color, ink: color, focused-tint: color,
+}
+
+component Wire inherits Path {
+    in property <GraphEdge> edge;
+    in property <float> scale;
+    x: edge.x * scale * 1px - self.stroke-width / 2;
+    y: edge.y * scale * 1px - self.stroke-width / 2;
+    width: edge.width * scale * 1px + self.stroke-width;
+    height: edge.height * scale * 1px + self.stroke-width;
+    viewbox-width: edge.width;
+    viewbox-height: edge.height;
+    fit: fill;
+    fill: transparent;
+}
+
+component GraphWire inherits Rectangle {
+    in property <GraphEdge> connection;
+    in property <float> scale;
+    in property <color> ink;
+    in property <length> weight;
+
+    if !root.connection.uncertain : Wire {
+        edge: root.connection;
+        scale: root.scale;
+        commands: root.connection.command;
+        stroke: root.ink;
+        stroke-width: root.weight;
+    }
+    if root.connection.uncertain : Wire {
+        edge: root.connection;
+        scale: root.scale;
+        commands: root.connection.command;
+        stroke: root.ink;
+        stroke-width: root.weight;
+        stroke-dash-array: [5px, 4px];
+    }
+    if root.connection.arrow != "" : Wire {
+        edge: root.connection;
+        scale: root.scale;
+        commands: root.connection.arrow;
+        stroke: root.ink;
+        stroke-width: root.weight;
+    }
+}
+
+component GraphVertex inherits Rectangle {
+    in property <GraphNode> node;
+    in property <GraphBoard> board;
+    in property <bool> cards;
+    in property <float> scale;
+    in property <length> view-x;
+    in property <length> view-y;
+    in property <bool> draggable;
+    in property <bool> link-origin;
+    in property <bool> inspectable;
+    callback activate(string);
+    callback inspect(string);
+    callback move-card(string, float, float, bool);
+
+    x: node.x * scale * 1px;
+    y: node.y * scale * 1px;
+    width: node.width * scale * 1px;
+    height: node.height * scale * 1px;
+    border-radius: (cards ? 8px : 17px) * scale;
+    border-width: node.focused || root.link-origin ? 2px : 1px;
+    border-color: root.link-origin ? Style.accent : node.focused || focus.has-focus || point.has-hover ? node.tint : node.tint.with-alpha(0.52);
+    background: board.surface;
+    accessible-role: button;
+    accessible-label: node.title;
+    accessible-action-default => { root.activate(node.key); }
+    forward-focus: focus;
+
+    if cards : Rectangle {
+        x: 2px; y: 2px;
+        width: parent.width - 4px; height: 33px * root.scale;
+        border-radius: 6px * root.scale;
+        background: root.node.tint;
+        Text {
+            x: 9px * root.scale; width: parent.width - (root.inspectable ? 40px : 18px) * root.scale;
+            height: parent.height;
+            text: root.node.title;
+            font-size: 15px * root.scale;
+            font-weight: 690;
+            color: root.node.header-ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    if cards : Text {
+        x: 11px * root.scale; y: 39px * root.scale;
+        width: parent.width - 22px * root.scale; height: 15px * root.scale;
+        text: root.node.tags == "" ? root.node.kind : root.node.tags;
+        color: root.node.tags == "" ? root.board.ink.with-alpha(0.78) : Style.tag-ink;
+        font-size: 11px * root.scale;
+        font-weight: 610;
+        overflow: elide;
+    }
+    if cards && (node.summary != "" || node.picture.width > 0) : Rectangle {
+        x: 11px * root.scale; y: 57px * root.scale;
+        width: parent.width - 22px * root.scale; height: parent.height - 65px * root.scale;
+        clip: true;
+        HorizontalLayout {
+            spacing: 6px * root.scale;
+            if root.node.picture.width > 0 && Style.card-picture-position == 1 : CardPicture {
+                picture: root.node.picture; tile-size: min(parent.height, 58px * root.scale); cross-axis-self-alignment: center;
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                Text {
+                    x: 0px; y: 0px;
+                    width: parent.width; height: parent.height;
+                    text: root.node.summary;
+                    color: root.board.ink;
+                    font-size: 12px * root.scale;
+                    wrap: word-wrap; overflow: elide;
+                }
+            }
+            if root.node.picture.width > 0 && Style.card-picture-position != 1 : CardPicture {
+                picture: root.node.picture; tile-size: min(parent.height, 58px * root.scale); cross-axis-self-alignment: center;
+            }
+        }
+    }
+    if !cards : Rectangle {
+        x: 9px * root.scale; y: (parent.height - self.height) / 2;
+        width: 10px * root.scale; height: self.width; border-radius: self.width / 2;
+        background: root.node.tint;
+    }
+    if !cards : Text {
+        x: 25px * root.scale; width: parent.width - (root.inspectable ? 52px : 34px) * root.scale;
+        text: root.node.title; color: root.board.ink;
+        font-size: 13px * root.scale; vertical-alignment: center; overflow: elide;
+    }
+    if cards : Rectangle {
+        x: - self.width / 2; y: (parent.height - self.height) / 2;
+        width: 7px * root.scale; height: self.width; border-radius: self.width / 2;
+        background: root.board.surface; border-color: root.node.tint; border-width: 1.6px;
+    }
+    if cards : Rectangle {
+        x: parent.width - self.width / 2; y: (parent.height - self.height) / 2;
+        width: 7px * root.scale; height: self.width; border-radius: self.width / 2;
+        background: root.board.surface; border-color: root.node.tint; border-width: 1.6px;
+    }
+
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space { root.activate(root.node.key); return accept; }
+            return reject;
+        }
+    }
+    point := TouchArea {
+        mouse-cursor: root.draggable ? (self.pressed ? grabbing : grab) : pointer;
+        property <bool> dragging;
+        property <float> start-x;
+        property <float> start-y;
+        property <length> press-x;
+        property <length> press-y;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                self.dragging = false;
+                self.start-x = root.node.x;
+                self.start-y = root.node.y;
+                self.press-x = root.x + root.view-x + self.mouse-x;
+                self.press-y = root.y + root.view-y + self.mouse-y;
+                focus.focus();
+            } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && self.dragging {
+                root.move-card(root.node.key, root.node.x, root.node.y, true);
+            }
+        }
+        moved => {
+            if self.pressed && root.draggable {
+                let dx = root.x + root.view-x + self.mouse-x - self.press-x;
+                let dy = root.y + root.view-y + self.mouse-y - self.press-y;
+                if self.dragging || abs(dx) + abs(dy) > 4px {
+                    self.dragging = true;
+                    root.move-card(root.node.key, self.start-x + dx / (root.scale * 1px), self.start-y + dy / (root.scale * 1px), false);
+                }
+            }
+        }
+        clicked => { if !self.dragging { root.activate(root.node.key); } }
+    }
+    if root.inspectable : Rectangle {
+        x: parent.width - self.width - 5px * root.scale;
+        y: root.cards ? 6px * root.scale : (parent.height - self.height) / 2;
+        width: 24px * root.scale; height: self.width;
+        accessible-role: button;
+        accessible-label: I18n.tr("Читать карточку") + " · " + root.node.title;
+        accessible-action-default => { root.inspect(root.node.key); }
+        opacity: eye.has-hover || point.has-hover || focus.has-focus || root.node.focused ? 1 : 0.62;
+        Image {
+            x: 3px * root.scale; y: self.x;
+            width: parent.width - 2 * self.x; height: self.width;
+            source: @image-url("icons/eye.svg");
+            colorize: root.cards ? root.node.header-ink : root.board.ink;
+        }
+        eye := TouchArea { mouse-cursor: pointer; clicked => { root.inspect(root.node.key); } }
+    }
+}
+
+export component GraphView inherits VerticalLayout {
+    in property <GraphBoard> board;
+    in-out property <GraphDisplay> display;
+    in property <[GraphColour]> palette;
+    in property <[string]> palette-names;
+    in property <[string]> roots;
+    in property <[string]> moments;
+    in-out property <int> root-index;
+    in-out property <int> moment-index;
+    in-out property <int> edge-index;
+    in-out property <bool> options-open;
+    in-out property <bool> filters-open;
+    in-out property <GraphFilterState> filters;
+    in property <[TagChoice]> filter-tags;
+    in property <[string]> filter-bounds;
+    in-out property <bool> editing;
+    private property <bool> linking;
+    private property <string> link-from;
+    private property <int> pin-index;
+    private property <string> focus-key: root.board.root;
+    private property <bool> fit-board;
+    private property <bool> camera-moved;
+    private property <int> layout-index: root.display.directional ? (root.display.incoming-on-right ? 1 : 0) : 2;
+    private property <length> view-width: plot.visible-width;
+    private property <length> view-height: plot.visible-height;
+    private property <{ left: float, top: float, width: float, height: float, x: float, y: float }> board-frame: {
+        left: root.board.left, top: root.board.top, width: root.board.width, height: root.board.height,
+        x: root.board.focus-x, y: root.board.focus-y,
+    };
+    private property <float> minimum-scale: max(0.01, root.display.min-zoom / 100.0);
+    private property <float> scale: root.fit-board
+        ? clamp(min((plot.width - 18px) / max(1px, root.board.width * 1px),
+            (plot.height - 18px) / max(1px, root.board.height * 1px)), root.minimum-scale, 1.0)
+        : max(root.minimum-scale, root.display.zoom / 100.0);
+    private property <int> colour-index;
+    private property <int> settings-section;
+    private property <string> stored-card-colour: root.board.custom-colour;
+    private property <string> stored-palette-hex: root.palette.length > root.colour-index ? root.palette[root.colour-index].hex : "";
+    private property <string> card-colour;
+    private property <string> palette-hex;
+    private property <GraphEdge> active-edge: root.edge-index >= 0 && root.edge-index < root.board.edges.length
+        ? root.board.edges[root.edge-index] : {};
+
+    callback display-changed();
+    callback zoom-changed();
+    callback select-root(int);
+    callback focus-node(string);
+    callback select-moment();
+    callback filters-changed(GraphFilterState);
+    callback toggle-tag(string, bool);
+    callback reset-filters();
+    callback set-colour(int, string);
+    callback set-card-colour(string);
+    callback choose-colour(int, color, string);
+    callback reset-palette();
+    callback open-card(string);
+    callback open-source(string, int);
+    callback new-card();
+    callback connect-cards(string, string);
+    callback pin-card(int);
+    callback move-card(string, float, float, bool);
+    callback reset-positions();
+
+    zoom-save := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => { self.running = false; root.zoom-changed(); }
+    }
+    filter-delay := Timer {
+        interval: 180ms;
+        running: false;
+        triggered => { root.apply-filters(); }
+    }
+
+    function apply-filters() {
+        filter-delay.running = false;
+        root.filters-changed(root.filters);
+    }
+
+    function pan-to(x: length, y: length) {
+        plot.content-x = clamp(x, plot.visible-width - plot.content-width, 0px);
+        plot.content-y = clamp(y, plot.visible-height - plot.content-height, 0px);
+    }
+
+    function in-viewport(x: float, y: float, width: float, height: float) -> bool {
+        let left = scene.x + plot.content-x + x * root.scale * 1px;
+        let top = scene.y + plot.content-y + y * root.scale * 1px;
+        return left < plot.visible-width + 140px && top < plot.visible-height + 140px
+            && left + width * root.scale * 1px > -140px && top + height * root.scale * 1px > -140px;
+    }
+
+    function center-view() {
+        if root.fit-board {
+            root.pan-to(-(plot.content-width - plot.visible-width) / 2, -(plot.content-height - plot.visible-height) / 2);
+        } else if root.display.directional {
+            root.pan-to(
+                plot.visible-width / 2 - scene.x - root.board.focus-x * root.scale * 1px,
+                plot.visible-height / 2 - scene.y - root.board.focus-y * root.scale * 1px
+            );
+        } else {
+            root.pan-to(-plot.visible-width, -plot.visible-height);
+        }
+    }
+
+    function position-card(key: string, x: float, y: float, commit: bool) {
+        root.camera-moved = true;
+        let visible-x = scene.x + plot.content-x;
+        let visible-y = scene.y + plot.content-y;
+        root.move-card(key, x, y, commit);
+        root.pan-to(visible-x - scene.x, visible-y - scene.y);
+    }
+
+    function zoom-at(x: length, y: length, delta: length) {
+        let old-scale = root.scale;
+        let previous-zoom = round(old-scale * 100);
+        let next = clamp(previous-zoom + (delta > 0px ? 10 : -10), root.display.min-zoom, root.display.max-zoom);
+        if next == previous-zoom { return; }
+        let graph-x = (x - plot.content-x - scene.x) / old-scale;
+        let graph-y = (y - plot.content-y - scene.y) / old-scale;
+        root.camera-moved = true;
+        root.fit-board = false;
+        root.display.zoom = next;
+        root.pan-to(x - graph-x * root.scale - scene.x, y - graph-y * root.scale - scene.y);
+        zoom-save.running = false;
+        zoom-save.running = true;
+    }
+
+    function activate-card(key: string) {
+        if root.editing && root.linking {
+            if root.link-from == "" || root.link-from == key {
+                root.link-from = root.link-from == key ? "" : key;
+            } else {
+                let source = root.link-from;
+                root.linking = false;
+                root.link-from = "";
+                root.connect-cards(source, key);
+            }
+        } else {
+            root.focus-node(key);
+        }
+    }
+
+    spacing: 7px;
+    init => { root.palette-hex = root.stored-palette-hex; root.card-colour = root.stored-card-colour; root.center-view(); }
+    changed focus-key => { root.camera-moved = false; root.center-view(); root.card-colour = root.stored-card-colour; }
+    changed layout-index => { root.camera-moved = false; root.center-view(); }
+    changed board-frame => { if !root.camera-moved { root.center-view(); } }
+    changed view-width => { if !root.camera-moved { root.center-view(); } }
+    changed view-height => { if !root.camera-moved { root.center-view(); } }
+    changed stored-card-colour => { root.card-colour = root.stored-card-colour; }
+    changed colour-index => { root.palette-hex = root.stored-palette-hex; }
+    changed stored-palette-hex => { root.palette-hex = root.stored-palette-hex; }
+
+    HorizontalLayout {
+        spacing: 7px;
+        ComboBox {
+            min-width: 100px; horizontal-stretch: 2;
+            model: root.roots; current-index <=> root.root-index;
+            accessible-label: I18n.tr("Центральная карточка");
+            selected => { root.select-root(self.current-index); }
+        }
+        ComboBox {
+            min-width: 100px; horizontal-stretch: 2;
+            model: root.moments; current-index <=> root.moment-index;
+            accessible-label: I18n.tr("Срез по событию");
+            selected => { root.select-moment(); }
+        }
+        ComboBox {
+            min-width: 104px; horizontal-stretch: 1;
+            model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
+            current-index: root.display.cards ? 1 : 0;
+            accessible-label: I18n.tr("Формат графа");
+            selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
+        }
+        ActionButton {
+            text: I18n.tr("Оформление"); disclosure: true; expanded: root.options-open;
+            clicked => {
+                root.options-open = !root.options-open;
+                if root.options-open { root.filters-open = false; }
+            }
+        }
+        ActionButton {
+            text: I18n.tr("Фильтры"); icon-image: @image-url("icons/filter.svg");
+            accessible-label: I18n.tr("Фильтры графа");
+            selected: root.filters-open || root.filters.active;
+            disclosure: true; expanded: root.filters-open;
+            clicked => {
+                root.filters-open = !root.filters-open;
+                if root.filters-open { root.options-open = false; }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.filters-open : HorizontalLayout {
+        Surface {
+            max-width: 910px;
+            horizontal-stretch: 1;
+            VerticalLayout {
+                padding: 10px; spacing: 7px;
+                HorizontalLayout {
+                    spacing: 7px;
+                    GraphTagPicker {
+                        tags: root.filter-tags; count: root.filters.tag-count; require-all: root.filters.require-all-tags;
+                        toggle(name, checked) => {
+                            if filter-delay.running { root.apply-filters(); }
+                            root.toggle-tag(name, checked);
+                        }
+                        match-all(checked) => { root.filters.require-all-tags = checked; root.apply-filters(); }
+                    }
+                    ComboBox {
+                        compact: true; min-width: 115px; max-width: 225px;
+                        model: [I18n.tr("Все типы"), I18n.tr("Персонаж"), I18n.tr("Организация"),
+                            I18n.tr("Страна"), I18n.tr("Место"), I18n.tr("Событие"), I18n.tr("Лор")];
+                        current-index: root.filters.kind-index;
+                        accessible-label: I18n.tr("Тип карточки в графе");
+                        selected => { root.filters.kind-index = self.current-index; root.apply-filters(); }
+                    }
+                    SearchField {
+                        compact: true; min-width: 145px;
+                        placeholder-text: I18n.tr("Надпись на связи");
+                        accessible-label: self.placeholder-text;
+                        text <=> root.filters.relation-label;
+                        edited => {
+                            filter-delay.running = false;
+                            filter-delay.running = true;
+                        }
+                        accepted => { root.apply-filters(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 7px;
+                    Caption { text: I18n.tr("Период графа"); vertical-alignment: center; }
+                    ComboBox {
+                        compact: true; max-width: 225px;
+                        model: [I18n.tr("Весь период"), I18n.tr("По событиям"), I18n.tr("По главам")];
+                        current-index: root.filters.period-mode;
+                        accessible-label: I18n.tr("Отсечение графа");
+                        selected => {
+                            root.filters.period-mode = self.current-index;
+                            root.filters.start-index = 0;
+                            root.filters.end-index = 0;
+                            root.apply-filters();
+                        }
+                    }
+                    ActionButton {
+                        compact: true; text: I18n.tr("Сбросить фильтры");
+                        enabled: root.filters.active || root.filters.period-mode != 0 || root.filters.relation-label != "";
+                        clicked => { filter-delay.running = false; root.reset-filters(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.filters.period-mode != 0 : HorizontalLayout {
+                    spacing: 7px;
+                    for lower in [true, false] : VerticalLayout {
+                        spacing: 3px;
+                        Caption { text: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона"); }
+                        ComboBox {
+                            compact: true; min-width: 120px;
+                            model: root.filter-bounds;
+                            current-index: lower ? root.filters.start-index : root.filters.end-index;
+                            accessible-label: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона");
+                            selected => {
+                                if lower {
+                                    root.filters.start-index = self.current-index;
+                                    if root.filters.end-index > 0 && root.filters.end-index < self.current-index {
+                                        root.filters.end-index = 0;
+                                    }
+                                } else {
+                                    root.filters.end-index = self.current-index;
+                                    if self.current-index > 0 && root.filters.start-index > self.current-index {
+                                        root.filters.start-index = 0;
+                                    }
+                                }
+                                root.apply-filters();
+                            }
+                        }
+                    }
+                }
+                if root.filters.period-mode != 0 : CheckBox {
+                    compact: true;
+                    text: I18n.tr("Включать связи без дат");
+                    checked: root.filters.include-undated;
+                    toggled => { root.filters.include-undated = self.checked; root.apply-filters(); }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.options-open : HorizontalLayout {
+        Surface {
+            max-width: 760px;
+            horizontal-stretch: 2;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 4px;
+                    RibbonTab { text: I18n.tr("Вид графа"); selected: root.settings-section == 0; clicked => { root.settings-section = 0; } }
+                    RibbonTab { text: I18n.tr("Цвета графа"); selected: root.settings-section == 1; clicked => { root.settings-section = 1; } }
+                    RibbonTab { text: I18n.tr("Размеры и интервалы"); selected: root.settings-section == 2; clicked => { root.settings-section = 2; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.settings-section == 0 : HorizontalLayout {
+                    spacing: 6px;
+                    Caption { text: I18n.tr("Глубина, рёбер"); vertical-alignment: center; }
+                    SpinBox {
+                        minimum: 0; maximum: 8; value: root.display.depth;
+                        accessible-label: I18n.tr("Глубина от фокуса в рёбрах");
+                        edited(value) => { root.display.depth = value; root.display-changed(); }
+                    }
+                    Caption { text: I18n.tr("Масштаб, %"); vertical-alignment: center; }
+                    SpinBox {
+                        minimum: root.display.min-zoom; maximum: root.display.max-zoom; step-size: 10; value: root.display.zoom;
+                        accessible-label: I18n.tr("Масштаб графа");
+                        edited(value) => { root.fit-board = false; root.display.zoom = value; root.display-changed(); root.center-view(); }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Вписать"); selected: root.fit-board;
+                        clicked => { root.fit-board = !root.fit-board; root.camera-moved = false; root.center-view(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.settings-section == 0 : HorizontalLayout {
+                    spacing: 12px;
+                    CheckBox { text: I18n.tr("Сетка"); checked <=> root.display.grid; toggled => { root.display-changed(); } }
+                    CheckBox { text: I18n.tr("Подписи связей"); checked <=> root.display.labels; toggled => { root.display-changed(); } }
+                    CheckBox { text: I18n.tr("Масштабировать колесом"); checked <=> root.display.wheel-zoom; toggled => { root.display-changed(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.settings-section == 0 : HorizontalLayout {
+                    spacing: 8px;
+                    Caption { text: I18n.tr("Раскладка графа"); vertical-alignment: center; }
+                    ComboBox {
+                        model: [
+                            I18n.tr("Входящие слева, исходящие справа"),
+                            I18n.tr("Входящие справа, исходящие слева"),
+                            I18n.tr("По глубине"),
+                        ];
+                        current-index: root.layout-index;
+                        accessible-label: I18n.tr("Раскладка графа");
+                        selected => {
+                            root.display.directional = self.current-index != 2;
+                            if root.display.directional { root.display.incoming-on-right = self.current-index == 1; }
+                            root.display-changed();
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.settings-section == 1 : HorizontalLayout {
+                    spacing: 6px;
+                    ComboBox { model: root.palette-names; current-index <=> root.colour-index; horizontal-stretch: 1; }
+                    ColourInput {
+                        label: I18n.tr("Цвет элемента графа");
+                        swatch: root.palette.length > root.colour-index ? root.palette[root.colour-index].colour : transparent;
+                        hex <=> root.palette-hex;
+                        choose => { root.choose-colour(root.colour-index, self.swatch, root.palette-names[root.colour-index]); }
+                    }
+                    ActionButton { text: I18n.tr("Применить"); clicked => { root.set-colour(root.colour-index, root.palette-hex); } }
+                    ActionButton { text: I18n.tr("Сбросить палитру"); clicked => { root.reset-palette(); root.palette-hex = root.stored-palette-hex; } }
+                }
+                if root.settings-section == 1 : HorizontalLayout {
+                    spacing: 6px;
+                    Caption { text: I18n.tr("Цвет карточки в фокусе"); vertical-alignment: center; horizontal-stretch: 1; }
+                    ColourInput {
+                        label: I18n.tr("Цвет выбранной карточки");
+                        enabled: root.board.root != "";
+                        swatch: root.board.focused-tint;
+                        hex <=> root.card-colour;
+                        choose => { root.choose-colour(-1, self.swatch, self.label); }
+                    }
+                    ActionButton { text: I18n.tr("Применить"); enabled: root.board.root != "" && root.card-colour != ""; clicked => { root.set-card-colour(root.card-colour); } }
+                    ActionButton { text: I18n.tr("По типу"); enabled: root.board.root != ""; clicked => { root.set-card-colour(""); root.card-colour = ""; } }
+                }
+                if root.settings-section == 2 : VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        Caption { text: I18n.tr("Карточки одного шага"); vertical-alignment: center; }
+                        ComboBox {
+                            model: [I18n.tr("Колонны"), I18n.tr("Компактная сетка"), I18n.tr("Шахматный порядок"), I18n.tr("Свободные группы")];
+                            current-index: root.display.layer-layout;
+                            accessible-label: I18n.tr("Карточки одного шага");
+                            selected => {
+                                root.camera-moved = false;
+                                root.display.layer-layout = self.current-index;
+                                root.display-changed();
+                                root.center-view();
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    CheckBox { text: I18n.tr("Адаптивные интервалы для подписей"); checked <=> root.display.adaptive-spacing; toggled => { root.display-changed(); } }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            Caption { text: I18n.tr("Горизонтальный интервал"); }
+                            SpinBox { minimum: 40; maximum: 540; step-size: 12; value: root.display.horizontal-gap; edited(value) => { root.display.horizontal-gap = value; root.display-changed(); } }
+                        }
+                        VerticalLayout {
+                            Caption { text: I18n.tr("Вертикальный интервал"); }
+                            SpinBox { minimum: 12; maximum: 340; step-size: 12; value: root.display.vertical-gap; edited(value) => { root.display.vertical-gap = value; root.display-changed(); } }
+                        }
+                        VerticalLayout {
+                            Caption { text: I18n.tr("Ширина карточки"); }
+                            SpinBox { minimum: 160; maximum: 460; step-size: 10; value: root.display.card-width; edited(value) => { root.display.card-width = value; root.display-changed(); } }
+                        }
+                        VerticalLayout {
+                            Caption { text: I18n.tr("Высота карточки"); }
+                            SpinBox { minimum: 90; maximum: 280; step-size: 10; value: root.display.card-height; edited(value) => { root.display.card-height = value; root.display-changed(); } }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        Caption {
+            text: root.filters.active && root.board.edges.length == 0 ? I18n.tr("Связей по выбранным фильтрам нет.")
+                : root.board.root == "" ? I18n.tr("Добавьте карточки и связи в каталоге.")
+                : I18n.tr(root.board.status) + I18n.tr(" · глубина ") + root.display.depth;
+            vertical-alignment: center; horizontal-stretch: 1;
+        }
+        ActionButton {
+            text: I18n.tr("Редактировать граф");
+            selected: root.editing;
+            clicked => {
+                root.editing = !root.editing;
+                root.link-from = "";
+                root.linking = false;
+                if root.editing {
+                    root.fit-board = false;
+                    if !root.display.cards { root.display.cards = true; root.display-changed(); }
+                }
+            }
+        }
+        if root.board.root != "" : ActionButton { text: I18n.tr("Открыть карточку в фокусе"); clicked => { root.open-card(root.board.root); } }
+    }
+    if root.editing : VerticalLayout {
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 6px;
+            ActionButton { icon: "＋"; text: I18n.tr("Новая карточка"); clicked => { root.new-card(); } }
+            ActionButton {
+                text: I18n.tr("Соединить карточки"); enabled: root.board.nodes.length >= 2; selected: root.linking;
+                clicked => { root.link-from = ""; root.linking = !root.linking; }
+            }
+            ActionButton { text: I18n.tr("Сбросить размещение"); clicked => { root.reset-positions(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            ComboBox { model: root.roots; current-index <=> root.pin-index; accessible-label: I18n.tr("Карточка для добавления на граф"); }
+            ActionButton { text: I18n.tr("Добавить на граф"); enabled: root.roots.length > 0; clicked => { root.pin-card(root.pin-index); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.linking : Caption {
+            text: root.link-from == "" ? I18n.tr("Выберите начальную карточку.") : I18n.tr("Выберите карточку, с которой нужно создать связь.");
+        }
+    }
+
+    plot := ScrollView {
+        scrollbar-on-left: true;
+        min-height: 120px;
+        vertical-stretch: 1;
+        vertical-scrollbar-policy: root.board.height * root.scale * 1px > self.height - 15px ? as-needed : always-off;
+        horizontal-scrollbar-policy: root.board.width * root.scale * 1px > self.width - 15px ? as-needed : always-off;
+        content-width: root.board.width * root.scale * 1px + 2 * self.visible-width;
+        content-height: root.board.height * root.scale * 1px + 2 * self.visible-height;
+        scrolled => { root.camera-moved = true; }
+        canvas := Rectangle {
+            width: plot.content-width; height: plot.content-height;
+            background: root.board.background;
+            TouchArea {
+                x: -plot.content-x;
+                y: -plot.content-y;
+                width: plot.visible-width;
+                height: plot.visible-height;
+                enabled: root.board.nodes.length > 0;
+                mouse-cursor: self.pressed ? grabbing : grab;
+                property <length> start-x;
+                property <length> start-y;
+
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        self.start-x = plot.content-x;
+                        self.start-y = plot.content-y;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.camera-moved = true;
+                        let next-x = self.start-x + self.mouse-x - self.pressed-x;
+                        let next-y = self.start-y + self.mouse-y - self.pressed-y;
+                        root.pan-to(next-x, next-y);
+                    }
+                }
+                scroll-event(event) => {
+                    if root.display.wheel-zoom && event.delta-y != 0px {
+                        root.zoom-at(self.mouse-x, self.mouse-y, event.delta-y);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            if root.display.grid : grid := Rectangle {
+                x: -plot.content-x; y: -plot.content-y;
+                width: plot.visible-width; height: plot.visible-height;
+                clip: true;
+                property <length> pitch: 26px * root.scale * (root.scale < 0.4 ? 5 : 1);
+                property <length> world-x: scene.x + plot.content-x;
+                property <length> world-y: scene.y + plot.content-y;
+                property <length> first-x: world-x - floor(world-x / pitch) * pitch;
+                property <length> first-y: world-y - floor(world-y / pitch) * pitch;
+                for line[i] in ceil(grid.width / grid.pitch) : Rectangle {
+                    x: grid.first-x + i * grid.pitch; y: 0px; width: 1px; height: parent.height;
+                    background: root.board.grid.with-alpha(0.75);
+                }
+                for line[i] in ceil(grid.height / grid.pitch) : Rectangle {
+                    x: 0px; y: grid.first-y + i * grid.pitch; width: parent.width; height: 1px;
+                    background: root.board.grid.with-alpha(0.75);
+                }
+            }
+            scene := Rectangle {
+                x: plot.visible-width - root.board.left * root.scale * 1px;
+                y: plot.visible-height - root.board.top * root.scale * 1px;
+                width: canvas.width; height: canvas.height;
+                for band in root.board.bands : area := Rectangle {
+                    x: band.x * root.scale * 1px; y: band.y * root.scale * 1px;
+                    width: band.width * root.scale * 1px; height: band.height * root.scale * 1px;
+                    visible: root.in-viewport(band.x, band.y, band.width, band.height);
+                    border-width: 1px; border-radius: 8px; border-color: root.board.edge.with-alpha(0.23);
+                    background: root.board.surface.with-alpha(0.20);
+                    Caption {
+                        x: clamp(-scene.x - plot.content-x - area.x + 7px, 7px, max(7px, area.width - self.width - 7px));
+                        y: clamp(-scene.y - plot.content-y - area.y + 3px, 2px, max(2px, area.height - self.height));
+                        width: min(96px, area.width - 14px); height: 15px;
+                        text: I18n.tr("Шаг") + " " + band.steps; font-size: 11px;
+                        color: root.board.ink.with-alpha(0.75); horizontal-alignment: left; overflow: elide;
+                    }
+                }
+                for connection[index] in root.board.edges : Rectangle {
+                    width: parent.width; height: parent.height;
+                    if root.edge-index != index && root.in-viewport(connection.x, connection.y, connection.width, connection.height) : GraphWire {
+                        connection: connection; scale: root.scale;
+                        ink: connection.uncertain ? root.board.uncertain : root.board.edge;
+                        weight: 1.5px * clamp(root.scale * 2, 0.45, 1.0);
+                    }
+                }
+                if root.active-edge.key != "" && root.in-viewport(root.active-edge.x, root.active-edge.y,
+                    root.active-edge.width, root.active-edge.height) : GraphWire {
+                    connection: root.active-edge; scale: root.scale; ink: root.board.focused-edge;
+                    weight: max(1.3px, 3.2px * clamp(root.scale * 2, 0.45, 1.0));
+                }
+                for connection[index] in root.board.edges : Rectangle {
+                    x: connection.label-x * root.scale * 1px - self.width / 2;
+                    y: connection.label-y * root.scale * 1px - self.height / 2;
+                    width: connection.label-width * root.scale * 1px;
+                    height: connection.label-height * root.scale * 1px;
+                    visible: root.display.labels && root.scale >= 0.35 && root.in-viewport(connection.label-x - connection.label-width / 2,
+                        connection.label-y - connection.label-height / 2, connection.label-width, connection.label-height);
+                    clip: true;
+                    border-radius: 5px * root.scale;
+                    border-width: root.edge-index == index ? 1px : 0px;
+                    border-color: root.board.focused-edge;
+                    background: root.board.surface;
+                    accessible-role: button;
+                    accessible-label: connection.heading;
+                    accessible-action-default => { root.edge-index = index; }
+                    name := Text {
+                        x: 5px * root.scale; width: parent.width - 10px * root.scale;
+                        text: (connection.uncertain ? "? " : "") + connection.label;
+                        color: root.board.ink; font-size: 11px * root.scale;
+                        vertical-alignment: center; horizontal-alignment: center; wrap: word-wrap; overflow: elide;
+                    }
+                    TouchArea { mouse-cursor: pointer; clicked => { root.edge-index = index; } }
+                }
+                for node in root.board.nodes : GraphVertex {
+                    node: node; board: root.board; cards: root.display.cards; scale: root.scale;
+                    visible: root.in-viewport(node.x, node.y, node.width, node.height);
+                    view-x: scene.x + plot.content-x; view-y: scene.y + plot.content-y;
+                    draggable: root.editing && !root.linking;
+                    inspectable: !root.linking;
+                    link-origin: node.key == root.link-from;
+                    activate(key) => { root.activate-card(key); }
+                    inspect(key) => { root.open-card(key); }
+                    move-card(key, x, y, commit) => { root.position-card(key, x, y, commit); }
+                }
+            }
+        }
+    }
+
+    if root.board.edges.length > 0 : HorizontalLayout {
+        spacing: 7px;
+        ComboBox {
+            model: root.board.edge-names; current-index <=> root.edge-index; horizontal-stretch: 1;
+            accessible-label: I18n.tr("Связь на схеме");
+        }
+        if root.active-edge.source-paragraph > 0 : ActionButton {
+            text: I18n.tr("Открыть §") + root.active-edge.source-paragraph;
+            clicked => { root.open-source(root.active-edge.source-key, root.active-edge.source-paragraph); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.active-edge.period != "" : Caption { text: I18n.tr(root.active-edge.period); }
+    if root.board.edges.length == 0 && root.board.root != "" : Caption { text: I18n.tr("В выбранном срезе и глубине нет связей."); }
+}

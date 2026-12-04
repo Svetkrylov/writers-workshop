@@ -1,0 +1,1285 @@
+import { Item } from "item.slint";
+import { HorizontalTimeline, TimelineCard, TimelineMoment } from "timeline.slint";
+import { ScrollView } from "scroll.slint";
+import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
+import { ComboBox, SearchField } from "controls.slint";
+import { ColourDialog } from "colour_picker.slint";
+import { PictureGallery, PictureViewer } from "picture_gallery.slint";
+import { I18n } from "i18n.slint";
+export { I18n }
+import { Palette } from "std-widgets.slint";
+import { AboutDialog, AboutNotice } from "about.slint";
+export { AboutNotice }
+import { ActionButton, Caption, HeaderButton, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
+import { ColourField, SettingsView } from "settings.slint";
+import { WelcomeWizard } from "onboarding.slint";
+import { CardTags, CatalogManager, TagChoice } from "catalog.slint";
+import { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode, GraphView } from "graph.slint";
+import { GraphCardViewer } from "graph_card.slint";
+import { MapPicture, MapPin, MapPinDraft, MapPromptFields, MapContextRow, MapsView } from "maps.slint";
+import { MapGeneratorOption, MapRenderConfig } from "map_render.slint";
+import { WritingAppearance, WritingDraft, WritingMarks, WritingOptions, WritingPreview, WritingPrompt, WritingRow, WritingSelection, WritingView } from "writing.slint";
+import { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest } from "manuscript_canvas.slint";
+export { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest }
+import { AnalysisItem, AnalysisView, LocalAdvice, LocalConfig } from "local_model.slint";
+export { Style, ColourField, TagChoice, AnalysisItem, LocalAdvice, LocalConfig }
+export { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode }
+export { MapPicture, MapPin, MapPinDraft, MapPromptFields, MapContextRow }
+export { MapGeneratorOption, MapRenderConfig }
+export { WritingAppearance, WritingDraft, WritingOptions, WritingPreview, WritingPrompt, WritingRow, WritingSelection }
+
+export { Item, TimelineMoment }
+
+export struct Draft {
+    title: string,
+    description: string,
+    aliases: string,
+    kind: int,
+    year: string,
+    last-year: string,
+    chapter: string,
+    date-label: string,
+}
+
+export component ArchiveWindow inherits Window {
+    title: "Writer's Workshop";
+    icon: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
+    min-width: 880px;
+    min-height: 640px;
+    preferred-width: 1300px;
+    preferred-height: 830px;
+    background: Style.background;
+    default-font-family: Style.ui-font;
+    init => { Palette.color-scheme = ColorScheme.light; }
+
+    in-out property <bool> dark;
+    changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    in-out property <int> page;
+    changed page => {
+        if root.page == 1 || root.page == 2 { root.refresh-view(); }
+        if root.page != 2 { root.graph-card = {}; }
+        root.visit-section(root.page);
+        if root.page == 4 && root.settings-tab >= 13 { root.visit-section(root.settings-tab); }
+    }
+    in-out property <int> settings-tab;
+    in property <[string]> interface-languages;
+    in property <int> interface-language-index;
+    callback select-interface-language(int);
+    callback import-interface-translation();
+    callback export-interface-template();
+    changed settings-tab => {
+        if root.page == 4 && root.settings-tab >= 13 { root.visit-section(root.settings-tab); }
+    }
+    in-out property <bool> onboarding-open;
+    out property <bool> about-open: about-popup.is-open;
+    in property <string> app-version;
+    in property <string> app-author;
+    in property <[AboutNotice]> about-notices;
+    private property <int> onboarding-start;
+    in-out property <int> guide-topic;
+    in property <bool> diagnostics-accepted;
+    in property <bool> diagnostics-enabled;
+    in property <int> diagnostics-events;
+    in property <string> diagnostics-preview;
+    in property <string> diagnostics-status;
+    in-out property <int> sidebar-preferred: 220;
+    in-out property <int> catalog-preferred: 210;
+    in-out property <int> writing-list-preferred: 228;
+    in-out property <bool> writing-list-collapsed;
+    private property <bool> writing-colour-open;
+    private property <bool> writing-colour-visual;
+    private property <int> writing-colour-target; // 0: selection, 1: page, 2: editor text
+    private property <color> writing-colour-draft;
+    private property <int> writing-colour-start;
+    private property <int> writing-colour-end;
+    private property <length> content-padding: min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
+    private property <length> sidebar-max: clamp(root.width - 620px, 220px, 440px);
+    private property <length> sidebar-width: clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max);
+    private property <length> workspace-width: root.width - root.sidebar-width - 2 * root.content-padding;
+    private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
+    private property <length> catalog-max: clamp(root.width - root.sidebar-width - 2 * root.content-padding
+        - root.catalog-divider-width - 290px, 210px, 840px);
+    private property <length> catalog-width: clamp(root.catalog-preferred * 1px, 210px, root.catalog-max);
+    in-out property <string> query;
+    in property <bool> has-project;
+    in property <string> project-name;
+    in property <[string]> projects;
+    in-out property <int> project-index: -1;
+    in property <[Item]> records;
+    in property <[Item]> timeline;
+    in property <[TimelineMoment]> timeline-moments;
+    in property <[Item]> timeline-moment-events;
+    in property <string> timeline-moment;
+    callback select-timeline-moment(string);
+    in property <[string]> timeline-starts;
+    in property <[string]> timeline-ends;
+    in-out property <int> timeline-start;
+    in-out property <int> timeline-end;
+    in property <bool> timeline-scoped;
+    in-out property <bool> timeline-list;
+    in-out property <bool> timeline-horizontal;
+    callback select-timeline-boundary(bool, int);
+    callback save-timeline-view();
+    in property <[image]> selected-pictures;
+    in property <[image]> draft-pictures;
+    in-out property <image> viewer-picture;
+    callback choose-card-picture();
+    callback remove-card-picture(int);
+    callback open-card-picture(bool, int);
+    in property <[Item]> sources;
+    in property <Item> selected;
+    in-out property <bool> narrative;
+    in property <[string]> graph-times;
+    in-out property <int> graph-time-index;
+    in property <GraphBoard> graph-board;
+    in-out property <GraphDisplay> graph-display;
+    in property <[GraphColour]> graph-palette;
+    in property <[string]> graph-palette-names;
+    in property <[string]> graph-roots;
+    in-out property <int> graph-root-index;
+    in-out property <int> graph-edge-index: -1;
+    in-out property <bool> graph-options-open;
+    in-out property <bool> graph-filters-open;
+    in-out property <GraphFilterState> graph-filters;
+    in property <[TagChoice]> graph-filter-tags;
+    in property <[string]> graph-filter-bounds;
+    in-out property <bool> graph-editing;
+    in-out property <Item> graph-card;
+    in property <[image]> graph-card-pictures;
+    private property <int> graph-colour-slot: -2;
+    private property <color> graph-colour-draft;
+    private property <string> graph-colour-title;
+    callback apply-graph-colour(int, color);
+    callback save-graph-display();
+    callback save-graph-zoom();
+    callback select-graph-root(int);
+    callback select-graph-moment(int);
+    callback set-graph-filters(GraphFilterState);
+    callback set-graph-tag(string, bool);
+    callback reset-graph-filters();
+    callback focus-graph-node(string);
+    callback inspect-graph-card(string);
+    callback inspect-graph-picture(int);
+    callback begin-graph-link(string, string);
+    callback pin-graph-card(int);
+    callback move-graph-card(string, float, float, bool);
+    callback reset-graph-positions();
+    callback set-graph-colour(int, string);
+    callback set-graph-card-colour(string);
+    callback reset-graph-palette();
+    in property <string> reader-title;
+    in property <string> reader-body;
+    in property <string> reader-source-key;
+    in-out property <int> reader-revision;
+    in property <bool> reader-fragment;
+    in-out property <string> status;
+    in-out property <int> form;
+    in-out property <Draft> draft;
+    in property <[string]> catalog-kinds;
+    in property <[string]> draft-kinds;
+    in property <bool> draft-has-dates;
+    in property <[string]> manager-kinds;
+    in property <[string]> base-kinds;
+    in-out property <int> type-base-index;
+    in-out property <string> record-type-name;
+    in property <[string]> catalog_subcategories;
+    in property <[string]> catalog_tags;
+    in-out property <int> catalog_kind_index;
+    in-out property <int> catalog_subcategory_index;
+    in-out property <int> catalog_tag_index;
+    in property <[string]> draft_subcategories;
+    in-out property <int> draft_subcategory_index;
+    in property <[TagChoice]> draft_tags;
+    in-out property <string> card_tag_name;
+    in-out property <int> manager_kind_index;
+    in property <[string]> manager_subcategories;
+    in property <[string]> project_tags;
+    in-out property <string> subcategory_name;
+    in-out property <string> project_tag_name;
+    in property <[string]> relation-targets;
+    in-out property <int> relation-target-index;
+    in property <[string]> relation-dates;
+    in-out property <int> relation-start;
+    in-out property <int> relation-end;
+    in-out property <bool> show-archive;
+    in-out property <bool> directed: true;
+    in property <[ColourField]> colours;
+    in-out property <int> palette-popup-index: -1;
+    in property <[string]> fonts;
+    in-out property <int> ui-font-index;
+    in-out property <int> reading-font-index;
+    in-out property <string> database-folder;
+    in-out property <string> export-folder;
+    in-out property <bool> markdown;
+    in-out property <bool> export-report;
+    in property <bool> project-transfer-busy;
+    in-out property <bool> export-archived;
+    in-out property <bool> export-sources;
+    in-out property <string> webdav-url;
+    in-out property <string> webdav-user;
+    in-out property <string> webdav-secret;
+    in-out property <string> api-url;
+    in-out property <string> api-model;
+    in-out property <string> api-secret;
+    in property <bool> network-busy;
+    in property <[string]> prompt-stages;
+    in-out property <int> prompt-stage-index;
+    in-out property <string> prompt-text;
+    in-out property <LocalConfig> local-config;
+    in-out property <LocalAdvice> local-advice;
+    in-out property <bool> local-flags-open;
+    in-out property <WritingDraft> writing-draft;
+    in-out property <WritingOptions> writing-options;
+    in property <WritingAppearance> writing-appearance;
+    in property <[WritingRow]> writing-documents;
+    in property <[WritingPreview]> writing-preview;
+    in property <WritingSelection> writing-selection;
+    in property <WritingMarks> writing-typing-marks;
+    in property <[string]> writing-prompts;
+    in property <string> writing-status;
+    in property <string> writing-statistics;
+    in property <bool> writing-can-undo;
+    in property <bool> writing-can-redo;
+    in property <bool> writing-allow-revise;
+    in property <bool> writing-allow-analyze;
+    in-out property <int> writing-filter;
+    in-out property <string> writing-query;
+    in-out property <bool> writing-show-preview;
+    in-out property <int> writing-editor-prompt-index;
+    in-out property <int> writing-settings-prompt-index: -1;
+    in-out property <WritingPrompt> writing-prompt;
+    in property <bool> writing-has-proposal;
+    in property <MapPicture> map-picture;
+    in property <[MapPin]> map-pins;
+    in property <[string]> map-pin-names;
+    in property <[string]> map-names;
+    in property <[string]> map-records;
+    in property <[string]> map-styles;
+    in property <[MapContextRow]> map-context-cards;
+    in property <string> map-status;
+    in property <string> map-payload;
+    in property <bool> map-api-ready;
+    in property <string> analysis-api-model;
+    in property <bool> map-busy;
+    in property <MapRenderConfig> map-render-config;
+    in property <[MapGeneratorOption]> map-generator-options;
+    in property <[MapGeneratorOption]> map-engine-options;
+    in-out property <int> map-engine-index;
+    in property <bool> map-assets-busy;
+    in property <string> map-assets-status;
+    in property <string> map-outline;
+    in property <MapPicture> map-generated;
+    in-out property <int> map-render-size;
+    in-out property <int> map-render-steps: 24;
+    in-out property <bool> map-include-archive;
+    in-out property <int> map-index;
+    in-out property <int> map-marker-index;
+    in-out property <int> map-card-index;
+    in-out property <int> map-context-card-index;
+    in-out property <int> map-style-index;
+    in-out property <int> map-mode;
+    in-out property <string> map-title-edit;
+    in-out property <string> map-brief;
+    in-out property <string> map-search;
+    in-out property <MapPinDraft> map-pin-edit;
+    in-out property <MapPromptFields> map-prompt;
+    callback open-maps();
+    callback import-map();
+    callback list-maps();
+    callback select-map(int);
+    callback rename-map();
+    callback archive-map();
+    callback list-map-cards();
+    callback place-map-pin(int, float, float);
+    callback select-map-pin(string);
+    callback save-map-pin();
+    callback delete-map-pin();
+    callback open-map-card(string);
+    callback add-map-context-card();
+    callback use-map-pin-cards();
+    callback remove-map-context-card(string);
+    callback preview-map-context();
+    callback generate-map-prompt(bool);
+    callback enable-map-render(bool);
+    callback select-map-generator(int);
+    callback download-map-generator();
+    callback install-map-engine(int);
+    callback browse-map-engine();
+    callback map-render-help(int);
+    callback outline-for-map(bool);
+    callback generate-map-image();
+    callback save-generated-map();
+    callback discard-generated-map();
+    in property <string> writing-original;
+    in-out property <string> writing-proposal;
+    callback open-writing();
+    callback list-writing();
+    callback new-writing(bool);
+    callback open-writing-document(string);
+    callback import-writing();
+    callback save-writing();
+    callback duplicate-writing();
+    callback archive-writing();
+    callback delete-writing(string);
+    callback export-writing(int);
+    callback change-writing(bool);
+    callback preview-writing();
+    callback command-writing(string, int, int);
+    callback command-visual-writing(string, int, int);
+    callback edit-visual-writing(string, int, int);
+    pure callback writing-visual-text(string) -> string;
+    pure callback writing-visual-selection(string, int, int) -> CanvasSelection;
+    pure callback writing-visual-marks(string, int, int) -> WritingMarks;
+    pure callback draw-writing-canvas(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback measure-writing-canvas(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback hit-writing-canvas(float, float, bool) -> CanvasSelection;
+    pure callback move-writing-canvas(int, int) -> int;
+    callback writing-font(int, int, int);
+    callback writing-visual-font(int, int, int);
+    callback apply-writing-colour(color, int, int);
+    callback apply-writing-visual-colour(color, int, int);
+    callback apply-writing-view-colour(bool, color);
+    callback search-writing(int, string, string, bool, int, int);
+    callback search-visual-writing(int, string, string, bool, int, int);
+    callback accept-writing-revision();
+    callback discard-writing-revision();
+    callback save-writing-options();
+    callback load-writing-prompt(int);
+    callback new-writing-prompt();
+    callback save-writing-prompt();
+    callback remove-writing-prompt();
+    in property <[string]> local-variants;
+    in property <[bool]> local-manual-downloads;
+    in property <[string]> cache-choices;
+    in property <bool> local-busy;
+    in property <string> local-status;
+    in property <string> local-model-name;
+    in property <[string]> analysis-sources;
+    in-out property <int> analysis-source-index;
+    in-out property <bool> analysis-via-api: false;
+    in-out property <int> analysis-language: 0;
+    in-out property <string> analysis-title;
+    in-out property <string> analysis-text;
+    in property <bool> analysis-has-draft;
+    in property <[AnalysisItem]> analysis-items;
+    in-out property <string> analysis-detail;
+    in property <string> analysis-notes;
+    in property <int> analysis-marked;
+    in-out property <int> analysis-row-index;
+
+    callback open-project(int);
+    callback visit-section(int);
+    callback finish-onboarding(int, bool);
+    callback set-diagnostics-consent(bool);
+    callback set-diagnostics-enabled(bool);
+    callback preview-diagnostics();
+    callback export-diagnostics();
+    callback clear-diagnostics();
+    callback create-sample();
+    callback begin-edit(int);
+    callback save-draft();
+    callback select-record(string);
+    callback refresh-view();
+    callback select-filter(int, int);
+    callback draft-kind-changed(int);
+    callback manager-kind-changed();
+    callback create-subcategory();
+    callback create-record-type();
+    callback create-tag(bool);
+    callback toggle-draft-tag(int, bool);
+    callback toggle-archive();
+    callback import-source();
+    callback open-source(string);
+    callback open-source-fragment(string, int);
+    callback export-project();
+    callback import-project();
+    callback change-scheme(bool);
+    callback change-colour(int, string);
+    callback preview-colour(int, color);
+    callback finish-colour();
+    callback reset-palette();
+    callback set-font(bool, int);
+    callback import-font();
+    callback save-appearance();
+    callback save-panel-widths();
+    callback browse-folder(bool);
+    callback save-files();
+    callback save-storage(bool);
+    callback test-connection(bool, bool);
+    callback save-connection(bool);
+    callback forget-connection-secret(bool);
+    callback switch-prompt(int);
+    callback restore-prompt();
+    callback save-prompts();
+    callback browse-local(bool);
+    callback install-local-engine();
+    callback download-local-model();
+    callback save-local-profile();
+    callback test-local-profile();
+    callback assess-local-profile();
+    callback cancel-local-job();
+    callback local-help(int);
+    callback open-analysis(string);
+    callback start-analysis();
+    callback discard-analysis();
+    callback mark-analysis-item(int, bool);
+    callback apply-analysis();
+
+    if !root.onboarding-open : HorizontalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        Rectangle {
+            width: root.sidebar-width;
+            background: Style.sidebar;
+            VerticalLayout {
+                padding: 14px;
+                spacing: 9px;
+                HorizontalLayout {
+                    spacing: 6px;
+                    Image { source: @image-url("../../packaging/windows/branding/02-drafting-bench.svg"); width: 26px; height: 26px; }
+                    SectionTitle { text: "Writer's Workshop"; font-size: (Style.text-size + 2) * 1px; vertical-alignment: center; }
+                }
+                Caption { text: I18n.tr("Локальные проекты"); }
+                selector := ComboBox {
+                    model: root.projects;
+                    current-index <=> root.project-index;
+                    selected => { root.open-project(selector.current-index); }
+                }
+                ActionButton { icon: "＋"; text: I18n.tr("Новый проект"); clicked => { root.begin-edit(1); } }
+                ActionButton {
+                    icon: "↙";
+                    text: I18n.tr("Импорт проекта…");
+                    enabled: !root.project-transfer-busy;
+                    clicked => { root.import-project(); }
+                }
+                Rectangle { height: 6px; }
+                if root.has-project : VerticalLayout {
+                    spacing: 6px;
+                    for title[index] in [I18n.tr("Каталог"), I18n.tr("Хронология"), I18n.tr("Связи"), I18n.tr("Источники")] : ActionButton {
+                        text: title;
+                        icon-image: index == 0 ? @image-url("icons/catalog.svg") : index == 1 ? @image-url("icons/timeline.svg")
+                            : index == 2 ? @image-url("icons/graph.svg") : @image-url("icons/source.svg");
+                        selected: root.page == index && root.form == 0;
+                        clicked => { root.form = 0; root.page = index; root.refresh-view(); }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Анализ");
+                        icon-image: @image-url("icons/analyze.svg");
+                        selected: root.page == 5 && root.form == 0;
+                        clicked => { root.open-analysis(""); }
+                    }
+                    ActionButton {
+                        icon-image: @image-url("icons/writing.svg"); text: I18n.tr("Рукописи");
+                        selected: root.page == 6 && root.form == 0;
+                        clicked => { root.open-writing(); }
+                    }
+                    ActionButton {
+                        icon-image: @image-url("icons/map.svg"); text: I18n.tr("Карта");
+                        selected: root.page == 7 && root.form == 0;
+                        clicked => { root.open-maps(); }
+                    }
+                }
+                Rectangle { vertical-stretch: 1; }
+                ActionButton {
+                    text: I18n.tr("О программе");
+                    compact: true;
+                    selected: root.about-open;
+                    clicked => { about-popup.show(); }
+                }
+                ActionButton {
+                    icon-image: @image-url("icons/settings.svg"); text: I18n.tr("Настройки");
+                    selected: root.page == 4 && root.form == 0;
+                    clicked => { root.form = 0; root.page = 4; }
+                }
+            }
+        }
+
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            padding: root.content-padding;
+            spacing: Style.spacing * 1px;
+            if root.form != 0 && root.form != 5 : ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 9px;
+                    SectionTitle { text: root.form == 1 ? I18n.tr("Новый проект") : root.form == 4 ? I18n.tr("Новая связь") : root.form == 2 ? I18n.tr("Новая запись") : I18n.tr("Редактирование записи"); }
+                    if root.form != 4 : VerticalLayout {
+                        spacing: 6px;
+                        Caption { text: I18n.tr("Название"); }
+                        LineEdit { text <=> root.draft.title; }
+                        if root.form == 2 || root.form == 3 : HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton {
+                                icon-image: @image-url("icons/picture.svg");
+                                text: I18n.tr("Добавить изображения…");
+                                clicked => { root.choose-card-picture(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if (root.form == 2 || root.form == 3) && root.draft-pictures.length > 0 : PictureGallery {
+                            pictures: root.draft-pictures;
+                            editable: true;
+                            open(index) => { root.open-card-picture(true, index); }
+                            remove(index) => { root.remove-card-picture(index); }
+                        }
+                        Caption { text: I18n.tr("Описание"); }
+                        TextEdit { text <=> root.draft.description; font-size: Style.text-size * 1px; min-height: 88px; }
+                    }
+                    if root.form == 2 || root.form == 3 : VerticalLayout {
+                        spacing: 6px;
+                        Caption { text: I18n.tr("Тип записи"); }
+                        entry-kind := ComboBox {
+                            model: root.draft-kinds;
+                            current-index <=> root.draft.kind;
+                            enabled: root.draft-kinds.length > 1;
+                            selected => { root.draft-kind-changed(entry-kind.current-index); }
+                        }
+                        Caption { text: I18n.tr("Подкатегория"); }
+                        ComboBox { model: root.draft-subcategories; current-index <=> root.draft-subcategory-index; }
+                        Caption { text: I18n.tr("Другие имена через запятую"); }
+                        LineEdit { text <=> root.draft.aliases; }
+                        CardTags {
+                            tags: root.draft-tags;
+                            new-tag <=> root.card-tag-name;
+                            toggle-tag(index, assigned) => { root.toggle-draft-tag(index, assigned); }
+                            create-tag => { root.create-tag(true); }
+                        }
+                        if root.draft-has-dates : VerticalLayout {
+                            spacing: 6px;
+                            Caption { text: I18n.tr("Время и место в повествовании"); }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit { text <=> root.draft.year; placeholder-text: I18n.tr("Год"); }
+                                LineEdit { text <=> root.draft.last-year; placeholder-text: I18n.tr("Конец периода"); }
+                                LineEdit { text <=> root.draft.chapter; placeholder-text: I18n.tr("Глава"); }
+                            }
+                            LineEdit { text <=> root.draft.date-label; placeholder-text: I18n.tr("Как показать дату"); }
+                        }
+                    }
+                    if root.form == 4 : VerticalLayout {
+                        spacing: 6px;
+                        Caption { text: I18n.tr("Тип связи"); }
+                        LineEdit { text <=> root.draft.title; placeholder-text: I18n.tr("Например, вступил в"); }
+                        Caption { text: I18n.tr("Связанная запись"); }
+                        ComboBox { model: root.relation-targets; current-index <=> root.relation-target-index; }
+                        CheckBox { text: I18n.tr("Направленная связь"); checked <=> root.directed; }
+                        Caption { text: I18n.tr("Начало и конец связи по событиям"); }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ComboBox { model: root.relation-dates; current-index <=> root.relation-start; }
+                            ComboBox { model: root.relation-dates; current-index <=> root.relation-end; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton { text: I18n.tr("Отмена"); clicked => { root.form = 0; root.status = ""; } }
+                        ActionButton { text: I18n.tr("Сохранить"); primary: true; clicked => { root.save-draft(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+            if root.form == 5 : CatalogManager {
+                vertical-stretch: 1;
+                kinds: root.manager-kinds;
+                base-kinds: root.base-kinds;
+                base-index <=> root.type-base-index;
+                new-type-name <=> root.record-type-name;
+                subcategories: root.manager-subcategories;
+                tags: root.project-tags;
+                kind-index <=> root.manager-kind-index;
+                subcategory-name <=> root.subcategory-name;
+                tag-name <=> root.project-tag-name;
+                change-kind => { root.manager-kind-changed(); }
+                create-subcategory => { root.create-subcategory(); }
+                create-record-type => { root.create-record-type(); }
+                create-tag => { root.create-tag(false); }
+                back => { root.form = 0; root.status = ""; }
+            }
+            if root.form == 0 && root.page == 4 : VerticalLayout {
+                spacing: Style.spacing * 1px;
+                Text { text: I18n.tr("Настройки"); color: Style.ink; font-family: Style.reading-font; font-size: 31px; font-weight: 660; }
+                SettingsView {
+                    vertical-stretch: 1;
+                    tab <=> root.settings-tab;
+                    interface-languages: root.interface-languages;
+                    interface-language-index: root.interface-language-index;
+                    select-language(index) => { root.select-interface-language(index); }
+                    import-translation => { root.import-interface-translation(); }
+                    export-template => { root.export-interface-template(); }
+                    guide-topic <=> root.guide-topic;
+                    diagnostics-accepted: root.diagnostics-accepted;
+                    diagnostics-enabled: root.diagnostics-enabled;
+                    diagnostics-events: root.diagnostics-events;
+                    diagnostics-preview: root.diagnostics-preview;
+                    diagnostics-status: root.diagnostics-status;
+                    replay-onboarding(step) => { root.onboarding-start = step; root.onboarding-open = true; }
+                    set-diagnostics-consent(accepted) => { root.set-diagnostics-consent(accepted); }
+                    set-diagnostics-enabled(enabled) => { root.set-diagnostics-enabled(enabled); }
+                    preview-diagnostics => { root.preview-diagnostics(); }
+                    export-diagnostics => { root.export-diagnostics(); }
+                    clear-diagnostics => { root.clear-diagnostics(); }
+                    dark: root.dark;
+                    colours: root.colours;
+                    fonts: root.fonts;
+                    ui-font-index <=> root.ui-font-index;
+                    reading-font-index <=> root.reading-font-index;
+                    database-folder <=> root.database-folder;
+                    export-folder <=> root.export-folder;
+                    markdown <=> root.markdown;
+                    export-report <=> root.export-report;
+                    export-archived <=> root.export-archived;
+                    export-sources <=> root.export-sources;
+                    webdav-url <=> root.webdav-url;
+                    webdav-user <=> root.webdav-user;
+                    webdav-secret <=> root.webdav-secret;
+                    api-url <=> root.api-url;
+                    api-model <=> root.api-model;
+                    api-secret <=> root.api-secret;
+                    network-busy: root.network-busy;
+                    prompt-stages: root.prompt-stages;
+                    prompt-stage-index <=> root.prompt-stage-index;
+                    prompt-text <=> root.prompt-text;
+                    local-config <=> root.local-config;
+                    writing-options <=> root.writing-options;
+                    writing-prompts: root.writing-prompts;
+                    writing-settings-prompt-index <=> root.writing-settings-prompt-index;
+                    writing-prompt <=> root.writing-prompt;
+                    local-advice <=> root.local-advice;
+                    local-flags-open <=> root.local-flags-open;
+                    local-variants: root.local-variants;
+                    local-manual-downloads: root.local-manual-downloads;
+                    cache-choices: root.cache-choices;
+                    local-busy: root.local-busy;
+                    local-status: root.local-status;
+                    map-render-config: root.map-render-config;
+                    map-generator-options: root.map-generator-options;
+                    map-engine-options: root.map-engine-options;
+                    map-engine-index <=> root.map-engine-index;
+                    map-assets-busy: root.map-assets-busy;
+                    map-assets-status: root.map-assets-status;
+                    enable-map-render(enabled) => { root.enable-map-render(enabled); }
+                    select-map-generator(index) => { root.select-map-generator(index); }
+                    download-map-generator => { root.download-map-generator(); }
+                    install-map-engine(index) => { root.install-map-engine(index); }
+                    browse-map-engine => { root.browse-map-engine(); }
+                    map-render-help(page) => { root.map-render-help(page); }
+                    change-scheme(dark) => { root.change-scheme(dark); }
+                    change-colour(index, hex) => { root.change-colour(index, hex); }
+                    open-colour(index) => { root.palette-popup-index = index; }
+                    reset-palette => { root.reset-palette(); }
+                    set-font(reading, index) => { root.set-font(reading, index); }
+                    import-font => { root.import-font(); }
+                    save-appearance => { root.save-appearance(); }
+                    browse-folder(export) => { root.browse-folder(export); }
+                    save-storage(export) => { root.save-storage(export); }
+                    test-connection(api, completion) => { root.test-connection(api, completion); }
+                    save-connection(api) => { root.save-connection(api); }
+                    forget-connection-secret(api) => { root.forget-connection-secret(api); }
+                    switch-prompt(index) => { root.switch-prompt(index); }
+                    restore-prompt => { root.restore-prompt(); }
+                    save-prompts => { root.save-prompts(); }
+                    browse-local(engine) => { root.browse-local(engine); }
+                    install-local-engine => { root.install-local-engine(); }
+                    download-local-model => { root.download-local-model(); }
+                    save-local-profile => { root.save-local-profile(); }
+                    test-local-profile => { root.test-local-profile(); }
+                    assess-local-profile => { root.assess-local-profile(); }
+                    cancel-local-job => { root.cancel-local-job(); }
+                    local-help(page) => { root.local-help(page); }
+                    save-writing-options => { root.save-writing-options(); }
+                    load-writing-prompt(index) => { root.load-writing-prompt(index); }
+                    new-writing-prompt => { root.new-writing-prompt(); }
+                    save-writing-prompt => { root.save-writing-prompt(); }
+                    remove-writing-prompt => { root.remove-writing-prompt(); }
+                }
+            }
+            if root.form == 0 && root.page == 6 && root.has-project : WritingView {
+                vertical-stretch: 1;
+                width: root.workspace-width;
+                list-preferred <=> root.writing-list-preferred;
+                list-collapsed <=> root.writing-list-collapsed;
+                available-width: root.workspace-width;
+                list-limit: clamp(root.workspace-width - 355px, 160px, 420px);
+                save-layout => { root.save-panel-widths(); }
+                draft <=> root.writing-draft;
+                documents: root.writing-documents;
+                preview: root.writing-preview;
+                appearance: root.writing-appearance;
+                view-options <=> root.writing-options;
+                fonts: root.fonts;
+                selection: root.writing-selection;
+                typing-marks: root.writing-typing-marks;
+                colour-open: root.writing-colour-open;
+                filter <=> root.writing-filter;
+                query <=> root.writing-query;
+                show-preview <=> root.writing-show-preview;
+                status: root.writing-status;
+                statistics: root.writing-statistics;
+                busy: root.local-busy;
+                model-status: root.local-status;
+                allow-revise: root.writing-allow-revise;
+                allow-analyze: root.writing-allow-analyze;
+                api-ready: root.map-api-ready;
+                prompts: root.writing-prompts;
+                prompt-index <=> root.writing-editor-prompt-index;
+                can-undo: root.writing-can-undo;
+                can-redo: root.writing-can-redo;
+                has-proposal: root.writing-has-proposal;
+                original: root.writing-original;
+                proposal <=> root.writing-proposal;
+                list-changed => { root.list-writing(); }
+                new-document(note) => { root.new-writing(note); }
+                open-document(key) => { root.open-writing-document(key); }
+                import-document => { root.import-writing(); }
+                save-document => { root.save-writing(); }
+                duplicate-document => { root.duplicate-writing(); }
+                archive-document => { root.archive-writing(); }
+                delete-document(key) => { root.delete-writing(key); }
+                export-document(index) => { root.export-writing(index); }
+                changed-document(body) => { root.change-writing(body); }
+                build-preview => { root.preview-writing(); }
+                command(action, start, end) => { root.command-writing(action, start, end); }
+                visual-command(action, start, end) => { root.command-visual-writing(action, start, end); }
+                visual-edit(text, start, end) => { root.edit-visual-writing(text, start, end); }
+                visual-text(source) => { return root.writing-visual-text(source); }
+                visual-selection(source, start, end) => { return root.writing-visual-selection(source, start, end); }
+                visual-marks(source, start, end) => { return root.writing-visual-marks(source, start, end); }
+                draw-canvas(request) => { return root.draw-writing-canvas(request); }
+                measure-canvas(request) => { return root.measure-writing-canvas(request); }
+                hit-canvas(x, y, word) => { return root.hit-writing-canvas(x, y, word); }
+                move-canvas(index, direction) => { return root.move-writing-canvas(index, direction); }
+                change-font(index, start, end) => { root.writing-font(index, start, end); }
+                visual-font(index, start, end) => { root.writing-visual-font(index, start, end); }
+                choose-colour(start, end, visual) => {
+                    root.writing-colour-target = 0;
+                    root.writing-colour-visual = visual;
+                    root.writing-colour-start = start;
+                    root.writing-colour-end = end;
+                    root.writing-colour-draft = root.writing-appearance.ink;
+                    root.writing-colour-open = true;
+                }
+                choose-view-colour(text) => {
+                    root.writing-colour-target = text ? 2 : 1;
+                    root.writing-colour-draft = text ? root.writing-appearance.ink : root.writing-appearance.paper;
+                    root.writing-colour-open = true;
+                }
+                save-view => { root.save-writing-options(); }
+                find-replace(action, needle, replacement, match-case, start, end) => { root.search-writing(action, needle, replacement, match-case, start, end); }
+                visual-find(action, needle, replacement, match-case, start, end) => { root.search-visual-writing(action, needle, replacement, match-case, start, end); }
+                cancel-ai => { root.cancel-local-job(); }
+                accept-revision => { root.accept-writing-revision(); }
+                discard-revision => { root.discard-writing-revision(); }
+                configure => { root.settings-tab = 8; root.page = 4; }
+            }
+            if root.form == 0 && root.page == 7 && root.has-project : MapsView {
+                vertical-stretch: 1;
+                width: root.workspace-width;
+                picture: root.map-picture;
+                names: root.map-names;
+                pins: root.map-pins;
+                pin-names: root.map-pin-names;
+                records: root.map-records;
+                context-cards: root.map-context-cards;
+                styles: root.map-styles;
+                status: root.map-status;
+                payload: root.map-payload;
+                local-ready: root.local-model-name != "";
+                api-ready: root.map-api-ready;
+                busy: root.local-busy;
+                prompt-busy: root.map-busy;
+                render-config: root.map-render-config;
+                outline: root.map-outline;
+                generated: root.map-generated;
+                render-size <=> root.map-render-size;
+                render-steps <=> root.map-render-steps;
+                include-archive <=> root.map-include-archive;
+                map-index <=> root.map-index;
+                marker-index <=> root.map-marker-index;
+                card-index <=> root.map-card-index;
+                context-card-index <=> root.map-context-card-index;
+                style-index <=> root.map-style-index;
+                title-edit <=> root.map-title-edit;
+                pin-edit <=> root.map-pin-edit;
+                brief <=> root.map-brief;
+                prompt <=> root.map-prompt;
+                mode <=> root.map-mode;
+                card-search <=> root.map-search;
+                import-map => { root.import-map(); }
+                list-maps => { root.list-maps(); }
+                select-map(index) => { root.select-map(index); }
+                rename-map => { root.rename-map(); }
+                archive-map => { root.archive-map(); }
+                list-cards => { root.list-map-cards(); }
+                place-pin(mode, x, y) => { root.place-map-pin(mode, x, y); }
+                select-pin(key) => { root.select-map-pin(key); }
+                save-pin => { root.save-map-pin(); }
+                delete-pin => { root.delete-map-pin(); }
+                open-card(key) => { root.open-map-card(key); }
+                add-context-card => { root.add-map-context-card(); }
+                use-pin-cards => { root.use-map-pin-cards(); }
+                remove-context-card(key) => { root.remove-map-context-card(key); }
+                preview-context => { root.preview-map-context(); }
+                generate(external) => { root.generate-map-prompt(external); }
+                setup-render => { root.settings-tab = 9; root.page = 4; }
+                select-outline(from-map) => { root.outline-for-map(from-map); }
+                render-map => { root.generate-map-image(); }
+                save-render => { root.save-generated-map(); }
+                discard-render => { root.discard-generated-map(); }
+                cancel-job => { root.cancel-local-job(); }
+                configure => { root.settings-tab = root.local-model-name == "" ? 7 : 5; root.page = 4; }
+            }
+            if root.form == 0 && root.page == 5 && root.has-project : AnalysisView {
+                vertical-stretch: 1;
+                width: root.workspace-width;
+                sources: root.analysis-sources;
+                source-index <=> root.analysis-source-index;
+                title <=> root.analysis-title;
+                text <=> root.analysis-text;
+                model-name: root.local-model-name;
+                api-model: root.analysis-api-model;
+                api-ready: root.map-api-ready;
+                via-api <=> root.analysis-via-api;
+                language <=> root.analysis-language;
+                busy: root.local-busy;
+                has-draft: root.analysis-has-draft;
+                items: root.analysis-items;
+                detail <=> root.analysis-detail;
+                notes: root.analysis-notes;
+                status: root.local-status;
+                marked: root.analysis-marked;
+                row-index <=> root.analysis-row-index;
+                configure => { root.settings-tab = root.analysis-via-api ? 5 : 7; root.page = 4; }
+                start => { root.start-analysis(); }
+                cancel-job => { root.cancel-local-job(); }
+                toggle-item(index, checked) => { root.mark-analysis-item(index, checked); }
+                apply => { root.apply-analysis(); }
+                discard => { root.discard-analysis(); }
+            }
+            if root.form == 0 && root.page != 4 && !root.has-project : VerticalLayout {
+                alignment: center;
+                spacing: 12px;
+                Text { text: "Writer's Workshop"; color: Style.ink; font-family: Style.reading-font; font-size: 38px; font-weight: 680; }
+                Caption { text: I18n.tr("Храните события, персонажей и связи в локальном проекте."); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { icon: "＋"; text: I18n.tr("Создать проект"); primary: true; clicked => { root.begin-edit(1); } }
+                    ActionButton { icon: "▤"; text: I18n.tr("Открыть пример"); clicked => { root.create-sample(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            if root.form == 0 && root.page < 4 && root.has-project : VerticalLayout {
+                spacing: Style.spacing * 1px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        spacing: 3px;
+                        horizontal-stretch: 1;
+                        Caption { text: root.project-name; }
+                        Text {
+                            text: root.page == 0 ? I18n.tr("Каталог мира") : root.page == 1 ? I18n.tr("Хронология") : root.page == 2 ? I18n.tr("Карта связей") : I18n.tr("Источники");
+                            color: Style.ink; font-family: Style.reading-font; font-size: 30px; font-weight: 660;
+                        }
+                    }
+                    HeaderButton {
+                        text: I18n.tr("Экспорт");
+                        icon: "↗";
+                        enabled: !root.project-transfer-busy;
+                        clicked => { root.export-project(); }
+                    }
+                    if root.page == 0 || root.page == 1 : HeaderButton {
+                        icon: "＋"; text: root.page == 1 ? I18n.tr("Событие") : I18n.tr("Запись"); primary: true;
+                        clicked => { root.begin-edit(2); }
+                    }
+                    if root.page == 3 : HeaderButton { icon: "＋"; text: I18n.tr("Источник"); primary: true; clicked => { root.import-source(); } }
+                }
+
+                if root.page == 0 : VerticalLayout {
+                    spacing: Style.spacing * 1px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SearchField {
+                            placeholder-text: I18n.tr("Название, псевдоним, описание или тег");
+                            text <=> root.query;
+                            edited => { root.refresh-view(); }
+                            horizontal-stretch: 1;
+                        }
+                        CheckBox { text: I18n.tr("Архив"); checked <=> root.show-archive; toggled => { root.refresh-view(); } }
+                        ActionButton { text: I18n.tr("Создать типы, подкатегории и теги"); clicked => { root.begin-edit(5); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        kind-filter := ComboBox {
+                            model: root.catalog-kinds;
+                            current-index <=> root.catalog-kind-index;
+                            selected => { root.select-filter(0, kind-filter.current-index); }
+                        }
+                        subcategory-filter := ComboBox {
+                            model: root.catalog-subcategories;
+                            current-index <=> root.catalog-subcategory-index;
+                            selected => { root.select-filter(1, subcategory-filter.current-index); }
+                        }
+                        tag-filter := ComboBox {
+                            model: root.catalog-tags;
+                            entry-ink: Style.tag-ink;
+                            current-index <=> root.catalog-tag-index;
+                            selected => { root.select-filter(2, tag-filter.current-index); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        ScrollView {
+                            width: root.catalog-width;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 6px;
+                                for item in root.records : ActionButton {
+                                    text: item.title + " · " + item.category;
+                                    picture: item.picture;
+                                    text-alignment: left;
+                                    max-width: 840px;
+                                    selected: item.key == root.selected.key;
+                                    clicked => { root.select-record(item.key); }
+                                }
+                            }
+                        }
+                        PanelDivider {
+                            width: root.catalog-divider-width;
+                            label: I18n.tr("Ширина списка записей");
+                            value: root.catalog-width;
+                            minimum: 210px;
+                            maximum: root.catalog-max;
+                            resize(next) => { root.catalog-preferred = round(next / 1px); }
+                            commit => { root.save-panel-widths(); }
+                        }
+                        Surface {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            ScrollView {
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: self.visible-width;
+                                VerticalLayout {
+                                    alignment: start;
+                                    padding: Style.spacing * 1px;
+                                    spacing: 8px;
+                                    Caption { text: root.selected.category; }
+                                    SectionTitle { text: root.selected.title == "" ? I18n.tr("Выберите запись") : root.selected.title; }
+                                    if root.selected-pictures.length > 0 : PictureGallery {
+                                        pictures: root.selected-pictures;
+                                        open(index) => { root.open-card-picture(false, index); }
+                                    }
+                                    if root.selected.aliases != "" : Caption { text: root.selected.aliases; }
+                                    Text { text: root.selected.summary; color: Style.ink; font-size: Style.text-size * 1px; wrap: word-wrap; }
+                                    Caption { text: root.selected.tags; color: Style.tag-ink; visible: root.selected.tags != ""; }
+                                    Caption { text: root.selected.stamp; visible: root.selected.stamp != ""; }
+                                    if root.selected.source-key != "" : HorizontalLayout {
+                                        ActionButton {
+                                            text: root.selected.source-paragraph > 0 ? I18n.tr("Открыть абзац ") + root.selected.source-paragraph : I18n.tr("Открыть источник");
+                                            clicked => { root.open-source-fragment(root.selected.source-key, root.selected.source-paragraph); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if root.selected.key != "" : HorizontalLayout {
+                                        spacing: 6px;
+                                        ActionButton { text: I18n.tr("Править"); clicked => { root.begin-edit(3); } }
+                                        ActionButton { icon: "◇"; text: I18n.tr("Связать"); clicked => { root.begin-edit(4); } }
+                                        ActionButton { text: root.selected.archived ? I18n.tr("Восстановить") : I18n.tr("В архив"); clicked => { root.toggle-archive(); } }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == 1 : VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ActionButton { text: I18n.tr("Лента времени"); selected: !root.timeline-list && !root.timeline-horizontal; clicked => { root.timeline-list = false; root.timeline-horizontal = false; root.save-timeline-view(); } }
+                        ActionButton { text: I18n.tr("Горизонтальная"); selected: root.timeline-horizontal; clicked => { root.timeline-list = false; root.timeline-horizontal = true; root.save-timeline-view(); } }
+                        ActionButton { text: I18n.tr("Список"); selected: root.timeline-list; clicked => { root.timeline-list = true; root.timeline-horizontal = false; root.save-timeline-view(); } }
+                        CheckBox { text: I18n.tr("Порядок по главам"); checked <=> root.narrative; toggled => { root.refresh-view(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; max-width: 360px;
+                            Caption { text: I18n.tr("Начало периода"); }
+                            ComboBox {
+                                model: root.timeline-starts; current-index <=> root.timeline-start;
+                                selected => { root.select-timeline-boundary(false, self.current-index); }
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1; max-width: 360px;
+                            Caption { text: I18n.tr("Последнее событие"); }
+                            ComboBox {
+                                model: root.timeline-ends; current-index <=> root.timeline-end;
+                                selected => { root.select-timeline-boundary(true, self.current-index); }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.timeline-scoped : Caption { text: I18n.tr("Выбранный период ограничивает события и датированные связи в контексте анализа и промптов карт. Текст источников и описания карточек не обрезаются."); }
+                    if root.timeline-horizontal : HorizontalTimeline {
+                        vertical-stretch: 1;
+                        moments: root.timeline-moments;
+                        events: root.timeline-moment-events;
+                        selected: root.timeline-moment;
+                        select(key) => { root.select-timeline-moment(key); }
+                        open(key) => { root.select-record(key); root.page = 0; }
+                    }
+                    if !root.timeline-horizontal : ScrollView {
+                        vertical-stretch: 1;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            alignment: start;
+                            if root.timeline.length == 0 : Caption { text: I18n.tr("Пока нет событий."); }
+                            for item in root.timeline : VerticalLayout {
+                                if root.timeline-list : HorizontalLayout {
+                                    padding-bottom: 6px;
+                                    ActionButton {
+                                        max-width: 640px; horizontal-stretch: 1;
+                                        text: item.stamp + " · " + item.title;
+                                        picture: item.picture;
+                                        text-alignment: left;
+                                        clicked => { root.select-record(item.key); root.page = 0; }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if !root.timeline-list : HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: clamp(Style.text-size * 8px, 98px, 160px);
+                                        Caption {
+                                            x: 0px; y: 17px;
+                                            width: parent.width;
+                                            text: item.stamp;
+                                            color: item.tint;
+                                            horizontal-alignment: right;
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 23px;
+                                        Rectangle { x: 10px; width: 2px; background: Style.border; }
+                                        Rectangle { x: 5px; y: 22px; width: 12px; height: 12px; border-radius: 6px; background: item.tint; }
+                                    }
+                                    VerticalLayout {
+                                        max-width: 640px;
+                                        horizontal-stretch: 2;
+                                        padding-bottom: 10px;
+                                        TimelineCard {
+                                            item: item;
+                                            open(key) => { root.select-record(key); root.page = 0; }
+                                        }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == 2 : GraphView {
+                    board: root.graph-board;
+                    display <=> root.graph-display;
+                    palette: root.graph-palette;
+                    palette-names: root.graph-palette-names;
+                    roots: root.graph-roots;
+                    moments: root.graph-times;
+                    root-index <=> root.graph-root-index;
+                    moment-index <=> root.graph-time-index;
+                    edge-index <=> root.graph-edge-index;
+                    options-open <=> root.graph-options-open;
+                    filters-open <=> root.graph-filters-open;
+                    filters <=> root.graph-filters;
+                    filter-tags: root.graph-filter-tags;
+                    filter-bounds: root.graph-filter-bounds;
+                    editing <=> root.graph-editing;
+                    display-changed => { root.save-graph-display(); }
+                    zoom-changed => { root.save-graph-zoom(); }
+                    select-root(index) => { root.select-graph-root(index); }
+                    focus-node(key) => { root.focus-graph-node(key); }
+                    new-card => { root.begin-edit(2); }
+                    connect-cards(from, to) => { root.begin-graph-link(from, to); }
+                    pin-card(index) => { root.pin-graph-card(index); }
+                    move-card(key, x, y, commit) => { root.move-graph-card(key, x, y, commit); }
+                    reset-positions => { root.reset-graph-positions(); }
+                    select-moment => { root.select-graph-moment(root.graph-time-index); }
+                    filters-changed(values) => { root.set-graph-filters(values); }
+                    toggle-tag(name, checked) => { root.set-graph-tag(name, checked); }
+                    reset-filters => { root.reset-graph-filters(); }
+                    set-colour(index, hex) => { root.set-graph-colour(index, hex); }
+                    set-card-colour(hex) => { root.set-graph-card-colour(hex); }
+                    choose-colour(index, swatch, title) => {
+                        root.graph-colour-draft = swatch;
+                        root.graph-colour-title = title;
+                        root.graph-colour-slot = index;
+                    }
+                    reset-palette => { root.reset-graph-palette(); }
+                    open-card(key) => { root.inspect-graph-card(key); }
+                    open-source(key, paragraph) => { root.open-source-fragment(key, paragraph); }
+                }
+
+                if root.page == 3 : HorizontalLayout {
+                    spacing: 8px;
+                    ScrollView {
+                        min-width: 132px;
+                        preferred-width: 208px;
+                        horizontal-stretch: 0;
+                        horizontal-scrollbar-policy: always-off;
+                        content-width: self.visible-width;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            for item in root.sources : ActionButton { text: item.title; clicked => { root.open-source(item.key); } }
+                        }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 2;
+                        property <int> revision: root.reader-revision;
+                        changed revision => { source-scroll.content-y = 0px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            SectionTitle { text: root.reader-title == "" ? I18n.tr("Выберите источник") : root.reader-title; horizontal-stretch: 1; }
+                            if root.reader-source-key != "" : ActionButton {
+                                text: I18n.tr("Анализировать источник");
+                                clicked => { root.open-analysis(root.reader-source-key); }
+                            }
+                            if root.reader-fragment : ActionButton {
+                                text: I18n.tr("Весь источник");
+                                clicked => { root.open-source(root.reader-source-key); }
+                            }
+                        }
+                        Surface {
+                            vertical-stretch: 1; clip: true;
+                            border-color: body.has-focus ? Style.field-focus : Style.border;
+                            source-scroll := ScrollView {
+                                horizontal-scrollbar-policy: always-off;
+                                content-width: self.visible-width;
+                                content-height: max(self.visible-height, body.height + 28px);
+                                body := TextInput {
+                                    x: max(14px, (source-scroll.visible-width - self.width) / 2);
+                                    y: 14px;
+                                    width: max(50px, min(source-scroll.visible-width - 36px, 860px));
+                                    height: max(self.preferred-height, source-scroll.visible-height - 28px);
+                                    text: root.reader-body;
+                                    font-family: Style.reading-font;
+                                    font-size: (Style.text-size + 2) * 1px;
+                                    line-height-factor: 1.45;
+                                    page-height: source-scroll.visible-height;
+                                    single-line: false; read-only: true;
+                                    wrap: word-wrap;
+                                    color: Style.ink;
+                                    selection-background-color: Style.field-selection;
+                                    selection-foreground-color: Style.field-ink;
+                                    accessible-label: root.reader-title;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if root.status != "" : Caption { text: I18n.tr(root.status); }
+        }
+    }
+
+    if !root.onboarding-open : PanelDivider {
+        x: root.sidebar-width - self.width / 2;
+        width: 10px;
+        height: parent.height;
+        label: I18n.tr("Ширина бокового меню");
+        value: root.sidebar-width;
+        minimum: 220px;
+        maximum: root.sidebar-max;
+        resize(next) => { root.sidebar-preferred = round(next / 1px); }
+        commit => { root.save-panel-widths(); }
+    }
+
+    if root.palette-popup-index >= 0 && root.palette-popup-index < root.colours.length : ColourDialog {
+        title: root.colours[root.palette-popup-index].title;
+        swatch: root.colours[root.palette-popup-index].swatch;
+        preview(colour) => { root.preview-colour(root.palette-popup-index, colour); }
+        close => { root.palette-popup-index = -1; root.finish-colour(); }
+        cancel => { root.palette-popup-index = -1; root.finish-colour(); }
+    }
+
+    if root.writing-colour-open : ColourDialog {
+        title: root.writing-colour-target == 1 ? I18n.tr("Цвет страницы")
+            : root.writing-colour-target == 2 ? I18n.tr("Цвет текста") : I18n.tr("Цвет шрифта");
+        swatch: root.writing-colour-draft.alpha == 0 ? root.writing-appearance.ink : root.writing-colour-draft;
+        preview(colour) => { root.writing-colour-draft = colour; }
+        close => {
+            if root.writing-colour-draft.alpha != 0 {
+                if root.writing-colour-target == 0 {
+                    if root.writing-colour-visual {
+                        root.apply-writing-visual-colour(root.writing-colour-draft, root.writing-colour-start, root.writing-colour-end);
+                    } else {
+                        root.apply-writing-colour(root.writing-colour-draft, root.writing-colour-start, root.writing-colour-end);
+                    }
+                } else {
+                    root.apply-writing-view-colour(root.writing-colour-target == 2, root.writing-colour-draft);
+                }
+            }
+            root.writing-colour-open = false;
+        }
+        cancel => { root.writing-colour-open = false; }
+    }
+
+    if root.graph-card.key != "" && root.page == 2 : GraphCardViewer {
+        card: root.graph-card;
+        pictures: root.graph-card-pictures;
+        picture-open: root.viewer-picture.width > 0;
+        open-picture(index) => { root.inspect-graph-picture(index); }
+        open-source(key, paragraph) => { root.open-source-fragment(key, paragraph); }
+        focus-card(key) => { root.focus-graph-node(key); }
+        close => { root.graph-card = {}; }
+    }
+
+    if root.viewer-picture.width > 0 : PictureViewer {
+        picture: root.viewer-picture;
+        close => { root.viewer-picture = @image-url(""); }
+    }
+
+    if root.graph-colour-slot >= -1 : ColourDialog {
+        title: root.graph-colour-title;
+        swatch: root.graph-colour-draft;
+        preview(colour) => { root.graph-colour-draft = colour; }
+        close => {
+            root.apply-graph-colour(root.graph-colour-slot, root.graph-colour-draft);
+            root.graph-colour-slot = -2;
+        }
+        cancel => { root.graph-colour-slot = -2; }
+    }
+
+    about-popup := AboutDialog {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        app-version: root.app-version;
+        author: root.app-author;
+        notices: root.about-notices;
+    }
+
+    if root.onboarding-open : WelcomeWizard {
+        width: parent.width;
+        height: parent.height;
+        start-step: root.onboarding-start;
+        languages: root.interface-languages;
+        language-index: root.interface-language-index;
+        change-language(index) => { root.select-interface-language(index); }
+        finish(destination, completed) => { root.finish-onboarding(destination, completed); }
+    }
+}

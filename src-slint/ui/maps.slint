@@ -1,0 +1,436 @@
+import { ScrollView } from "scroll.slint";
+import { AiWarning } from "ai_warning.slint";
+import { CheckBox, LineEdit, SpinBox, TextEdit } from "inputs.slint";
+import { ComboBox, SearchField } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+import { MapRenderConfig } from "map_render.slint";
+
+export struct MapPicture {
+    key: string, title: string, archived: bool, raster: image, width: int, height: int,
+}
+export struct MapPin {
+    key: string, record: string, title: string, x: float, y: float, tint: color,
+}
+export struct MapPinDraft {
+    key: string, label: string, note: string, record: string, record-title: string,
+}
+export struct MapPromptFields { positive: string, negative: string, uncertainties: string }
+export struct MapContextRow { key: string, title: string }
+
+component MapCanvas inherits Surface {
+    in property <MapPicture> picture;
+    in property <[MapPin]> pins;
+    in property <string> selected;
+    in property <bool> labels;
+    in property <int> zoom;
+    in property <bool> fit-all;
+    in property <int> placement;
+    callback place(float, float);
+    callback select-pin(string);
+
+    property <string> map-key: root.picture.key;
+    changed map-key => { scroll.content-x = 0px; scroll.content-y = 0px; }
+    private property <length> area-width: max(1px, scroll.width - 30px);
+    private property <length> fitted-width: root.fit-all ? max(1px, min(root.area-width,
+        (scroll.height - 30px) * max(1, root.picture.width) / max(1, root.picture.height))) : root.area-width;
+    private property <length> image-width: root.fitted-width * root.zoom / 100.0;
+    private property <length> image-height: root.image-width * max(1, root.picture.height) / max(1, root.picture.width);
+    min-height: 135px;
+    clip: true;
+    background: Style.sidebar;
+
+    scroll := ScrollView {
+        horizontal-scrollbar-policy: root.zoom <= 100 ? always-off : as-needed;
+        content-width: root.zoom <= 100 ? self.visible-width : max(self.visible-width, root.image-width + 30px);
+        content-height: max(self.visible-height, root.image-height + 30px);
+        map-image := Rectangle {
+            width: root.image-width;
+            height: root.image-height;
+            x: (scroll.content-width - self.width) / 2;
+            y: (scroll.content-height - self.height) / 2;
+            visible: root.picture.key != "";
+            Image { width: parent.width; height: parent.height; source: root.picture.raster; image-fit: fill; }
+            TouchArea {
+                enabled: root.placement > 0;
+                mouse-cursor: crosshair;
+                clicked => {
+                    root.place(clamp(self.mouse-x / map-image.width, 0, 1), clamp(self.mouse-y / map-image.height, 0, 1));
+                }
+            }
+            for pin in root.pins : Rectangle {
+                x: pin.x * map-image.width - self.width / 2;
+                y: pin.y * map-image.height - self.height / 2;
+                width: pin.key == root.selected ? 23px : 17px;
+                height: self.width;
+                border-radius: self.width / 2;
+                background: pin.tint;
+                border-width: pin.key == root.selected ? 3px : 2px;
+                border-color: white;
+                accessible-role: button;
+                accessible-label: pin.title;
+                accessible-action-default => { root.select-pin(pin.key); }
+                if root.labels || pin.key == root.selected : Rectangle {
+                    x: pin.x > 0.5 ? - self.width - 4px : parent.width + 4px;
+                    y: (parent.height - self.height) / 2;
+                    width: min(174px, name.preferred-width + 12px,
+                        max(10px, max(pin.x, 1 - pin.x) * map-image.width - parent.width / 2 - 4px));
+                    height: 20px; border-radius: 4px;
+                    background: Style.paper; border-width: 1px; border-color: Style.border;
+                    name := Text {
+                        x: 5px; width: parent.width - 10px;
+                        text: pin.title; color: Style.ink; font-size: 11px;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                }
+                TouchArea {
+                    enabled: root.placement == 0;
+                    mouse-cursor: pointer;
+                    clicked => { root.select-pin(pin.key); }
+                }
+            }
+        }
+    }
+}
+
+export component MapsView inherits VerticalLayout {
+    in property <MapPicture> picture;
+    in property <[string]> names;
+    in property <[MapPin]> pins;
+    in property <[string]> pin-names;
+    in property <[string]> records;
+    in property <[MapContextRow]> context-cards;
+    in property <[string]> styles;
+    in property <string> status;
+    in property <string> payload;
+    in property <bool> local-ready;
+    in property <bool> api-ready;
+    in property <bool> busy;
+    in property <bool> prompt-busy;
+    in property <MapRenderConfig> render-config;
+    in property <string> outline;
+    in property <MapPicture> generated;
+    in-out property <int> render-size;
+    in-out property <int> render-steps;
+    in-out property <bool> include-archive;
+    in-out property <int> map-index;
+    in-out property <int> marker-index;
+    in-out property <int> card-index;
+    in-out property <int> context-card-index;
+    in-out property <int> style-index;
+    in-out property <string> title-edit;
+    in-out property <MapPinDraft> pin-edit;
+    in-out property <string> brief;
+    in-out property <MapPromptFields> prompt;
+    in-out property <int> mode;
+    in-out property <string> card-search;
+    private property <int> zoom: 100;
+    private property <bool> fit-all;
+    private property <bool> show-markers;
+    private property <int> placement;
+    private property <bool> confirm-delete;
+    private property <bool> labels: true;
+    private property <bool> show-payload;
+    private property <string> map-key: root.picture.key;
+    private property <string> marker-key: root.pin-edit.key;
+
+    callback import-map();
+    callback list-maps();
+    callback select-map(int);
+    callback rename-map();
+    callback archive-map();
+    callback list-cards();
+    callback place-pin(int, float, float);
+    callback select-pin(string);
+    callback save-pin();
+    callback delete-pin();
+    callback open-card(string);
+    callback add-context-card();
+    callback use-pin-cards();
+    callback remove-context-card(string);
+    callback preview-context();
+    callback generate(bool);
+    callback cancel-job();
+    callback configure();
+    callback setup-render();
+    callback select-outline(bool);
+    callback render-map();
+    callback save-render();
+    callback discard-render();
+
+    changed map-key => { root.placement = 0; root.zoom = 100; root.fit-all = false; root.show-markers = false; root.confirm-delete = false; }
+    changed marker-key => { root.confirm-delete = false; }
+    changed brief => { root.show-payload = false; }
+    changed style-index => { root.show-payload = false; }
+    spacing: 7px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+
+    HorizontalLayout {
+        VerticalLayout {
+            max-width: 760px;
+            horizontal-stretch: 1;
+            spacing: 7px;
+            HorizontalLayout {
+                spacing: 7px;
+                SectionTitle { text: I18n.tr("Карты мира"); vertical-alignment: center; }
+                ActionButton { text: I18n.tr("Карты"); selected: root.mode == 0; clicked => { root.mode = 0; } }
+                ActionButton { text: I18n.tr("Промпт карты"); selected: root.mode == 1; clicked => { root.mode = 1; } }
+                ActionButton { text: I18n.tr("Добавить карту…"); primary: true; clicked => { root.import-map(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.mode == 0 : HorizontalLayout {
+                spacing: 6px;
+                ComboBox { preferred-width: 320px; model: root.names; current-index <=> root.map-index; accessible-label: I18n.tr("Карта проекта"); selected => { root.select-map(self.current-index); } }
+                CheckBox { text: I18n.tr("Архив"); checked <=> root.include-archive; toggled => { root.list-maps(); } }
+                if root.picture.key != "" : ActionButton { text: root.picture.archived ? I18n.tr("Восстановить") : I18n.tr("В архив"); clicked => { root.archive-map(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.mode == 0 && root.picture.key != "" : HorizontalLayout {
+                spacing: 5px;
+                LineEdit {
+                    min-width: 120px; preferred-width: 290px; max-width: 360px;
+                    text <=> root.title-edit; placeholder-text: I18n.tr("Название карты"); read-only: root.picture.archived;
+                    accepted => { if !root.picture.archived { root.rename-map(); } }
+                }
+                ActionButton { text: I18n.tr("Назвать"); enabled: !root.picture.archived; clicked => { root.rename-map(); } }
+                ActionButton { text: "−"; enabled: root.zoom > 50; clicked => { root.zoom = max(50, root.zoom - 25); } }
+                Caption { text: root.zoom + "%"; vertical-alignment: center; }
+                ActionButton { text: "+"; enabled: root.zoom < 400; clicked => { root.zoom = min(400, root.zoom + 25); } }
+                ActionButton {
+                    text: root.fit-all ? I18n.tr("По ширине") : I18n.tr("Вписать");
+                    clicked => { root.fit-all = !root.fit-all; root.zoom = 100; }
+                }
+                CheckBox { text: I18n.tr("Подписи"); checked <=> root.labels; }
+                ActionButton { text: I18n.tr("Метки"); selected: root.show-markers; clicked => { root.show-markers = !root.show-markers; } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+
+    if root.mode == 0 && root.picture.key == "" : Rectangle {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        vertical-stretch: 1;
+        Surface {
+            width: parent.width; height: parent.height;
+            VerticalLayout {
+                padding: 14px; spacing: 10px; alignment: center;
+                Image {
+                    source: @image-url("icons/map-empty.svg");
+                    preferred-width: 250px; max-width: 250px; height: 150px;
+                    cross-axis-self-alignment: center;
+                    accessible-role: none;
+                }
+                Caption { text: I18n.tr("Добавьте карту в PNG, JPEG или WebP."); horizontal-alignment: center; }
+            }
+        }
+    }
+
+    if root.mode == 0 && root.picture.key != "" : VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 5px;
+        if root.placement != 0 : HorizontalLayout {
+            spacing: 6px;
+            Caption { text: root.placement == 1 ? I18n.tr("Нажмите на карту, чтобы поставить метку.") : I18n.tr("Нажмите на карту, чтобы перенести метку."); vertical-alignment: center; }
+            ActionButton { text: I18n.tr("Отмена"); clicked => { root.placement = 0; root.show-markers = true; } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Rectangle {
+            min-height: 135px;
+            vertical-stretch: 1;
+            MapCanvas {
+                width: parent.width; height: parent.height;
+                picture: root.picture;
+                pins: root.pins;
+                selected: root.pin-edit.key;
+                zoom: root.zoom;
+                fit-all: root.fit-all;
+                labels: root.labels;
+                placement: root.placement;
+                place(x,y) => { root.place-pin(root.placement, x,y); root.placement = 0; root.show-markers = true; }
+                select-pin(key) => { root.select-pin(key); root.show-markers = true; }
+            }
+            if root.show-markers : Surface {
+                x: parent.width - self.width - 10px; y: 10px;
+                width: min(352px, parent.width - 20px);
+                height: min(454px, parent.height - 20px);
+                clip: true;
+                TouchArea {}
+                    ScrollView {
+                        horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+                        VerticalLayout {
+                            alignment: start;
+                            padding: 8px; spacing: 6px;
+                            SectionTitle { text: I18n.tr("Метки"); }
+                            if root.pin-names.length > 0 : ComboBox {
+                                model: root.pin-names; current-index <=> root.marker-index;
+                                accessible-label: I18n.tr("Метка карты");
+                                selected => {
+                                    if self.current-index >= 0 && self.current-index < root.pins.length { root.select-pin(root.pins[self.current-index].key); }
+                                }
+                            }
+                            if !root.picture.archived : VerticalLayout {
+                                spacing: 6px;
+                                SearchField { text <=> root.card-search; placeholder-text: I18n.tr("Найти карточку"); edited => { root.list-cards(); } }
+                                ComboBox { model: root.records; current-index <=> root.card-index; accessible-label: I18n.tr("Связанная карточка"); }
+                                ActionButton {
+                                    text: root.placement == 1 ? I18n.tr("Отменить размещение") : I18n.tr("Поставить метку");
+                                    primary: root.placement != 1;
+                                    enabled: root.card-index >= 0;
+                                    clicked => { root.placement = root.placement == 1 ? 0 : 1; if root.placement != 0 { root.show-markers = false; } }
+                                }
+                            }
+                            if root.pin-edit.key != "" : VerticalLayout {
+                                spacing: 6px;
+                                Caption { text: root.pin-edit.record-title; }
+                                LineEdit { text <=> root.pin-edit.label; placeholder-text: I18n.tr("Подпись метки"); read-only: root.picture.archived; }
+                                TextEdit { text <=> root.pin-edit.note; placeholder-text: I18n.tr("Заметка к метке"); height: 74px; wrap: word-wrap; read-only: root.picture.archived; }
+                                ActionButton { text: I18n.tr("Открыть карточку"); clicked => { root.open-card(root.pin-edit.record); } }
+                                if !root.picture.archived : VerticalLayout {
+                                    spacing: 5px;
+                                    ActionButton { text: I18n.tr("Сохранить метку"); clicked => { root.save-pin(); } }
+                                    ActionButton {
+                                        text: root.placement == 2 ? I18n.tr("Отменить перенос") : I18n.tr("Переместить");
+                                        clicked => { root.placement = root.placement == 2 ? 0 : 2; if root.placement != 0 { root.show-markers = false; } }
+                                    }
+                                    ActionButton {
+                                        text: root.confirm-delete ? I18n.tr("Подтвердить удаление метки") : I18n.tr("Удалить метку");
+                                        clicked => {
+                                            if root.confirm-delete { root.confirm-delete = false; root.delete-pin(); }
+                                            else { root.confirm-delete = true; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    if root.mode == 1 : ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            spacing: 7px;
+            padding-right: 6px;
+            alignment: start;
+            HorizontalLayout {
+                spacing: 6px;
+                ComboBox { model: root.styles; current-index <=> root.style-index; horizontal-stretch: 1; accessible-label: I18n.tr("Вид карты"); }
+                ActionButton { text: I18n.tr("Настройки моделей"); clicked => { root.configure(); } }
+            }
+            TextEdit { text <=> root.brief; placeholder-text: I18n.tr("Какая карта нужна: территория, период, масштаб, стиль"); height: 68px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 6px;
+                SearchField { text <=> root.card-search; placeholder-text: I18n.tr("Поиск карточек"); edited => { root.list-cards(); } }
+                ComboBox { model: root.records; current-index <=> root.context-card-index; horizontal-stretch: 1; accessible-label: I18n.tr("Карточка для промпта карты"); }
+                ActionButton { text: I18n.tr("В контекст"); enabled: root.context-card-index >= 0; clicked => { root.add-context-card(); } }
+            }
+            if root.picture.key != "" : HorizontalLayout {
+                ActionButton { text: I18n.tr("Добавить карточки меток"); enabled: root.pins.length > 0; clicked => { root.use-pin-cards(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.context-cards.length > 0 : VerticalLayout {
+                spacing: 4px;
+                alignment: start;
+                Caption { text: I18n.tr("Карточек в контексте · ") + root.context-cards.length; }
+                ScrollView {
+                    height: min(168px, (Style.button-size * 1px + 4px) * root.context-cards.length - 4px);
+                    horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for item in root.context-cards : HorizontalLayout {
+                            Caption { text: item.title; vertical-alignment: center; horizontal-stretch: 1; }
+                            ActionButton { text: I18n.tr("Исключить"); clicked => { root.remove-context-card(item.key); } }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton {
+                    text: I18n.tr("Посмотреть данные"); enabled: root.context-cards.length > 0; selected: root.show-payload;
+                    clicked => { root.show-payload = !root.show-payload; if root.show-payload { root.preview-context(); } }
+                }
+                ActionButton { text: I18n.tr("Локальная модель"); enabled: !root.busy && root.local-ready && root.context-cards.length > 0; primary: true; clicked => { root.generate(false); } }
+                ActionButton { text: I18n.tr("Через API"); enabled: !root.busy && root.api-ready && root.context-cards.length > 0; clicked => { root.generate(true); } }
+                if root.prompt-busy : ActionButton { text: I18n.tr("Отменить"); clicked => { root.cancel-job(); } }
+            }
+            Caption { text: I18n.tr("Запрос по API передаёт на настроенный сервер описание карты, выбранные карточки, их связи и координаты их меток."); }
+            if root.show-payload && root.payload != "" : TextEdit { text: root.payload; read-only: true; wrap: word-wrap; height: 130px; }
+            Caption { text: I18n.tr("Промпт для генератора изображения"); }
+            positive := TextEdit { text <=> root.prompt.positive; wrap: word-wrap; height: 112px; }
+            HorizontalLayout {
+                ActionButton { text: I18n.tr("Скопировать промпт"); enabled: root.prompt.positive != ""; clicked => { positive.select-all(); positive.copy(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.prompt.negative != "" || root.render-config.enabled : VerticalLayout {
+                spacing: 5px;
+                Caption { text: I18n.tr("Негативный промпт"); }
+                negative := TextEdit { text <=> root.prompt.negative; wrap: word-wrap; height: 62px; }
+                HorizontalLayout {
+                    ActionButton { text: I18n.tr("Скопировать негативный промпт"); clicked => { negative.select-all(); negative.copy(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            if root.prompt.uncertainties != "" : Caption { text: I18n.tr("Что нужно уточнить · ") + root.prompt.uncertainties; }
+            SectionTitle { text: I18n.tr("Изображение карты"); }
+            if !root.render-config.ready : HorizontalLayout {
+                spacing: 6px;
+                Caption {
+                    text: root.render-config.enabled
+                        ? I18n.tr("Для генерации нужны файлы модели и подключённый движок.")
+                        : I18n.tr("Локальную генерацию можно включить в настройках.");
+                    vertical-alignment: center; horizontal-stretch: 1;
+                }
+                ActionButton { text: I18n.tr("Настроить генерацию"); clicked => { root.setup-render(); } }
+            }
+            if root.render-config.ready : VerticalLayout {
+                spacing: 6px;
+                Caption { text: root.render-config.model-name; }
+                if root.render-config.sketch : VerticalLayout {
+                    spacing: 5px;
+                    Caption { text: root.outline == "" ? I18n.tr("Выберите эскиз для ControlNet Canny.") : I18n.tr("Эскиз · ") + root.outline; }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        ActionButton { text: I18n.tr("Выбрать эскиз…"); enabled: !root.busy; clicked => { root.select-outline(false); } }
+                        ActionButton { text: I18n.tr("Взять открытую карту"); enabled: !root.busy && root.picture.key != ""; clicked => { root.select-outline(true); } }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ComboBox {
+                        accessible-label: I18n.tr("Размер изображения карты");
+                        model: ["768 × 512", "512 × 512", "512 × 768", "768 × 768"];
+                        current-index <=> root.render-size;
+                    }
+                    Caption { text: I18n.tr("Шаги"); vertical-alignment: center; }
+                    SpinBox { minimum: 1; maximum: 60; value <=> root.render-steps; }
+                    ActionButton {
+                        text: I18n.tr("Создать изображение"); primary: true;
+                        enabled: !root.busy && root.prompt.positive != "" && (!root.render-config.sketch || root.outline != "");
+                        clicked => { root.render-map(); }
+                    }
+                }
+            }
+            if root.generated.key != "" : VerticalLayout {
+                spacing: 6px;
+                Surface {
+                    height: min(320px, self.width * max(1, root.generated.height) / max(1, root.generated.width));
+                    Image { width: parent.width; height: parent.height; source: root.generated.raster; image-fit: contain; }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton { text: I18n.tr("Добавить карту в проект"); primary: true; clicked => { root.save-render(); } }
+                    ActionButton { text: I18n.tr("Закрыть просмотр"); clicked => { root.discard-render(); } }
+                }
+            }
+        }
+    }
+    if root.status != "" : Caption { text: I18n.tr(root.status); }
+    if root.mode == 1 : AiWarning {}
+}

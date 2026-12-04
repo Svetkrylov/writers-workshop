@@ -1,0 +1,355 @@
+import { ScrollView } from "scroll.slint";
+import { AiWarning } from "ai_warning.slint";
+import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
+import { ComboBox } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { Slider } from "std-widgets.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export struct LocalConfig {
+    server: string, model: string, gpu: bool, context-tokens: int, cache-index: int, reserve-index: int,
+    variant: int, flags: string,
+}
+
+export struct LocalAdvice {
+    summary: string, flags: string, gpu: bool, context-tokens: int, cache-index: int, reserve-index: int,
+}
+
+export struct AnalysisItem {
+    key: string, title: string, category: string, detail: string, checked: bool, selectable: bool,
+}
+
+export component LocalModelSettings inherits VerticalLayout {
+    in-out property <LocalConfig> config;
+    in-out property <LocalAdvice> advice;
+    in-out property <bool> advanced;
+    in property <[string]> variants;
+    in property <[bool]> manual-downloads;
+    private property <bool> manual-model: root.config.variant >= 0
+        && root.config.variant < root.manual-downloads.length && root.manual-downloads[root.config.variant];
+    in property <[string]> caches;
+    in property <bool> busy;
+    in property <string> status;
+    callback browse(bool);
+    callback install-engine();
+    callback download-model();
+    callback save-profile();
+    callback test-profile();
+    callback assess-profile();
+    callback cancel-job();
+    callback open-help(int);
+    spacing: 9px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        SectionTitle { text: root.advanced ? I18n.tr("Флаги и память llama.cpp") : I18n.tr("Локальный профиль llama.cpp"); vertical-alignment: center; }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton {
+            text: root.advanced ? I18n.tr("К профилю") : I18n.tr("Флаги и память…");
+            clicked => { root.advanced = !root.advanced; }
+        }
+    }
+    changed config => { root.advice = {}; }
+    if !root.advanced : ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            spacing: 7px;
+            Caption { text: I18n.tr("Устройство"); }
+            CheckBox { text: I18n.tr("Использовать GPU"); checked <=> root.config.gpu; enabled: !root.busy; }
+            Caption { text: I18n.tr("Сборка llama.cpp"); }
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit { text <=> root.config.server; placeholder-text: I18n.tr("Путь к llama-server"); enabled: !root.busy; horizontal-stretch: 1; }
+                ActionButton { text: I18n.tr("Выбрать файл…"); enabled: !root.busy; clicked => { root.browse(true); } }
+                ActionButton { text: I18n.tr("Установить сборку"); enabled: !root.busy; clicked => { root.install-engine(); } }
+            }
+            Caption { text: I18n.tr("Активная модель GGUF"); }
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit { text <=> root.config.model; placeholder-text: I18n.tr("Путь к GGUF"); enabled: !root.busy; horizontal-stretch: 1; }
+                ActionButton { text: I18n.tr("Выбрать файл…"); enabled: !root.busy; clicked => { root.browse(false); } }
+            }
+            Caption { text: I18n.tr("Модель и квант с Hugging Face"); }
+            HorizontalLayout {
+                spacing: 6px;
+                ComboBox { model: root.variants; current-index <=> root.config.variant; enabled: !root.busy; horizontal-stretch: 1; popup-min-width: 450px; }
+                if !root.manual-model : ActionButton { text: I18n.tr("Скачать GGUF"); enabled: !root.busy; clicked => { root.download-model(); } }
+                if root.manual-model : ActionButton { text: I18n.tr("Открыть Hugging Face ↗"); clicked => { root.open-help(4); } }
+            }
+            if root.manual-model : Caption {
+                text: I18n.tr("Для Gemma 4 E2B требуется ручная загрузка с Hugging Face.") + " "
+                    + I18n.tr("Скачайте нужный квант и укажите файл в поле «Активная модель GGUF».");
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                VerticalLayout {
+                    spacing: 4px;
+                    Caption { text: I18n.tr("Контекст · ") + root.config.context-tokens + I18n.tr(" токенов"); }
+                    Slider {
+                        minimum: 4096;
+                        maximum: 262144;
+                        step: 1024;
+                        value: root.config.context-tokens;
+                        enabled: !root.busy;
+                        accessible-label: I18n.tr("Длина контекстного окна");
+                        changed(value) => { root.config.context-tokens = value; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 4px;
+                    Caption { text: I18n.tr("Квант KV-кэша"); }
+                    ComboBox { model: root.caches; current-index <=> root.config.cache-index; enabled: !root.busy; }
+                }
+            }
+            Caption { text: I18n.tr("До 256K токенов. При запуске учитывается предел выбранной модели. Для Gemma 4 E2B и E4B он составляет 128K."); }
+            HorizontalLayout {
+                spacing: 8px;
+                Caption { text: I18n.tr("Запас производительности"); vertical-alignment: center; }
+                ComboBox {
+                    model: [I18n.tr("Выключен"), "5%", "10%"];
+                    current-index <=> root.config.reserve-index;
+                    enabled: !root.busy;
+                    accessible-label: I18n.tr("Запас производительности");
+                    max-width: 180px;
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Caption { text: I18n.tr("Запас уменьшает нагрузку на CPU и делает паузы между запросами. В Windows задача также получает пониженный приоритет. Нагрузка GPU в отдельном запросе может достигать 100%."); }
+            Caption { text: I18n.tr("Ручная установка. Распакуйте подходящую сборку целиком и выберите llama-server. Для GPU может потребоваться обновление драйвера."); }
+            HorizontalLayout {
+                spacing: 6px;
+                links := ComboBox { model: [I18n.tr("Сборки llama.cpp"), I18n.tr("Драйверы NVIDIA"), I18n.tr("Драйверы AMD"), I18n.tr("Драйверы Intel")]; }
+                ActionButton { text: I18n.tr("Открыть справку"); clicked => { root.open-help(links.current-index); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+    if root.advanced : ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            spacing: 7px;
+            Caption { text: I18n.tr("Дополнительные флаги запуска"); }
+            TextEdit {
+                text <=> root.config.flags;
+                placeholder-text: "--threads 8\n--batch-size 1024\n--ubatch-size 256";
+                accessible-label: I18n.tr("Дополнительные флаги запуска llama.cpp");
+                font-family: "monospace"; font-size: Style.text-size * 1px;
+                wrap: word-wrap; height: 100px; enabled: !root.busy;
+            }
+            Caption { text: I18n.tr("Пустое поле использует настройки приложения. При включённом запасе действуют ограничения на потоки и пакеты, даже если в поле указаны большие значения."); }
+            Caption { text: I18n.tr("Оценка памяти запускается на выбранной модели. Для её расчёта нужен llama-fit-params из комплекта llama.cpp."); }
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton { text: I18n.tr("Оценить память и подобрать профиль"); enabled: !root.busy; clicked => { root.assess-profile(); } }
+                ActionButton { text: I18n.tr("Очистить флаги"); enabled: !root.busy && root.config.flags != ""; clicked => { root.config.flags = ""; } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.advice.summary != "" : Caption { text: I18n.tr(root.advice.summary); }
+            if root.advice.context-tokens > 0 : VerticalLayout {
+                spacing: 5px;
+                Caption { text: I18n.tr("Флаги рекомендуемого профиля"); }
+                Caption { text: root.advice.flags; }
+                HorizontalLayout {
+                    ActionButton {
+                        text: I18n.tr("Применить рекомендацию"); enabled: !root.busy;
+                        clicked => {
+                            let recommendation = root.advice;
+                            root.config.gpu = recommendation.gpu;
+                            root.config.context-tokens = recommendation.context-tokens;
+                            root.config.cache-index = recommendation.cache-index;
+                            root.config.reserve-index = recommendation.reserve-index;
+                            root.config.flags = recommendation.flags;
+                            root.advanced = false;
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            SectionTitle { text: I18n.tr("Справка по флагам"); }
+            Caption { text: I18n.tr("--threads N (-t) · потоки CPU для генерации. --threads-batch N (-tb) · потоки для обработки входного текста."); }
+            Caption { text: I18n.tr("--batch-size N (-b) · размер логического пакета токенов. --ubatch-size N (-ub) · размер микропакета. Меньший микропакет обычно требует меньше памяти."); }
+            Caption { text: I18n.tr("--n-gpu-layers N (-ngl) · число слоёв в VRAM. auto оставляет запас видеопамяти, all переносит все слои, 0 оставляет веса в RAM."); }
+            Caption { text: I18n.tr("--load-mode auto|mmap|none · способ загрузки весов. На Windows при достаточной VRAM приложение пробует none, чтобы уменьшить рабочий набор процесса."); }
+            Caption { text: I18n.tr("Копии промптов и контрольных точек в RAM отключены. KV-кэш текущего запроса остаётся на выбранном устройстве."); }
+            Caption { text: I18n.tr("--flash-attn on|off|auto (-fa) · режим Flash Attention. Для Q8_0 и Q4_0 профиль включает его автоматически."); }
+            Caption { text: I18n.tr("--no-kv-offload (-nkvo) · оставляет KV-кэш в RAM. --swa-full · выделяет полный кэш для скользящего окна, расход памяти может вырасти."); }
+            Caption { text: I18n.tr("Контекст соответствует --ctx-size (-c). Типы --cache-type-k (-ctk) и --cache-type-v (-ctv) задаёт выбранный квант KV-кэша."); }
+            Rectangle { vertical-stretch: 1; }
+        }
+    }
+    Caption { text: I18n.tr(root.status); visible: root.status != ""; }
+    HorizontalLayout {
+        spacing: 7px;
+        ActionButton { text: I18n.tr("Проверить запуск"); enabled: !root.busy; clicked => { root.test-profile(); } }
+        ActionButton { text: I18n.tr("Сохранить профиль"); primary: true; enabled: !root.busy; clicked => { root.save-profile(); } }
+        if root.busy : ActionButton { text: I18n.tr("Отменить задачу"); clicked => { root.cancel-job(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+export component AnalysisView inherits VerticalLayout {
+    in property <[string]> sources;
+    in-out property <int> source-index;
+    in-out property <string> title;
+    in-out property <string> text;
+    in property <string> model-name;
+    in property <string> api-model;
+    in property <bool> api-ready;
+    in-out property <bool> via-api;
+    in-out property <int> language;
+    in property <bool> busy;
+    in property <bool> has-draft;
+    in property <[AnalysisItem]> items;
+    in-out property <string> detail;
+    in property <string> notes;
+    in property <string> status;
+    in property <int> marked;
+    in-out property <int> row-index;
+    callback configure();
+    callback start();
+    callback cancel-job();
+    callback toggle-item(int, bool);
+    callback apply();
+    callback discard();
+    spacing: Style.spacing * 1px;
+
+    HorizontalLayout {
+        spacing: 8px;
+        SectionTitle {
+            text: root.has-draft ? I18n.tr("Проверка черновика") : root.via-api ? I18n.tr("Анализ через API") : I18n.tr("Локальный анализ");
+            vertical-alignment: center;
+        }
+        ActionButton { text: root.via-api ? I18n.tr("Настроить API") : I18n.tr("Настроить модель"); clicked => { root.configure(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    Caption {
+        text: root.via-api
+            ? (root.api-ready ? root.api-model : I18n.tr("Сохраните URL и модель внешнего API в настройках."))
+            : (root.model-name == "" ? I18n.tr("Подключите llama.cpp и GGUF в настройках.") : root.model-name);
+    }
+    if !root.has-draft : VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout {
+                spacing: 4px;
+                Caption { text: I18n.tr("Движок анализа"); }
+                backend := ComboBox {
+                    preferred-width: 220px;
+                    model: [I18n.tr("Локальная модель"), I18n.tr("Внешний API")];
+                    current-index: root.via-api ? 1 : 0;
+                    enabled: !root.busy;
+                    selected => { root.via-api = backend.current-index == 1; }
+                }
+            }
+            VerticalLayout {
+                spacing: 4px;
+                Caption { text: I18n.tr("Язык текста"); }
+                ComboBox {
+                    preferred-width: 220px;
+                    model: [I18n.tr("Как в исходном тексте"), I18n.tr("Русский"), "English"];
+                    current-index <=> root.language;
+                    enabled: !root.busy;
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Caption { text: I18n.tr("Источник анализа"); }
+        HorizontalLayout {
+            ComboBox { model: root.sources; current-index <=> root.source-index; enabled: !root.busy; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.source-index <= 0 : HorizontalLayout {
+            LineEdit {
+                preferred-width: 360px; max-width: 360px;
+                text <=> root.title; placeholder-text: I18n.tr("Название заметок или отрывка");
+                enabled: !root.busy;
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.source-index <= 0 : TextEdit {
+            text <=> root.text; placeholder-text: I18n.tr("Вставьте заметки, текст главы или отрывок");
+            enabled: !root.busy; wrap: word-wrap; font-size: Style.text-size * 1px;
+            vertical-stretch: 1; min-height: 120px;
+        }
+        if root.source-index > 0 : Rectangle { vertical-stretch: 1; }
+        if root.via-api : Caption {
+            text: I18n.tr("Текст, подходящие записи и связи проекта будут отправлены на настроенный сервер.");
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton {
+                text: root.via-api ? I18n.tr("Запустить анализ через API") : I18n.tr("Запустить анализ");
+                primary: true;
+                enabled: !root.busy && (root.via-api ? root.api-ready : root.model-name != "") && (root.source-index > 0 || root.text != "");
+                clicked => { root.start(); }
+            }
+            if root.busy : ActionButton { text: I18n.tr("Отменить"); clicked => { root.cancel-job(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    if root.has-draft : VerticalLayout {
+        spacing: 8px;
+        if root.items.length == 0 : Caption { text: I18n.tr("Проверяемых предложений пока нет."); }
+        if root.items.length > 0 : HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 1;
+            Surface {
+                min-width: 220px;
+                preferred-width: 330px;
+                horizontal-stretch: 1;
+                ScrollView {
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 5px;
+                        for item[index] in root.items : HorizontalLayout {
+                            spacing: 6px;
+                            height: Style.button-size * 1px;
+                            CheckBox {
+                                text: "";
+                                accessible-label: I18n.tr("Отметить ") + item.title;
+                                checked: item.checked;
+                                enabled: item.selectable;
+                                toggled => { root.toggle-item(index, self.checked); }
+                            }
+                            ActionButton {
+                                text: item.title + " · " + I18n.tr(item.category);
+                                selected: root.row-index == index;
+                                horizontal-stretch: 1;
+                                clicked => { root.row-index = index; root.detail = item.detail; }
+                            }
+                        }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+            }
+            TextEdit {
+                text: I18n.tr(root.detail); read-only: true; wrap: word-wrap;
+                font-size: Style.text-size * 1px; min-width: 220px; horizontal-stretch: 2;
+            }
+        }
+        if root.notes != "" : VerticalLayout {
+            spacing: 5px;
+            Caption { text: I18n.tr("Заметки к проверке"); }
+            TextEdit { text: I18n.tr(root.notes); read-only: true; wrap: word-wrap; height: 94px; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton { text: I18n.tr("Начать новый разбор"); enabled: !root.busy; clicked => { root.discard(); } }
+            ActionButton {
+                text: I18n.tr("Сохранить отмеченные (") + root.marked + ")";
+                primary: true; enabled: !root.busy && root.marked > 0; clicked => { root.apply(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    Caption { text: I18n.tr(root.status); visible: root.status != ""; }
+    AiWarning {}
+}

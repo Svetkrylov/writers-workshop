@@ -1,0 +1,18 @@
+[package]
+name = "writer-archive-core"
+version = "0.1.0"
+edition = "2021"
+authors = ["Светозар Крылов (Key_of_Stars)"]
+license = "Apache-2.0"
+
+[dependencies]
+encoding_rs = "0.8"
+percent-encoding = "2"
+quick-xml = "0.42"
+rusqlite = { version = "0.41", features = ["backup", "bundled", "limits"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }

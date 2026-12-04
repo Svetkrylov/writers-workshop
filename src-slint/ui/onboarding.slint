@@ -1,0 +1,267 @@
+import { ComboBox, RibbonTab } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { PictureViewer } from "picture_gallery.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+struct TourFrame { ru: image, en: image, caption: string, x: float, y: float }
+struct TourStep { tab: string, title: string, action: TourFrame, result: TourFrame }
+
+export component WelcomeWizard inherits Rectangle {
+    in property <int> start-step;
+    in property <[string]> languages;
+    in property <int> language-index;
+    callback change-language(int);
+    callback finish(int, bool);
+
+    private property <int> step: clamp(root.start-step, 0, root.steps.length - 1);
+    private property <bool> result-visible;
+    private property <bool> playing: true;
+    private property <bool> enlarged;
+    private property <TourStep> example: root.steps[root.step];
+    private property <TourFrame> frame: root.result-visible ? root.example.result : root.example.action;
+    private property <bool> use-english: root.language-index != 0;
+    private property <[TourStep]> steps: [
+        {
+            tab: I18n.tr("Каталог"),
+            title: I18n.tr("Заведите карточку персонажа"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-catalog-before.png"),
+                en: @image-url("../assets/onboarding/en-catalog-before.png"),
+                caption: I18n.tr("Откройте «Каталог» и нажмите «Запись» в правом верхнем углу."),
+                x: 1217, y: 55,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-catalog-after.png"),
+                en: @image-url("../assets/onboarding/en-catalog-after.png"),
+                caption: I18n.tr("Введите имя и описание, выберите тип «Персонаж» и сохраните карточку."),
+                x: 386, y: 102,
+            },
+        },
+        {
+            tab: I18n.tr("Связи"),
+            title: I18n.tr("Проследите события и отношения"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-links-before.png"),
+                en: @image-url("../assets/onboarding/en-links-before.png"),
+                caption: I18n.tr("В «Хронологии» выберите горизонтальный вид и нажмите отметку, чтобы раскрыть события этой даты."),
+                x: 341, y: 709,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-links-after.png"),
+                en: @image-url("../assets/onboarding/en-links-after.png"),
+                caption: I18n.tr("В «Связях» выберите карточку в фокусе. Потяните за свободное поле, чтобы рассмотреть схему."),
+                x: 760, y: 448,
+            },
+        },
+        {
+            tab: I18n.tr("Рукописи"),
+            title: I18n.tr("Создайте запись из фрагмента рукописи"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-writing-before.png"),
+                en: @image-url("../assets/onboarding/en-writing-before.png"),
+                caption: I18n.tr("Выделите фразу в редакторе и нажмите «Карточка из выделения» на вкладке «Главная»."),
+                x: 676, y: 268,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-writing-after.png"),
+                en: @image-url("../assets/onboarding/en-writing-after.png"),
+                caption: I18n.tr("Фраза появится в черновике записи. Уточните название, выберите тип и сохраните её вместе с источником."),
+                x: 440, y: 102,
+            },
+        },
+        {
+            tab: I18n.tr("Анализ"),
+            title: I18n.tr("Проверьте предложения анализа"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-analysis-before.png"),
+                en: @image-url("../assets/onboarding/en-analysis-before.png"),
+                caption: I18n.tr("Подключите локальную модель, вставьте отрывок в поле «Анализ» и нажмите «Запустить анализ»."),
+                x: 312, y: 726,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-analysis-after.png"),
+                en: @image-url("../assets/onboarding/en-analysis-after.png"),
+                caption: I18n.tr("Откройте предложение в черновике и сравните его с источником. Сохраните отмеченные записи."),
+                x: 514, y: 726,
+            },
+        },
+        {
+            tab: I18n.tr("Карты"),
+            title: I18n.tr("Свяжите место на карте с карточкой"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-maps-before.png"),
+                en: @image-url("../assets/onboarding/en-maps-before.png"),
+                caption: I18n.tr("Добавьте изображение, откройте «Метки» и выберите карточку места."),
+                x: 941, y: 138,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-maps-after.png"),
+                en: @image-url("../assets/onboarding/en-maps-after.png"),
+                caption: I18n.tr("Нажмите «Поставить метку» и щёлкните по карте. Из метки можно открыть связанную карточку."),
+                x: 642, y: 461,
+            },
+        },
+        {
+            tab: I18n.tr("Настройки"),
+            title: I18n.tr("Подберите палитру интерфейса"),
+            action: {
+                ru: @image-url("../assets/onboarding/ru-settings-before.png"),
+                en: @image-url("../assets/onboarding/en-settings-before.png"),
+                caption: I18n.tr("Откройте «Настройки → Оформление → Палитра» и нажмите значок рядом с цветом акцента."),
+                x: 1077, y: 443,
+            },
+            result: {
+                ru: @image-url("../assets/onboarding/ru-settings-after.png"),
+                en: @image-url("../assets/onboarding/en-settings-after.png"),
+                caption: I18n.tr("Выберите оттенок на полосе и точный цвет на поле. Нажмите «Готово», затем сохраните оформление."),
+                x: 737, y: 514,
+            },
+        },
+    ];
+
+    function go(index: int) {
+        root.step = clamp(index, 0, root.steps.length - 1);
+        root.result-visible = false;
+        if root.playing { cycle.restart(); }
+    }
+
+    function show_frame(result: bool) {
+        root.playing = false;
+        root.result-visible = result;
+    }
+
+    background: Style.background;
+    cycle := Timer {
+        interval: 4400ms;
+        running: root.playing && !root.enlarged;
+        triggered => { root.result-visible = !root.result-visible; }
+    }
+    Surface {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(1200px, parent.width - 32px);
+        height: min(840px, parent.height - 28px);
+        VerticalLayout {
+            padding: 14px;
+            spacing: 7px;
+            HorizontalLayout {
+                spacing: 6px;
+                SectionTitle { text: I18n.tr("Знакомство с Writer’s Workshop"); vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+                ComboBox {
+                    compact: true; min-width: 118px; max-width: 190px;
+                    accessible-label: I18n.tr("Язык приложения");
+                    model: root.languages; current-index: root.language-index;
+                    selected => { root.change-language(self.current-index); }
+                }
+                ActionButton { compact: true; text: I18n.tr("Пропустить"); clicked => { root.finish(0, false); } }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                for example[index] in root.steps : RibbonTab {
+                    text: example.tab; compact: true; wrap-label: false;
+                    selected: root.step == index;
+                    clicked => { root.go(index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            SectionTitle { text: root.example.title; }
+            Surface {
+                vertical-stretch: 1;
+                min-height: 160px;
+                background: Style.sidebar;
+                clip: true;
+                Rectangle {
+                    x: 8px; y: 8px; width: parent.width - 16px; height: parent.height - 16px;
+                    clip: true;
+                    Rectangle {
+                        x: (parent.width - self.width) / 2;
+                        y: clamp(parent.height / 2 - (root.frame.y - 18) * self.height / 744, parent.height - self.height, 0px);
+                        width: min(parent.width, parent.height * 1056 / 744 * 1.28);
+                        height: self.width * 744 / 1056;
+                        animate y { duration: 390ms; easing: ease-in-out; }
+                        Image {
+                            width: parent.width; height: parent.height;
+                            source: root.use-english ? root.example.action.en : root.example.action.ru;
+                            image-fit: fill;
+                            accessible-role: none;
+                        }
+                        Image {
+                            width: parent.width; height: parent.height;
+                            source: root.use-english ? root.example.result.en : root.example.result.ru;
+                            image-fit: fill;
+                            opacity: root.result-visible ? 1 : 0;
+                            animate opacity { duration: 330ms; easing: ease-in-out; }
+                            accessible-role: none;
+                        }
+                        Rectangle {
+                            width: 31px; height: 31px;
+                            x: (root.frame.x - 224) * parent.width / 1056 - self.width / 2;
+                            y: (root.frame.y - 18) * parent.height / 744 - self.height / 2;
+                            border-radius: self.width / 2;
+                            border-width: 2px;
+                            border-color: #784ac8;
+                            background: #b393ff35;
+                            animate x, y { duration: 390ms; easing: ease-in-out; }
+                            Rectangle {
+                                x: 2px; y: 2px; width: parent.width - 4px; height: self.width;
+                                border-radius: self.width / 2; border-width: 1px; border-color: white;
+                            }
+                        }
+                        TouchArea { mouse-cursor: pointer; clicked => { root.enlarged = true; } }
+                    }
+                }
+            }
+            Caption {
+                text: root.frame.caption;
+                height: max(34px, Style.text-size * 2.5px);
+                vertical-alignment: center;
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                ActionButton {
+                    compact: true; text: I18n.tr("Действие"); selected: !root.result-visible;
+                    clicked => { root.show_frame(false); }
+                }
+                ActionButton {
+                    compact: true; text: I18n.tr("Результат"); selected: root.result-visible;
+                    clicked => { root.show_frame(true); }
+                }
+                ActionButton {
+                    compact: true; text: root.playing ? I18n.tr("Пауза") : I18n.tr("Воспроизвести");
+                    clicked => { root.playing = !root.playing; }
+                }
+                ActionButton { compact: true; text: I18n.tr("Увеличить кадр"); clicked => { root.enlarged = true; } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                ActionButton {
+                    compact: true; text: I18n.tr("Назад"); enabled: root.step > 0;
+                    clicked => { root.go(root.step - 1); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.step == root.steps.length - 1 : ActionButton {
+                    compact: true; text: I18n.tr("Новый проект"); clicked => { root.finish(1, true); }
+                }
+                if root.step == root.steps.length - 1 : ActionButton {
+                    compact: true; text: I18n.tr("Руководство"); clicked => { root.finish(3, true); }
+                }
+                ActionButton {
+                    compact: true;
+                    text: root.step == root.steps.length - 1 ? I18n.tr("К проектам") : I18n.tr("Далее");
+                    clicked => { if root.step == root.steps.length - 1 { root.finish(0, true); } else { root.go(root.step + 1); } }
+                    primary: root.step < root.steps.length - 1;
+                }
+                if root.step == root.steps.length - 1 : ActionButton {
+                    compact: true; text: I18n.tr("Открыть пример"); primary: true; clicked => { root.finish(2, true); }
+                }
+            }
+        }
+    }
+    if root.enlarged : PictureViewer {
+        width: parent.width; height: parent.height;
+        picture: root.use-english ? root.frame.en : root.frame.ru;
+        close => { root.enlarged = false; }
+    }
+}

@@ -1,0 +1,8 @@
+export global I18n {
+    in property <int> revision;
+    pure callback lookup(string, int) -> string;
+
+    public pure function tr(source: string) -> string {
+        return self.lookup(source, self.revision);
+    }
+}

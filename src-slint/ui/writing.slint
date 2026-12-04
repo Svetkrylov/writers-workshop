@@ -1,0 +1,797 @@
+import { ScrollView } from "scroll.slint";
+import { AiWarning } from "ai_warning.slint";
+import { CheckBox, LineEdit, SpinBox, TextEdit } from "inputs.slint";
+import { ComboBox, RibbonTab, SearchField } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ManuscriptCanvas, WritingCanvasFrame, WritingCanvasRequest, CanvasSelection } from "manuscript_canvas.slint";
+export { WritingCanvasFrame, WritingCanvasRequest, CanvasSelection }
+import { ActionButton, Caption, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
+
+export struct WritingDraft {
+    key: string, title: string, folder: string, author: string, body: string,
+    note: bool, english: bool, archived: bool,
+}
+export struct WritingRow { key: string, title: string, detail: string }
+export struct WritingPreview {
+    markup: styled-text, raw: string, marker: string, kind: int, indent: int,
+    font: string, size: int, alignment: int,
+}
+export struct WritingSelection { start: int, end: int, serial: int }
+export struct WritingMarks { bold: int, italic: int, underline: int, strike: int }
+export struct WritingAppearance {
+    font: string, size: int, spacing: int, width: int, margin: int, fit-width: bool,
+    paper: color, ink: color, wrap: bool,
+}
+export struct WritingOptions {
+    font-index: int, size: int, spacing: int, width: int, margin: int, fit-width: bool,
+    paper: string, ink: string, wrap: bool,
+    allow-revise: bool, allow-analyze: bool, show-markup: bool,
+}
+export struct WritingPrompt { name: string, system: string }
+
+component ViewNumber inherits HorizontalLayout {
+    in property <string> label;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <int> step: 1;
+    in property <bool> enabled: true;
+    in-out property <int> value;
+    callback edited();
+
+    spacing: 4px;
+    horizontal-stretch: 0;
+    Caption {
+        text: root.label; font-size: Style.compact-text-size; wrap: no-wrap;
+        vertical-alignment: center; horizontal-stretch: 0;
+    }
+    SpinBox {
+        compact: true; width: 112px; enabled: root.enabled; focus-on-step: false;
+        accessible-label: root.label;
+        minimum: root.minimum; maximum: root.maximum; step-size: root.step;
+        value <=> root.value;
+        edited => { root.edited(); }
+    }
+}
+
+component WritingRibbonGroup inherits VerticalLayout {
+    in property <string> heading;
+    in property <bool> show-heading;
+    spacing: 3px;
+    @children
+    Rectangle { vertical-stretch: 1; }
+    if root.show-heading : Caption {
+        text: root.heading; horizontal-alignment: center;
+        font-size: max(10px, Style.compact-text-size - 1px);
+    }
+}
+
+component WritingButton inherits ActionButton { focus-on-click: false; }
+component WritingComboBox inherits ComboBox { focus-on-click: false; }
+
+export component WritingView inherits VerticalLayout {
+    in-out property <WritingDraft> draft;
+    in property <[WritingRow]> documents;
+    in property <[WritingPreview]> preview;
+    in property <WritingAppearance> appearance;
+    in-out property <WritingOptions> view-options;
+    in property <WritingSelection> selection;
+    in property <WritingMarks> typing-marks;
+    in property <bool> colour-open;
+    in property <[string]> fonts;
+    in-out property <int> list-preferred;
+    in-out property <bool> list-collapsed;
+    in property <length> list-limit: 420px;
+    private property <length> list-width: clamp(root.list-preferred * 1px, 160px, root.list-limit);
+    private property <length> ribbon-row: Style.compact-control-height;
+    private property <length> tabs-min-width: Style.compact-text-size * 32;
+    private property <length> full-ribbon-width: max(810px, Style.compact-text-size * 62);
+    private property <length> tab-controls-width: max(350px, Style.compact-text-size * 20);
+    private property <length> narrow-ribbon-width: max(root.tab-controls-width,
+        root.allow-revise ? Style.compact-text-size * (root.allow-analyze ? 34 : 29) : 0px);
+    private property <bool> compact-ribbon: root.tab-width - 15px < root.full-ribbon-width;
+    private property <length> ribbon-width: root.ribbon == 5 ? max(590px, Style.compact-text-size * 47)
+        : root.ribbon != 0 ? root.tab-controls-width
+        : root.compact-ribbon ? root.narrow-ribbon-width : root.full-ribbon-width;
+    private property <bool> scroll-ribbon: root.tab-width - 15px < root.ribbon-width;
+    private property <length> group-clearance: root.compact-ribbon ? 6px : max(19px, Style.compact-text-size + 10px);
+    private property <length> ribbon-height: 3 * root.ribbon-row + 14px + root.group-clearance
+        + (root.tab-width - 15px < root.narrow-ribbon-width ? 15px : 0px);
+    private property <length> search-field-width: clamp(root.tab-width - 248px, 112px, 222px);
+    private property <int> ribbon-group;
+    in property <length> available-width: 900px;
+    private property <length> tab-width: root.available-width - (root.list-collapsed ? 0px : root.list-width + 17px);
+    private property <bool> format-enabled: !root.draft.archived && !root.show-preview;
+    private property <bool> visible-editor: !root.view-options.show-markup || root.show-preview;
+    private property <bool> has-edit-selection: root.visible-editor ? rich.has-selection : editor.has-selection;
+    private property <int> edit-anchor: root.visible-editor ? rich.anchor : editor.anchor-position-byte-offset;
+    private property <int> edit-caret: root.visible-editor ? rich.caret : editor.cursor-position-byte-offset;
+    private property <WritingMarks> marks: root.visible-editor && root.format-enabled && root.ribbon == 0
+        ? root.visual-marks(root.draft.body, root.edit-anchor, root.edit-caret) : {};
+    in-out property <int> filter;
+    in-out property <string> query;
+    in-out property <bool> show-preview;
+    in property <string> statistics;
+    in property <string> status;
+    in property <bool> busy;
+    in property <string> model-status;
+    in property <bool> allow-revise;
+    in property <bool> allow-analyze;
+    in property <bool> api-ready;
+    in property <[string]> prompts;
+    in-out property <int> prompt-index;
+    in property <bool> has-proposal;
+    in property <string> original;
+    in-out property <string> proposal;
+    in property <bool> can-undo;
+    in property <bool> can-redo;
+    private property <string> doc-key: root.draft.key;
+    private property <int> ribbon;
+    private property <bool> confirm-delete;
+    private property <string> needle;
+    private property <string> replace-with;
+    private property <bool> match-case;
+
+    callback list-changed();
+    callback save-layout();
+    callback change-font(int, int, int);
+    callback visual-font(int, int, int);
+    callback choose-colour(int, int, bool);
+    callback choose-view-colour(bool);
+    callback save-view();
+    callback new-document(bool);
+    callback open-document(string);
+    callback import-document();
+    callback save-document();
+    callback duplicate-document();
+    callback archive-document();
+    callback delete-document(string);
+    callback export-document(int);
+    callback changed-document(bool);
+    callback build-preview();
+    callback command(string, int, int);
+    callback visual-command(string, int, int);
+    callback visual-edit(string, int, int);
+    pure callback visual-text(string) -> string;
+    pure callback visual-selection(string, int, int) -> CanvasSelection;
+    pure callback visual-marks(string, int, int) -> WritingMarks;
+    pure callback draw-canvas(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback measure-canvas(WritingCanvasRequest) -> WritingCanvasFrame;
+    pure callback hit-canvas(float, float, bool) -> CanvasSelection;
+    pure callback move-canvas(int, int) -> int;
+    callback find-replace(int, string, string, bool, int, int);
+    callback visual-find(int, string, string, bool, int, int);
+    callback cancel-ai();
+    callback accept-revision();
+    callback discard-revision();
+    callback configure();
+
+    spacing: 7px;
+    horizontal-stretch: 1;
+    min-width: 0px;
+    changed doc-key => {
+        root.confirm-delete = false;
+        root.ribbon = 0;
+        root.show-preview = false;
+        raw.content-y = 0px;
+        editor.set-selection-offsets(0, 0);
+        rich.content-y = 0px;
+        rich.select-text(0, 0);
+    }
+    changed selection => {
+        editor.set-selection-offsets(root.selection.start, root.selection.end);
+        let selection = root.visual-selection(root.draft.body, root.selection.start, root.selection.end);
+        rich.select-text(selection.start, selection.end);
+        if !root.show-preview { root.focus-editor(); }
+    }
+    changed colour-open => { if !root.colour-open { root.focus-editor(); } }
+    function select-tab(index: int) {
+        let was-preview = root.show-preview;
+        let anchor = root.edit-anchor;
+        let caret = root.edit-caret;
+        root.ribbon = index;
+        root.confirm-delete = false;
+        root.show-preview = index == 4;
+        if root.show-preview { root.build-preview(); }
+        if was-preview != root.show-preview && root.view-options.show-markup {
+            if root.show-preview {
+                let selection = root.visual-selection(root.draft.body, anchor, caret);
+                rich.select-text(selection.start, selection.end);
+            }
+        }
+        root.focus-editor();
+    }
+
+    function focus-editor() {
+        if root.visible-editor { rich.focus-editor(); }
+        else { editor.focus(); }
+    }
+
+    function run(action: string) {
+        if root.visible-editor { root.visual-command(action, root.edit-anchor, root.edit-caret); }
+        else { root.command(action, root.edit-anchor, root.edit-caret); }
+    }
+    function mark-active(index: int) -> bool {
+        let typed = [root.typing-marks.bold, root.typing-marks.italic, root.typing-marks.underline, root.typing-marks.strike][index];
+        let actual = [root.marks.bold, root.marks.italic, root.marks.underline, root.marks.strike][index];
+        return root.visible-editor && (!root.has-edit-selection && typed != 0 ? typed > 0 : actual > 0);
+    }
+    function search(action: int) {
+        if root.visible-editor {
+            root.visual-find(action, root.needle, root.replace-with, root.match-case, root.edit-anchor, root.edit-caret);
+        } else {
+            root.find-replace(action, root.needle, root.replace-with, root.match-case, root.edit-anchor, root.edit-caret);
+        }
+    }
+
+    function editor-key(event: KeyEvent) -> EventResult {
+        if event.modifiers.control || event.modifiers.meta {
+            if event.text == "z" || event.text == "Z" { root.run(event.modifiers.shift ? "redo" : "undo"); return accept; }
+            if event.text == "y" || event.text == "Y" { root.run("redo"); return accept; }
+            if event.text == "s" || event.text == "S" { root.save-document(); return accept; }
+            if event.text == "f" || event.text == "F" { root.select-tab(3); return accept; }
+            if event.text == "b" || event.text == "B" { root.run("bold"); return accept; }
+            if event.text == "i" || event.text == "I" { root.run("italic"); return accept; }
+            if event.text == "u" || event.text == "U" { root.run("underline"); return accept; }
+        }
+        return reject;
+    }
+
+    function paper-width(viewport: length) -> length {
+        let available = max(0px, viewport - 36px);
+        return root.appearance.fit-width ? available : min(available, root.appearance.width * 1px);
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        SectionTitle { text: I18n.tr("Рукописи и заметки"); }
+        HorizontalLayout {
+            spacing: 7px;
+            ActionButton { text: I18n.tr("Новая рукопись"); clicked => { root.new-document(false); } }
+            ActionButton { text: I18n.tr("Новая заметка"); clicked => { root.new-document(true); } }
+            ActionButton { text: I18n.tr("Импорт…"); clicked => { root.import-document(); } }
+            ActionButton {
+                text: root.list-collapsed ? I18n.tr("Показать список текстов") : I18n.tr("Свернуть список текстов");
+                clicked => { root.list-collapsed = !root.list-collapsed; root.save-layout(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+
+    Rectangle {
+        min-width: 0px;
+        vertical-stretch: 1;
+        horizontal-stretch: 1;
+        if !root.list-collapsed : Surface {
+            x: 0px; y: 0px; width: root.list-width; height: parent.height;
+            clip: true;
+            VerticalLayout {
+                padding: 8px; spacing: 6px;
+                ComboBox { min-width: 96px; model: [I18n.tr("Все тексты"), I18n.tr("Рукописи"), I18n.tr("Заметки"), I18n.tr("Архив")]; current-index <=> root.filter; selected => { root.list-changed(); } }
+                SearchField { min-width: 84px; text <=> root.query; placeholder-text: I18n.tr("Поиск по текстам"); edited => { root.list-changed(); } }
+                ScrollView {
+                    vertical-stretch: 1; horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 5px;
+                        for doc in root.documents : Rectangle {
+                            height: 53px; border-radius: 6px; border-width: 1px;
+                            border-color: doc.key == root.draft.key ? Style.accent : Style.border;
+                            background: doc.key == root.draft.key || tap.has-hover ? Style.accent.with-alpha(0.10) : Style.paper;
+                            accessible-role: button;
+                            accessible-label: doc.title + " · " + doc.detail;
+                            accessible-action-default => { root.open-document(doc.key); }
+                            VerticalLayout {
+                                padding: 6px; spacing: 2px;
+                                Text { text: doc.title; color: Style.ink; font-size: 13px; font-weight: 630; overflow: elide; }
+                                Text { text: doc.detail; color: Style.muted; font-size: 11px; overflow: elide; }
+                            }
+                            tap := TouchArea { mouse-cursor: pointer; clicked => { root.open-document(doc.key); } }
+                        }
+                        if root.documents.length == 0 : Caption { text: I18n.tr("В этом списке пока нет текстов."); }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+                }
+            }
+        }
+
+        if !root.list-collapsed : PanelDivider {
+            x: root.list-width + 5px;
+            width: 7px; height: parent.height;
+            label: I18n.tr("Ширина списка текстов");
+            value: root.list-width;
+            minimum: 160px;
+            maximum: root.list-limit;
+            resize(next) => { root.list-preferred = round(next / 1px); }
+            commit => { root.save-layout(); }
+        }
+
+        VerticalLayout {
+            x: root.list-collapsed ? 0px : root.list-width + 17px;
+            width: max(1px, parent.width - self.x); height: parent.height;
+            spacing: 5px;
+            if root.draft.key == "" : Surface {
+                vertical-stretch: 1;
+                Text { text: I18n.tr("Откройте текст или начните новую рукопись."); color: Style.muted; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            VerticalLayout {
+                visible: root.draft.key != "";
+                min-width: 0px;
+                vertical-stretch: 1;
+                spacing: 5px;
+                HorizontalLayout {
+                    spacing: 5px;
+                    LineEdit {
+                        min-width: 70px;
+                        text <=> root.draft.title; placeholder-text: I18n.tr("Название текста"); horizontal-stretch: 1;
+                        read-only: root.draft.archived; edited => { root.changed-document(false); }
+                    }
+                    ActionButton { text: I18n.tr("Сохранить"); max-width: 132px; primary: true; enabled: !root.draft.archived; clicked => { root.save-document(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                ScrollView {
+                    height: root.ribbon-row + (root.tab-width < root.tabs-min-width ? 15px : 0px);
+                    vertical-scrollbar-policy: always-off;
+                    horizontal-scrollbar-policy: root.tab-width < root.tabs-min-width ? as-needed : always-off;
+                    content-width: max(self.visible-width, root.tabs-min-width);
+                    content-height: self.visible-height;
+                    HorizontalLayout {
+                        height: root.ribbon-row;
+                        spacing: 4px;
+                        for name[index] in [I18n.tr("Главная"), I18n.tr("Вставка"), I18n.tr("Свойства"), I18n.tr("Поиск"), I18n.tr("Просмотр"), I18n.tr("Вид")] : RibbonTab {
+                            focus-on-click: false;
+                            text: name; compact: true; wrap-label: false;
+                            selected: root.ribbon == index;
+                            clicked => { root.select-tab(index); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+
+                Rectangle {
+                    height: root.ribbon-height;
+                    min-width: 0px;
+                    Surface {
+                        x: 0px; y: 0px;
+                        width: parent.width;
+                        height: root.ribbon == 3 ? 2 * root.ribbon-row + 14px + (root.scroll-ribbon ? 15px : 0px) : parent.height;
+                    }
+                    ScrollView {
+                        x: 0px; y: 0px;
+                        width: parent.width; height: parent.height;
+                        content-width: max(self.visible-width, root.ribbon-width);
+                        vertical-scrollbar-policy: as-needed;
+                        horizontal-scrollbar-policy: root.scroll-ribbon ? as-needed : always-off;
+                        VerticalLayout {
+                            padding: 5px;
+                            spacing: 4px;
+                            alignment: start;
+                            if root.ribbon == 0 : HorizontalLayout {
+                                height: 2 * root.ribbon-row + root.group-clearance;
+                                spacing: 7px;
+                                alignment: start;
+                                if !root.compact-ribbon || root.ribbon-group == 2 : WritingRibbonGroup {
+                                    show-heading: !root.compact-ribbon;
+                                    heading: I18n.tr("Правка");
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        WritingButton { compact: true; icon-image: @image-url("icons/undo.svg"); accessible-label: I18n.tr("Отменить"); enabled: root.can-undo && root.format-enabled; clicked => { root.run("undo"); } }
+                                        WritingButton { compact: true; icon-image: @image-url("icons/redo.svg"); accessible-label: I18n.tr("Повторить"); enabled: root.can-redo && root.format-enabled; clicked => { root.run("redo"); } }
+                                        WritingComboBox { compact: true;
+                                            min-width: max(136px, Style.compact-text-size * 10); max-width: 170px;
+                                            popup-min-width: max(171px, Style.compact-text-size * 13);
+                                            model: [I18n.tr("Буфер обмена"), I18n.tr("Вырезать"), I18n.tr("Копировать"), I18n.tr("Вставить"), I18n.tr("Выделить всё")];
+                                            selected => {
+                                                let action = self.current-index;
+                                                if root.visible-editor { rich.clipboard(action); }
+                                                else {
+                                                    if action == 1 && root.format-enabled { editor.cut(); }
+                                                    if action == 2 { editor.copy(); }
+                                                    if action == 3 && root.format-enabled { editor.paste(); }
+                                                    if action == 4 { editor.select-all(); }
+                                                    root.focus-editor();
+                                                }
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !root.compact-ribbon : Rectangle { width: 1px; background: Style.border; }
+                                if !root.compact-ribbon || root.ribbon-group == 0 : WritingRibbonGroup {
+                                    show-heading: !root.compact-ribbon;
+                                    heading: I18n.tr("Шрифт");
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        WritingComboBox { compact: true;
+                                            min-width: max(128px, Style.compact-text-size * 9); max-width: 172px;
+                                            popup-min-width: max(230px, Style.compact-text-size * 16);
+                                            accessible-label: I18n.tr("Гарнитура текста");
+                                            model: root.fonts;
+                                            enabled: root.format-enabled;
+                                            selected => {
+                                                if root.visible-editor { root.visual-font(self.current-index, root.edit-anchor, root.edit-caret); }
+                                                else { root.change-font(self.current-index, root.edit-anchor, root.edit-caret); }
+                                            }
+                                        }
+                                        WritingComboBox { compact: true;
+                                            min-width: max(104px, Style.compact-text-size * 7); max-width: 144px;
+                                            popup-min-width: max(152px, Style.compact-text-size * 11);
+                                            accessible-label: I18n.tr("Размер шрифта");
+                                            model: [I18n.tr("Размер, пт"), I18n.tr("По умолчанию"), "9", "10", "11", "12", "14", "16", "18", "22", "26", "32", "48", "72"];
+                                            enabled: root.format-enabled;
+                                            selected => {
+                                                if self.current-index == 1 { root.run("size:0"); }
+                                                if self.current-index > 1 { root.run("size:" + self.current-value); }
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        for label[index] in ["B", "I", "U̲", "S̶"] : WritingButton { compact: true;
+                                            text: label; text-alignment: center; min-width: 26px;
+                                            selected: root.mark-active(index);
+                                            accessible-checkable: true;
+                                            accessible-checked: self.selected;
+                                            accessible-label: [I18n.tr("Жирный"), I18n.tr("Курсив"), I18n.tr("Подчёркнутый"), I18n.tr("Зачёркнутый")][index];
+                                            enabled: root.format-enabled;
+                                            clicked => {
+                                                root.focus-editor();
+                                                root.run(["bold", "italic", "underline", "strike"][index]);
+                                            }
+                                        }
+                                        WritingButton { compact: true;
+                                            text: I18n.tr("Цвет шрифта"); wrap-label: false;
+                                            enabled: root.format-enabled && (root.visible-editor || root.has-edit-selection);
+                                            clicked => { root.choose-colour(root.edit-anchor, root.edit-caret, root.visible-editor); }
+                                        }
+                                    }
+                                }
+                                if !root.compact-ribbon : Rectangle { width: 1px; background: Style.border; }
+                                if !root.compact-ribbon || root.ribbon-group == 1 : WritingRibbonGroup {
+                                    show-heading: !root.compact-ribbon;
+                                    heading: I18n.tr("Абзац");
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        WritingComboBox { compact: true;
+                                            model: [I18n.tr("Выравнивание"), I18n.tr("По левому краю"), I18n.tr("По центру"), I18n.tr("По правому краю"), I18n.tr("По ширине при экспорте")];
+                                            enabled: root.format-enabled; min-width: max(136px, Style.compact-text-size * 10); max-width: 176px;
+                                            popup-min-width: max(222px, Style.compact-text-size * 16);
+                                            selected => {
+                                                if self.current-index > 0 { root.run(["", "align:left", "align:center", "align:right", "align:justify"][self.current-index]); }
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                        WritingComboBox { compact: true;
+                                            model: [I18n.tr("Стиль"), I18n.tr("Заголовок 1"), I18n.tr("Заголовок 2"), I18n.tr("Заголовок 3"), I18n.tr("Цитата"), I18n.tr("Сбросить стиль абзаца")];
+                                            enabled: root.format-enabled; min-width: 107px; max-width: 140px;
+                                            popup-min-width: max(222px, Style.compact-text-size * 16);
+                                            selected => {
+                                                if self.current-index > 0 { root.run(["", "h1", "h2", "h3", "quote", "paragraph:clear"][self.current-index]); }
+                                                self.current-index = 0;
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 3px;
+                                        WritingButton { compact: true; text: "• ≡"; accessible-label: I18n.tr("Маркированный список"); enabled: root.format-enabled; clicked => { root.run("bullet"); } }
+                                        WritingButton { compact: true; text: "1. ≡"; accessible-label: I18n.tr("Нумерованный список"); enabled: root.format-enabled; clicked => { root.run("number"); } }
+                                        WritingButton { compact: true; text: I18n.tr("Цвет темы"); wrap-label: false; enabled: root.format-enabled && (root.visible-editor || root.has-edit-selection); clicked => { root.run("colour:default"); } }
+                                    }
+                                }
+                            }
+                            if root.ribbon == 0 : HorizontalLayout {
+                                spacing: 5px;
+                                if root.compact-ribbon : WritingComboBox { compact: true;
+                                    model: [I18n.tr("Шрифт"), I18n.tr("Абзац"), I18n.tr("Правка")];
+                                    current-index <=> root.ribbon-group;
+                                    accessible-label: I18n.tr("Команды редактирования");
+                                    min-width: 92px; max-width: 108px;
+                                    popup-min-width: 135px;
+                                }
+                                WritingButton { compact: true;
+                                    text: I18n.tr("Карточка из выделения"); wrap-label: false; enabled: root.has-edit-selection;
+                                    clicked => { root.run("card"); }
+                                }
+                                if root.allow-analyze : WritingButton { compact: true; text: I18n.tr("Анализ"); enabled: root.has-edit-selection && !root.busy; clicked => { root.run("analyze"); } }
+                                if root.allow-analyze && root.api-ready : WritingButton { compact: true; text: I18n.tr("Анализ через API"); enabled: root.has-edit-selection && !root.busy; clicked => { root.run("analyze-api"); } }
+                                if root.allow-revise : WritingButton { compact: true; text: I18n.tr("Правка ИИ"); enabled: root.has-edit-selection && root.format-enabled && !root.busy && root.prompts.length > 0; clicked => { root.run("revise"); } }
+                                if root.allow-revise : WritingComboBox { compact: true; min-width: 100px; popup-min-width: 235px; model: root.prompts; current-index <=> root.prompt-index; }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.ribbon == 1 : HorizontalLayout {
+                                spacing: 6px;
+                                WritingButton { compact: true; text: I18n.tr("Ссылка"); enabled: root.format-enabled; clicked => { root.run("link"); } }
+                                WritingButton { compact: true; text: I18n.tr("Таблица"); enabled: root.format-enabled; clicked => { root.run("table"); } }
+                                WritingButton { compact: true; text: I18n.tr("Разделитель"); enabled: root.format-enabled; clicked => { root.run("rule"); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.ribbon == 2 : VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    LineEdit { compact: true; min-width: 80px; text <=> root.draft.folder; placeholder-text: I18n.tr("Папка или раздел"); read-only: root.draft.archived; edited => { root.changed-document(false); } }
+                                    LineEdit { compact: true; min-width: 80px; text <=> root.draft.author; placeholder-text: I18n.tr("Автор для экспорта"); read-only: root.draft.archived; edited => { root.changed-document(false); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    WritingComboBox { compact: true;
+                                        model: [I18n.tr("Рукопись"), I18n.tr("Заметка")]; current-index: root.draft.note ? 1 : 0; enabled: !root.draft.archived;
+                                        selected => { root.draft.note = self.current-index == 1; root.changed-document(false); }
+                                    }
+                                    WritingComboBox { compact: true;
+                                        model: [I18n.tr("Русский"), "English"]; current-index: root.draft.english ? 1 : 0; enabled: !root.draft.archived;
+                                        selected => { root.draft.english = self.current-index == 1; root.changed-document(false); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 5px;
+                                    WritingButton { compact: true; text: I18n.tr("Копия"); clicked => { root.duplicate-document(); } }
+                                    WritingButton { compact: true; text: root.draft.archived ? I18n.tr("Восстановить") : I18n.tr("В архив"); clicked => { root.archive-document(); } }
+                                    WritingButton { compact: true; text: I18n.tr("Настройки"); clicked => { root.configure(); } }
+                                    WritingButton { compact: true; text: I18n.tr("Удалить…"); clicked => { root.confirm-delete = true; } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if root.confirm-delete : VerticalLayout {
+                                    spacing: 5px;
+                                    Caption { font-size: Style.compact-text-size; text: I18n.tr("Удалить документ без возможности восстановления?") + " · " + root.draft.title; }
+                                    HorizontalLayout {
+                                        spacing: 5px;
+                                        WritingButton { compact: true; text: I18n.tr("Удалить навсегда"); primary: true; clicked => { root.delete-document(root.draft.key); root.confirm-delete = false; } }
+                                        WritingButton { compact: true; text: I18n.tr("Отмена"); clicked => { root.confirm-delete = false; } }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+                            if root.ribbon == 3 : VerticalLayout {
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    SearchField { compact: true; width: root.search-field-width; text <=> root.needle; placeholder-text: I18n.tr("Найти"); accepted => { root.search(0); } }
+                                    WritingButton { compact: true; text: I18n.tr("Следующее"); wrap-label: false; horizontal-stretch: 0; enabled: root.needle != ""; clicked => { root.search(0); } }
+                                    CheckBox { compact: true; focus-on-click: false; text: I18n.tr("Учитывать регистр"); checked <=> root.match-case; }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                if !root.draft.archived : HorizontalLayout {
+                                    spacing: 4px;
+                                    LineEdit { compact: true; width: root.search-field-width; text <=> root.replace-with; placeholder-text: I18n.tr("Заменить на"); }
+                                    WritingButton { compact: true; text: I18n.tr("Заменить"); wrap-label: false; horizontal-stretch: 0; enabled: root.needle != ""; clicked => { root.search(1); } }
+                                    WritingButton { compact: true; text: I18n.tr("Заменить все"); wrap-label: false; horizontal-stretch: 0; enabled: root.needle != ""; clicked => { root.search(2); } }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                            if root.ribbon == 4 : Caption {
+                                font-size: Style.compact-text-size;
+                                text: I18n.tr("Предпросмотр оформления. Начните ввод, чтобы вернуться к редактированию.");
+                            }
+                            if root.ribbon == 5 : VerticalLayout {
+                                spacing: 5px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    ViewNumber {
+                                        label: I18n.tr("Ширина страницы, px");
+                                        value <=> root.view-options.width; minimum: 420; maximum: 2800; step: 40;
+                                        enabled: !root.view-options.fit-width;
+                                        edited => { root.save-view(); }
+                                    }
+                                    ViewNumber {
+                                        label: I18n.tr("Поля, px");
+                                        value <=> root.view-options.margin; minimum: 12; maximum: 100; step: 4;
+                                        edited => { root.save-view(); }
+                                    }
+                                    CheckBox {
+                                        compact: true; text: I18n.tr("По ширине окна");
+                                        checked <=> root.view-options.fit-width;
+                                        toggled => { root.save-view(); root.focus-editor(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    ViewNumber {
+                                        label: I18n.tr("Размер текста в редакторе, px");
+                                        value <=> root.view-options.size; minimum: 12; maximum: 72;
+                                        edited => { root.save-view(); }
+                                    }
+                                    WritingButton {
+                                        compact: true; text: I18n.tr("Цвет страницы"); wrap-label: false;
+                                        clicked => { root.choose-view-colour(false); }
+                                    }
+                                    WritingButton {
+                                        compact: true; text: I18n.tr("Цвет текста"); wrap-label: false;
+                                        clicked => { root.choose-view-colour(true); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    CheckBox {
+                                        compact: true; text: I18n.tr("Переносить строки в редакторе");
+                                        checked <=> root.view-options.wrap;
+                                        toggled => { root.save-view(); root.focus-editor(); }
+                                    }
+                                    CheckBox {
+                                        compact: true; text: I18n.tr("Показывать разметку");
+                                        checked <=> root.view-options.show-markup;
+                                        toggled => { root.save-view(); root.focus-editor(); }
+                                    }
+                                    WritingButton {
+                                        compact: true; text: I18n.tr("Цвета темы"); wrap-label: false;
+                                        enabled: root.view-options.paper != "" || root.view-options.ink != "";
+                                        clicked => { root.view-options.paper = ""; root.view-options.ink = ""; root.save-view(); }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.busy : HorizontalLayout {
+                    ActionButton { text: I18n.tr("Отменить задачу"); clicked => { root.cancel-ai(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.has-proposal : Surface {
+                    VerticalLayout {
+                        padding: 6px; spacing: 4px;
+                        Caption { text: I18n.tr("Предложенная правка"); }
+                        TextEdit { text: root.original; height: 52px; read-only: true; wrap: word-wrap; accessible-label: I18n.tr("Исходное выделение"); }
+                        TextEdit { text <=> root.proposal; height: 75px; wrap: word-wrap; accessible-label: I18n.tr("Предложенная правка"); }
+                        HorizontalLayout {
+                            spacing: 5px;
+                            ActionButton { text: I18n.tr("Применить к выделению"); primary: true; clicked => { root.accept-revision(); } }
+                            ActionButton { text: I18n.tr("Закрыть"); clicked => { root.discard-revision(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                Surface {
+                    min-height: 65px; vertical-stretch: 1; clip: true;
+                    background: Style.background;
+                    raw := ScrollView {
+                        visible: !root.visible-editor;
+                        content-width: max(self.visible-width, draft-page.width + 36px);
+                        content-height: max(self.visible-height, draft-page.height + 28px);
+                        horizontal-scrollbar-policy: root.appearance.wrap ? always-off : as-needed;
+                        draft-page := Surface {
+                            property <length> target-width: root.paper-width(raw.visible-width);
+                            property <length> inset: min(root.appearance.margin * 1px, target-width / 5);
+                            x: max(18px, (raw.visible-width - self.width) / 2); y: 14px;
+                            width: root.appearance.wrap ? target-width : max(target-width, editor.preferred-width + 2 * inset);
+                            height: max(raw.visible-height - 28px, editor.preferred-height + 2 * inset);
+                            background: root.appearance.paper;
+                            border-color: editor.has-focus ? Style.field-focus : Style.field-border;
+                            editor := TextInput {
+                                x: draft-page.inset; y: draft-page.inset;
+                                width: max(0px, draft-page.width - 2 * draft-page.inset);
+                                height: max(0px, draft-page.height - 2 * draft-page.inset);
+                                enabled: !root.visible-editor;
+                                single-line: false; read-only: root.draft.archived;
+                                wrap: root.appearance.wrap ? word-wrap : no-wrap;
+                                text <=> root.draft.body; color: root.appearance.ink;
+                                selection-background-color: Style.field-selection;
+                                selection-foreground-color: Style.field-ink;
+                                font-family: root.appearance.font; font-size: root.appearance.size * 1px;
+                                text-cursor-width: clamp(self.font-size / 12, 1px, 5px);
+                                line-height-factor: root.appearance.spacing / 100.0;
+                                page-height: raw.visible-height;
+                                accessible-label: I18n.tr("Редактор рукописи");
+                                edited => { root.changed-document(true); }
+                                cursor-position-changed(pos) => {
+                                    let top = draft-page.y + self.y + pos.y;
+                                    let bottom = top + self.font-size * 1.4;
+                                    if bottom + raw.content-y > raw.visible-height - 14px {
+                                        raw.content-y = clamp(raw.visible-height - bottom - 14px, raw.visible-height - raw.content-height, 0px);
+                                    } else if top + raw.content-y < 14px {
+                                        raw.content-y = min(0px, 14px - top);
+                                    }
+                                    if !root.appearance.wrap {
+                                        let left = draft-page.x + self.x + pos.x;
+                                        if left + raw.content-x > raw.visible-width - 18px {
+                                            raw.content-x = clamp(raw.visible-width - left - 18px, raw.visible-width - raw.content-width, 0px);
+                                        } else if left + raw.content-x < 18px {
+                                            raw.content-x = min(0px, 18px - left);
+                                        }
+                                    }
+                                }
+                                key-pressed(event) => { return root.editor-key(event); }
+                            }
+                        }
+                    }
+                    rich := ManuscriptCanvas {
+                        visible: root.visible-editor;
+                        source: root.draft.body;
+                        plain: root.visible-editor ? root.visual-text(root.draft.body) : "";
+                        page-width: root.paper-width(self.visible-width);
+                        inset: min(root.appearance.margin * 1px, self.page-width / 5);
+                        font: root.appearance.font; size: root.appearance.size; spacing: root.appearance.spacing;
+                        paper: root.appearance.paper; ink: root.appearance.ink;
+                        archived: root.draft.archived; preview: root.show-preview; wrap: root.appearance.wrap;
+                        label: I18n.tr("Редактор рукописи");
+                        draw(request) => { return root.draw-canvas(request); }
+                        measure(request) => { return root.measure-canvas(request); }
+                        hit(x, y, word) => { return root.hit-canvas(x, y, word); }
+                        move-vertically(index, direction) => { return root.move-canvas(index, direction); }
+                        edited(text, anchor, caret) => {
+                            root.visual-edit(text, anchor, caret);
+                            if root.show-preview { root.select-tab(0); }
+                        }
+                        key-pressed(event) => {
+                            if root.show-preview { return reject; }
+                            return root.editor-key(event);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 5px;
+                    Caption { text: I18n.tr(root.statistics); vertical-alignment: center; horizontal-stretch: 1; }
+                    export-type := ComboBox { min-width: 78px; preferred-width: 112px; model: ["DOCX", "FB2", "EPUB", "Markdown", "TXT"]; }
+                    ActionButton { text: I18n.tr("Экспорт…"); clicked => { root.export-document(export-type.current-index); } }
+                }
+                if root.model-status != "" && (root.busy || root.allow-revise || root.allow-analyze) : Caption { text: I18n.tr(root.model-status); }
+                if root.allow-revise || root.allow-analyze : AiWarning {}
+            }
+            if root.status != "" : Caption { text: I18n.tr(root.status); }
+        }
+    }
+}
+
+export component WritingSettings inherits ScrollView {
+    in property <bool> prompt-page;
+    in-out property <WritingOptions> options;
+    in property <[string]> fonts;
+    in property <[string]> prompts;
+    in-out property <int> prompt-index;
+    in-out property <WritingPrompt> prompt;
+    callback save-options();
+    callback load-prompt(int);
+    callback new-prompt();
+    callback save-prompt();
+    callback remove-prompt();
+
+    horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+    if !root.prompt-page : VerticalLayout {
+        alignment: start;
+        padding-right: 6px;
+        spacing: 8px;
+        SectionTitle { text: I18n.tr("Оформление редактора"); }
+        ComboBox { model: root.fonts; current-index <=> root.options.font-index; accessible-label: I18n.tr("Шрифт редактора"); }
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout { Caption { text: I18n.tr("Размер шрифта"); } SpinBox { minimum: 12; maximum: 72; value <=> root.options.size; } }
+            VerticalLayout { Caption { text: I18n.tr("Интервал, %"); } SpinBox { minimum: 100; maximum: 220; step-size: 5; value <=> root.options.spacing; } }
+            VerticalLayout { Caption { text: I18n.tr("Ширина страницы, px"); } SpinBox { minimum: 420; maximum: 2800; step-size: 40; value <=> root.options.width; enabled: !root.options.fit-width; } }
+            VerticalLayout { Caption { text: I18n.tr("Поля, px"); } SpinBox { minimum: 12; maximum: 100; step-size: 4; value <=> root.options.margin; } }
+        }
+        CheckBox { text: I18n.tr("По ширине окна"); checked <=> root.options.fit-width; }
+        HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout { Caption { text: I18n.tr("Фон редактора"); } LineEdit { text <=> root.options.paper; placeholder-text: I18n.tr("Цвет темы или #RRGGBB"); } }
+            VerticalLayout { Caption { text: I18n.tr("Цвет текста"); } LineEdit { text <=> root.options.ink; placeholder-text: I18n.tr("Цвет темы или #RRGGBB"); } }
+        }
+        CheckBox { text: I18n.tr("Переносить строки в редакторе"); checked <=> root.options.wrap; }
+        SectionTitle { text: I18n.tr("Локальная модель и выделенный текст"); }
+        CheckBox { text: I18n.tr("Разрешить редактуру выделения"); checked <=> root.options.allow-revise; }
+        CheckBox { text: I18n.tr("Разрешить анализ выделения для базы знаний"); checked <=> root.options.allow-analyze; }
+        HorizontalLayout {
+            ActionButton { text: I18n.tr("Сохранить настройки редактора"); primary: true; clicked => { root.save-options(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    if root.prompt-page : VerticalLayout {
+        alignment: start;
+        padding-right: 6px;
+        spacing: 8px;
+        SectionTitle { text: I18n.tr("Промпты для редактуры"); }
+        HorizontalLayout {
+            spacing: 6px;
+            ComboBox { model: root.prompts; current-index <=> root.prompt-index; horizontal-stretch: 1; selected => { root.load-prompt(self.current-index); } }
+            ActionButton { text: I18n.tr("Новый промпт"); clicked => { root.new-prompt(); } }
+        }
+        LineEdit { text <=> root.prompt.name; placeholder-text: I18n.tr("Название промпта"); }
+        TextEdit { text <=> root.prompt.system; height: 126px; wrap: word-wrap; placeholder-text: I18n.tr("Системная инструкция для модели"); }
+        HorizontalLayout {
+            spacing: 6px;
+            ActionButton { text: I18n.tr("Сохранить промпт"); primary: true; clicked => { root.save-prompt(); } }
+            ActionButton { text: I18n.tr("Удалить промпт"); enabled: root.prompt-index >= 0; clicked => { root.remove-prompt(); } }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}

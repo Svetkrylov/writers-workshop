@@ -1,0 +1,170 @@
+import { I18n } from "i18n.slint";
+import { Style } from "style.slint";
+
+component ScrollBar inherits Rectangle {
+    in property <bool> horizontal;
+    in property <length> page-size;
+    in property <length> maximum;
+    in-out property <length> offset;
+    callback scrolled();
+
+    private property <length> extent: root.horizontal ? root.width : root.height;
+    private property <length> thumb-size: root.maximum > 0px
+        ? min(root.extent, max(22px, root.extent * (root.page-size / (root.page-size + root.maximum))))
+        : root.extent;
+    private property <length> travel: max(0px, root.extent - root.thumb-size);
+    private property <length> thumb-start: root.maximum > 0px
+        ? root.travel * clamp(-root.offset / root.maximum, 0, 1)
+        : 0px;
+    private property <bool> active: drag.has-hover || drag.pressed || keys.has-focus;
+    private property <length> grip: root.active ? 8px : 6px;
+
+    border-radius: 6px;
+    background: Style.scroll-track;
+    opacity: Style.scroll-opacity / 100;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Style.scroll-active;
+    accessible-role: slider;
+    accessible-label: root.horizontal ? I18n.tr("Горизонтальная прокрутка") : I18n.tr("Вертикальная прокрутка");
+    accessible-value: -root.offset / 1px;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: root.maximum / 1px;
+    accessible-action-increment => { root.scroll-by(-36px); }
+    accessible-action-decrement => { root.scroll-by(36px); }
+    forward-focus: keys;
+
+    function scroll-by(delta: length) {
+        let next = clamp(root.offset + delta, -root.maximum, 0px);
+        if next != root.offset {
+            root.offset = next;
+            root.scrolled();
+        }
+    }
+
+    function scroll-to(position: length) {
+        if root.travel > 0px {
+            let next = -root.maximum * clamp(position / root.travel, 0, 1);
+            root.scroll-by(next - root.offset);
+        }
+    }
+
+    Rectangle {
+        x: root.horizontal ? root.thumb-start : (root.width - self.width) / 2;
+        y: root.horizontal ? (root.height - self.height) / 2 : root.thumb-start;
+        width: root.horizontal ? root.thumb-size : root.grip;
+        height: root.horizontal ? root.grip : root.thumb-size;
+        border-radius: root.grip / 2;
+        background: root.active ? Style.scroll-active : Style.scroll-thumb;
+        animate background { duration: 100ms; }
+    }
+    keys := FocusScope {
+        enabled: root.visible && root.maximum > 0px;
+        key-pressed(event) => {
+            if event.text == (root.horizontal ? Key.LeftArrow : Key.UpArrow) {
+                root.scroll-by(36px);
+            } else if event.text == (root.horizontal ? Key.RightArrow : Key.DownArrow) {
+                root.scroll-by(-36px);
+            } else if event.text == Key.PageUp {
+                root.scroll-by(root.page-size);
+            } else if event.text == Key.PageDown {
+                root.scroll-by(-root.page-size);
+            } else if event.text == Key.Home {
+                root.scroll-by(root.maximum);
+            } else if event.text == Key.End {
+                root.scroll-by(-root.maximum);
+            } else {
+                return reject;
+            }
+            return accept;
+        }
+    }
+    drag := TouchArea {
+        enabled: root.visible && root.maximum > 0px;
+        mouse-cursor: self.pressed ? grabbing : grab;
+        property <length> grab-point;
+        property <length> position: root.horizontal ? self.mouse-x : self.mouse-y;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                keys.focus();
+                let relative = self.position - root.thumb-start;
+                self.grab-point = relative >= 0px && relative <= root.thumb-size ? relative : root.thumb-size / 2;
+                root.scroll-to(self.position - self.grab-point);
+            }
+        }
+        moved => {
+            if self.pressed { root.scroll-to(self.position - self.grab-point); }
+        }
+        scroll-event(event) => {
+            let delta = root.horizontal && event.delta-x != 0px ? event.delta-x : event.delta-y;
+            let previous = root.offset;
+            root.scroll-by(delta);
+            return root.offset != previous ? accept : reject;
+        }
+    }
+}
+
+export component ScrollView inherits Rectangle {
+    in property <bool> scrollbar-on-left;
+    in property <ScrollBarPolicy> vertical-scrollbar-policy: as-needed;
+    in property <ScrollBarPolicy> horizontal-scrollbar-policy: as-needed;
+    in property <bool> mouse-drag-pan-enabled <=> viewport.mouse-drag-pan-enabled;
+    out property <length> visible-width <=> viewport.width;
+    out property <length> visible-height <=> viewport.height;
+    in-out property <length> content-width <=> viewport.content-width;
+    in-out property <length> content-height <=> viewport.content-height;
+    in-out property <length> content-x <=> viewport.content-x;
+    in-out property <length> content-y <=> viewport.content-y;
+    callback scrolled();
+
+    // Reserve room before measuring wrapped content, so changing visibility
+    // of a bar cannot change the wrapping or cover the viewport.
+    private property <length> side-gutter: root.vertical-scrollbar-policy == always-off ? 0px : 15px;
+    private property <length> left-gutter: root.scrollbar-on-left ? root.side-gutter : 0px;
+    private property <length> bottom-gutter: root.horizontal-scrollbar-policy == always-off ? 0px : 15px;
+    private property <length> vertical-range: max(0px, root.content-height - root.visible-height);
+    private property <length> horizontal-range: max(0px, root.content-width - root.visible-width);
+    changed vertical-range => { root.content-y = clamp(root.content-y, -root.vertical-range, 0px); }
+    changed horizontal-range => { root.content-x = clamp(root.content-x, -root.horizontal-range, 0px); }
+
+    min-width: 50px;
+    min-height: 50px;
+    preferred-width: 100%;
+    preferred-height: 100%;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    viewport := Flickable {
+        x: root.left-gutter;
+        y: 0px;
+        width: max(0px, root.width - root.side-gutter);
+        height: max(0px, root.height - root.bottom-gutter);
+        mouse-drag-pan-enabled: false;
+        flicked => { root.scrolled(); }
+        @children
+    }
+    ScrollBar {
+        x: root.scrollbar-on-left ? 1px : root.width - self.width - 1px;
+        y: 2px;
+        width: 10px;
+        height: max(0px, root.visible-height - 4px);
+        page-size: root.visible-height;
+        maximum: root.vertical-range;
+        offset <=> root.content-y;
+        visible: root.vertical-scrollbar-policy == always-on
+            || (root.vertical-scrollbar-policy == as-needed && root.vertical-range > 0px);
+        scrolled => { root.scrolled(); }
+    }
+    ScrollBar {
+        horizontal: true;
+        x: root.left-gutter + 2px;
+        y: root.visible-height + 3px;
+        width: max(0px, root.visible-width - 4px);
+        height: 10px;
+        page-size: root.visible-width;
+        maximum: root.horizontal-range;
+        offset <=> root.content-x;
+        visible: root.horizontal-scrollbar-policy == always-on
+            || (root.horizontal-scrollbar-policy == as-needed && root.horizontal-range > 0px);
+        scrolled => { root.scrolled(); }
+    }
+}

@@ -1,0 +1,47 @@
+[package]
+name = "writer-archive-slint"
+version = "0.3.11"
+edition = "2021"
+authors = ["Светозар Крылов (Key_of_Stars)"]
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.23"
+dirs = "7"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+parley = { version = "=0.12.0", default-features = false, features = ["std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+rfd = "0.18"
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+slint = { version = "=1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-fontique-012"] }
+swash = { version = "0.2.10", default-features = false, features = ["render", "std"] }
+tempfile = "3"
+ttf-parser = "0.25"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+writer-archive-core = { path = "../crates/archive-core" }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
+
+[build-dependencies]
+slint-build = "=1.19.0"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "=3.0.12"
+
+[target.'cfg(windows)'.dev-dependencies]
+png = "0.18"

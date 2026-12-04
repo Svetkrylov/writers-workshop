@@ -1,0 +1,92 @@
+import { AboutSlint } from "std-widgets.slint";
+import { I18n } from "i18n.slint";
+import { TextEdit } from "inputs.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export struct AboutNotice {
+    title: string,
+    body: string,
+}
+
+export component AboutDialog inherits PopupWindow {
+    in property <string> app-version;
+    in property <string> author;
+    in property <[AboutNotice]> notices;
+    private property <bool> show-notices;
+    private property <int> notice-index;
+
+    width: 580px;
+    height: 480px;
+    close-policy: close-on-click-outside;
+    forward-focus: close-button;
+
+    Surface {
+        VerticalLayout {
+            padding: 18px;
+            spacing: 10px;
+
+            SectionTitle {
+                text: I18n.tr(root.show-notices ? "Лицензии и уведомления" : "О программе");
+                horizontal-alignment: center;
+            }
+
+            if !root.show-notices : VerticalLayout {
+                vertical-stretch: 1;
+                alignment: center;
+                spacing: 8px;
+                SectionTitle {
+                    text: I18n.tr("Мастерская Писателя");
+                    font-size: (Style.text-size + 10) * 1px;
+                    horizontal-alignment: center;
+                }
+                Caption { text: I18n.tr("Версия приложения") + " " + root.app-version; horizontal-alignment: center; }
+                Caption { text: "© 2026 " + I18n.tr(root.author); horizontal-alignment: center; }
+                Caption { text: "Apache License 2.0"; horizontal-alignment: center; }
+                AboutSlint { height: 112px; }
+            }
+
+            if root.show-notices : VerticalLayout {
+                spacing: 8px;
+                vertical-stretch: 1;
+                HorizontalLayout {
+                    spacing: 10px;
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        width: 155px;
+                        alignment: start;
+                        spacing: 5px;
+                        for notice[index] in root.notices : ActionButton {
+                            text: notice.title;
+                            compact: true;
+                            selected: root.notice-index == index;
+                            clicked => { root.notice-index = index; document.scroll-to-start(); }
+                        }
+                    }
+                    document := TextEdit {
+                        accessible-label: root.notices[root.notice-index].title;
+                        text: root.notices[root.notice-index].body;
+                        read-only: true;
+                        wrap: word-wrap;
+                    }
+                }
+                Caption {
+                    text: I18n.tr("Карты демопроекта «Северная корона» созданы с использованием Stable Diffusion 1.5 и ControlNet 1.1 Canny.");
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    text: I18n.tr(root.show-notices ? "Назад" : "Лицензии и уведомления");
+                    text-alignment: center;
+                    clicked => { root.show-notices = !root.show-notices; }
+                }
+                close-button := ActionButton {
+                    text: I18n.tr("Закрыть");
+                    text-alignment: center;
+                    clicked => { root.close(); }
+                }
+            }
+        }
+    }
+}

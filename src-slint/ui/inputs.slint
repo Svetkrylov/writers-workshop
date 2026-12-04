@@ -1,0 +1,380 @@
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { Style } from "style.slint";
+
+component FieldFrame inherits Rectangle {
+    in property <bool> focused;
+    in property <bool> enabled: true;
+    background: root.enabled ? Style.field-background : Style.field-background.with-alpha(0.55);
+    border-radius: Style.rounding * 1px;
+    border-width: root.focused && root.enabled ? 2px : 1px;
+    border-color: root.focused && root.enabled ? Style.field-focus : Style.field-border;
+}
+
+component EditableText inherits TextInput {
+    accessible-role: none;
+    font-size: Style.text-size * 1px;
+    color: self.enabled ? Style.field-ink : Style.muted;
+    selection-background-color: Style.field-selection;
+    selection-foreground-color: Style.field-ink;
+}
+
+component EntryMenu inherits ContextMenuArea {
+    in property <bool> read-only;
+    in property <bool> has-selection;
+    in property <bool> has-text;
+    callback undo();
+    callback redo();
+    callback cut();
+    callback copy();
+    callback paste();
+    callback select-all();
+
+    Menu {
+        if !root.read-only : MenuItem { title: I18n.tr("Отменить"); activated => { root.undo(); } }
+        if !root.read-only : MenuItem { title: I18n.tr("Повторить"); activated => { root.redo(); } }
+        if !root.read-only : MenuSeparator {}
+        if !root.read-only : MenuItem { title: I18n.tr("Вырезать"); enabled: root.has-selection; activated => { root.cut(); } }
+        MenuItem { title: I18n.tr("Копировать"); enabled: root.has-selection; activated => { root.copy(); } }
+        if !root.read-only : MenuItem { title: I18n.tr("Вставить"); activated => { root.paste(); } }
+        MenuSeparator {}
+        MenuItem { title: I18n.tr("Выделить всё"); enabled: root.has-text; activated => { root.select-all(); } }
+    }
+    @children
+}
+
+component FieldIcon inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    callback clicked();
+    width: 23px;
+    border-radius: min(Style.rounding, 5) * 1px;
+    background: touch.has-hover ? Style.field-selection : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 15px; height: 15px;
+        source: root.icon;
+        colorize: Style.field-ink;
+        accessible-role: none;
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component LineEdit inherits FieldFrame {
+    in-out property <string> text <=> editor.text;
+    in property <string> placeholder-text;
+    in property <bool> read-only <=> editor.read-only;
+    in property <InputType> input-type;
+    in property <bool> clear-button: true;
+    in property <bool> compact;
+    out property <bool> has-focus: editor.has-focus;
+    private property <bool> revealed;
+    private property <bool> secret: root.input-type == password;
+    callback edited(string);
+    callback accepted(string);
+    callback key-pressed(KeyEvent) -> EventResult;
+
+    min-width: 62px;
+    max-width: 560px;
+    min-height: root.compact ? Style.compact-control-height : max(32, Style.text-size + 16) * 1px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    focused: root.has-focus;
+    forward-focus: editor;
+    changed has-focus => { if !root.has-focus { root.revealed = false; } }
+
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-read-only: root.read-only;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-value: root.secret ? "" : root.text;
+    accessible-action-set-value(value) => {
+        if root.enabled && !root.read-only { root.text = value; root.edited(root.text); }
+    }
+    accessible-action-set-selection-offsets(anchor, cursor) => { editor.set-selection-offsets(anchor, cursor); }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 7px : 9px;
+        padding-right: root.compact ? 5px : 7px;
+        spacing: 4px;
+        Rectangle {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            clip: true;
+            EntryMenu {
+                enabled: root.enabled;
+                read-only: root.read-only;
+                has-selection: editor.has-selection && !root.secret;
+                has-text: root.text != "";
+                undo => { editor.undo(); }
+                redo => { editor.redo(); }
+                cut => { editor.cut(); }
+                copy => { editor.copy(); }
+                paste => { editor.paste(); }
+                select-all => { editor.select-all(); }
+                Text {
+                    x: 0px; y: 0px;
+                    width: parent.width; height: parent.height;
+                    text: root.text.is-empty && editor.preedit-text.is-empty ? root.placeholder-text : "";
+                    color: Style.muted;
+                    font-size: editor.font-size;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                editor := EditableText {
+                    property <length> shift;
+                    x: min(0px, max(parent.width - self.width, self.shift));
+                    y: 0px;
+                    width: max(parent.width, self.preferred-width + 2px);
+                    height: parent.height;
+                    single-line: true;
+                    font-size: root.compact ? Style.compact-text-size : Style.text-size * 1px;
+                    enabled: root.enabled;
+                    input-type: root.revealed ? InputType.text : root.input-type;
+                    vertical-alignment: center;
+                    edited => { root.edited(self.text); }
+                    accepted => { root.accepted(self.text); }
+                    key-pressed(event) => { return root.key-pressed(event); }
+                    cursor-position-changed(pos) => {
+                        self.shift = clamp(self.shift, -pos.x, max(-pos.x, parent.width - 3px - pos.x));
+                    }
+                }
+            }
+        }
+        if root.has-focus && root.text != "" && root.secret : FieldIcon {
+            icon: root.revealed ? @image-url("icons/eye-off.svg") : @image-url("icons/eye.svg");
+            label: root.revealed ? I18n.tr("Скрыть пароль") : I18n.tr("Показать пароль");
+            clicked => { root.revealed = !root.revealed; editor.focus(); }
+        }
+        if root.clear-button && root.has-focus && root.text != "" && !root.secret && !root.read-only : FieldIcon {
+            icon: @image-url("icons/clear.svg");
+            label: I18n.tr("Очистить поле");
+            clicked => { root.text = ""; root.edited(""); editor.focus(); }
+        }
+        @children
+    }
+}
+
+export component TextEdit inherits FieldFrame {
+    in-out property <string> text <=> editor.text;
+    in property <string> placeholder-text;
+    in property <bool> read-only <=> editor.read-only;
+    in property <TextWrap> wrap <=> editor.wrap;
+    in property <length> font-size <=> editor.font-size;
+    in property <string> font-family <=> editor.font-family;
+    callback edited(string);
+    public function select-all() { editor.select-all(); }
+    public function copy() { editor.copy(); }
+    public function scroll-to-start() { scroll.content-x = 0px; scroll.content-y = 0px; }
+
+    min-width: 76px;
+    min-height: 46px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    focused: editor.has-focus;
+    forward-focus: editor;
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-read-only: root.read-only;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-value: root.text;
+    accessible-action-set-value(value) => {
+        if root.enabled && !root.read-only { root.text = value; root.edited(root.text); }
+    }
+    accessible-action-set-selection-offsets(anchor, cursor) => { editor.set-selection-offsets(anchor, cursor); }
+
+    EntryMenu {
+        enabled: root.enabled;
+        read-only: root.read-only;
+        has-selection: editor.has-selection;
+        has-text: root.text != "";
+        undo => { editor.undo(); }
+        redo => { editor.redo(); }
+        cut => { editor.cut(); }
+        copy => { editor.copy(); }
+        paste => { editor.paste(); }
+        select-all => { editor.select-all(); }
+        scroll := ScrollView {
+            x: 5px; y: 6px;
+            width: parent.width - 11px; height: parent.height - 12px;
+            horizontal-scrollbar-policy: root.wrap == no-wrap ? as-needed : always-off;
+            content-width: max(self.visible-width, editor.width + 3px);
+            content-height: max(self.visible-height, editor.height + 2px);
+            Text {
+                x: 0px; y: 0px;
+                width: scroll.visible-width;
+                text: root.text.is-empty && editor.preedit-text.is-empty ? root.placeholder-text : "";
+                font-size: editor.font-size;
+                font-family: editor.font-family;
+                wrap: root.wrap;
+                color: Style.muted;
+                accessible-role: none;
+            }
+            editor := EditableText {
+                x: 0px; y: 0px;
+                width: root.wrap == no-wrap ? max(1px, scroll.visible-width - 3px, self.preferred-width) : max(1px, scroll.visible-width - 3px);
+                height: max(self.preferred-height, scroll.visible-height - 2px);
+                single-line: false;
+                wrap: word-wrap;
+                enabled: root.enabled;
+                page-height: scroll.visible-height;
+                edited => { root.edited(self.text); }
+                cursor-position-changed(pos) => {
+                    scroll.content-y = clamp(scroll.content-y, min(0px, -pos.y), min(0px, scroll.visible-height - pos.y - self.font-size));
+                    if root.wrap == no-wrap {
+                        scroll.content-x = clamp(scroll.content-x, min(0px, -pos.x), min(0px, scroll.visible-width - pos.x - 3px));
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component CheckBox inherits Rectangle {
+    in property <string> text;
+    in property <bool> focus-on-click: true;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> compact;
+    private property <length> box-size: root.compact ? 18px : 22px;
+    private property <length> label-gap: root.text == "" ? 0px : root.compact ? 5px : 7px;
+    callback toggled();
+
+    min-height: max(root.compact ? root.box-size : 24px, title.preferred-height + 6px);
+    preferred-width: title.preferred-width + root.box-size + root.label-gap;
+    horizontal-stretch: 0;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggle(); }
+    forward-focus: keys;
+
+    function toggle() {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: root.label-gap;
+        Rectangle {
+            width: root.box-size; height: self.width;
+            cross-axis-self-alignment: center;
+            border-radius: min(Style.rounding, 7) * 1px;
+            border-width: keys.has-focus ? 1px : 0px;
+            border-color: Style.field-focus;
+            opacity: root.enabled ? 1 : 0.55;
+            Rectangle {
+                x: 2px; y: 2px;
+                width: parent.width - 4px; height: self.width;
+                border-radius: min(Style.rounding, 5) * 1px;
+                border-width: root.checked ? 0px : 1px;
+                border-color: touch.has-hover ? Style.field-focus : Style.field-border;
+                background: root.checked ? Style.checkbox-checked : Style.checkbox-background;
+                if root.checked : Image {
+                    x: 2px; y: 2px;
+                    width: parent.width - 4px; height: self.width;
+                    source: @image-url("icons/check.svg");
+                    colorize: Style.checkbox-mark;
+                    accessible-role: none;
+                }
+            }
+        }
+        title := Text {
+            text: root.text;
+            font-size: root.compact ? Style.compact-text-size : Style.text-size * 1px;
+            color: root.enabled ? Style.ink : Style.muted;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            accessible-role: none;
+        }
+    }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggle();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { if root.focus-on-click { keys.focus(); } root.toggle(); }
+    }
+}
+
+export component SpinBox inherits Rectangle {
+    in property <bool> compact;
+    in property <bool> focus-on-step: true;
+    in property <bool> enabled: true;
+    in property <int> minimum;
+    in property <int> maximum: 100;
+    in property <int> step-size: 1;
+    in-out property <int> value: root.minimum;
+    callback edited(int);
+
+    min-width: 80px;
+    preferred-width: 112px;
+    max-width: 160px;
+    min-height: field.min-height;
+    horizontal-stretch: 1;
+    forward-focus: field;
+    accessible-role: spinbox;
+    accessible-enabled: root.enabled;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-action-increment => { root.update-value(root.value + root.step-size); }
+    accessible-action-decrement => { root.update-value(root.value - root.step-size); }
+    changed value => { field.text = root.value; }
+
+    function update-value(next: int) {
+        let value = clamp(next, root.minimum, root.maximum);
+        if root.enabled && root.value != value {
+            root.value = value;
+            root.edited(value);
+        }
+    }
+
+    field := LineEdit {
+        compact: root.compact;
+        enabled: root.enabled;
+        text: root.value;
+        clear-button: false;
+        accessible-role: none;
+        changed has-focus => { if !self.has-focus { self.text = root.value; } }
+        edited(text) => {
+            let value = text.to-float();
+            if text.is-float() && value == round(value) && value >= root.minimum && value <= root.maximum {
+                root.update-value(value);
+            }
+        }
+        accepted => { self.text = root.value; }
+        key-pressed(event) => {
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                root.update-value(root.value + (event.text == Key.UpArrow ? root.step-size : -root.step-size));
+                return accept;
+            }
+            return reject;
+        }
+        for step in [-1, 1] : FieldIcon {
+            icon: step > 0 ? @image-url("icons/plus.svg") : @image-url("icons/minus.svg");
+            label: step > 0 ? I18n.tr("Увеличить значение") : I18n.tr("Уменьшить значение");
+            clicked => {
+                root.update-value(root.value + step * root.step-size);
+                if root.focus-on-step { field.focus(); }
+            }
+        }
+    }
+}

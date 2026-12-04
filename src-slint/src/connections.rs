@@ -1,0 +1,631 @@
+use crate::{local_model::JobControl, settings::Result};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::{io::Read, time::Duration};
+use url::{Host, Url};
+use writer_archive_core::{
+    analysis::{
+        pipeline::{self, AnalysisDraft},
+        AnalysisLanguage, PromptOverrides,
+    },
+    model::World,
+};
+
+#[derive(Clone, Copy)]
+pub enum Service {
+    WebDav,
+    Api,
+}
+
+impl Service {
+    fn name(self) -> &'static str {
+        match self {
+            Self::WebDav => "WebDAV",
+            Self::Api => "API",
+        }
+    }
+}
+
+pub fn endpoint(value: &str) -> Result<Url> {
+    let url = Url::parse(value.trim()).map_err(|_| "Укажите полный URL подключения.")?;
+    if url.host().is_none() {
+        return Err("В URL отсутствует адрес сервера.".into());
+    }
+    if url.scheme() != "https" && !(url.scheme() == "http" && is_loopback(&url)) {
+        return Err("Для удалённого сервера используйте HTTPS. HTTP доступен на localhost.".into());
+    }
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("Введите URL отдельно от логина, ключа запроса и фрагмента.".into());
+    }
+    Ok(url)
+}
+
+fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn api_route(mut url: Url, route: &str) -> Url {
+    let path = url.path().trim_end_matches('/');
+    let base = path.strip_suffix("/chat/completions").unwrap_or(path);
+    url.set_path(&format!("{base}/{route}"));
+    url
+}
+
+fn credential(service: Service, url: &Url, account: &str) -> Result<keyring::Entry> {
+    let name = format!("{} · {} · {}", service.name(), url, account);
+    Ok(keyring::Entry::new("Archive.Writer.Slint", &name)?)
+}
+
+pub fn remember_secret(service: Service, url: &Url, account: &str, secret: &str) -> Result<()> {
+    if !secret.is_empty() {
+        credential(service, url, account)?
+            .set_password(secret)
+            .map_err(|_| "Не удалось сохранить ключ в системном хранилище.")?;
+    }
+    Ok(())
+}
+
+pub fn forget_secret(service: Service, url: &Url, account: &str) -> Result<()> {
+    match credential(service, url, account)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err("Не удалось удалить ключ из системного хранилища.".into()),
+    }
+}
+
+fn saved_secret(service: Service, url: &Url, account: &str) -> Result<String> {
+    match credential(service, url, account)?.get_password() {
+        Ok(value) => Ok(value),
+        Err(keyring::Error::NoEntry) => Ok(String::new()),
+        Err(_) => {
+            Err("Системное хранилище ключей недоступно. Проверьте сохранённое подключение.".into())
+        }
+    }
+}
+
+pub fn probe(
+    service: Service,
+    mut url: Url,
+    account: &str,
+    secret: &str,
+    model: &str,
+    completion: bool,
+) -> Result<String> {
+    let completion = completion && matches!(service, Service::Api);
+    if completion && model.trim().is_empty() {
+        return Err("Для проверки ответа укажите идентификатор модели.".into());
+    }
+    let saved;
+    let secret = if secret.is_empty() {
+        saved = saved_secret(service, &url, account)?;
+        saved.as_str()
+    } else {
+        secret
+    };
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(if completion { 30 } else { 8 })))
+        .max_redirects(0)
+        .allow_non_standard_methods(matches!(service, Service::WebDav))
+        .http_status_as_error(false);
+    if is_loopback(&url) {
+        config = config.proxy(None);
+    }
+    let agent: ureq::Agent = config.build().into();
+    let mut response = match service {
+        Service::WebDav => {
+            let mut request = ureq::http::Request::builder()
+                .method("PROPFIND")
+                .uri(url.as_str())
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml");
+            if !account.is_empty() || !secret.is_empty() {
+                let credentials =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{account}:{secret}"));
+                request = request.header("Authorization", format!("Basic {credentials}"));
+            }
+            let response = agent
+                .run(
+                    request
+                        .body("<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>")?,
+                )
+                .map_err(|_| {
+                    "Сервер WebDAV недоступен или проверка заняла слишком много времени."
+                })?;
+            if response.status().as_u16() == 207 {
+                return Ok("WebDAV отвечает на PROPFIND. Файлы проекта не передавались.".into());
+            }
+            return Err(status_error(Service::WebDav, response.status().as_u16()));
+        }
+        Service::Api => {
+            let route = if completion {
+                "chat/completions"
+            } else {
+                "models"
+            };
+            url = api_route(url, route);
+            let auth = format!("Bearer {secret}");
+            if completion {
+                let mut request = agent.post(url.as_str());
+                if !secret.is_empty() {
+                    request = request.header("Authorization", &auth);
+                }
+                request.send_json(json!({
+                    "model": model.trim(), "stream": false, "max_tokens": 64,
+                    "messages": [{"role": "user", "content": "Connection test. Reply with ARCHIVE_OK."}]
+                }))
+            } else {
+                let mut request = agent.get(url.as_str());
+                if !secret.is_empty() {
+                    request = request.header("Authorization", &auth);
+                }
+                request.call()
+            }
+            .map_err(|_| "Сервер API недоступен или проверка заняла слишком много времени.")?
+        }
+    };
+    if !response.status().is_success() {
+        return Err(status_error(Service::Api, response.status().as_u16()));
+    }
+    let data = api_json(&mut response)?;
+    if completion {
+        let content = data["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|content| !content.is_empty())
+            .ok_or(
+                "В пробном ответе API нет текста. Проверьте доступность модели и лимит ответа.",
+            )?;
+        return Ok(if content.contains("ARCHIVE_OK") {
+            format!("Модель «{model}» ответила на проверочный запрос.")
+        } else {
+            format!("Модель «{model}» вернула текст, контрольный ответ отличается от ожидаемого.")
+        });
+    }
+    let models = data
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("В ответе /models не найден список моделей.")?;
+    if model.is_empty() {
+        Ok(format!("API отвечает. В списке {} моделей.", models.len()))
+    } else if models
+        .iter()
+        .any(|item| item.get("id").and_then(serde_json::Value::as_str) == Some(model))
+    {
+        Ok(format!("API отвечает. Модель «{model}» найдена."))
+    } else {
+        Ok(format!(
+            "API отвечает. Модель «{model}» отсутствует в списке."
+        ))
+    }
+}
+
+fn api_json(response: &mut ureq::http::Response<ureq::Body>) -> Result<Value> {
+    let mut body = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut body)?;
+    if body.len() > 1024 * 1024 {
+        return Err("Ответ API превышает 1 МБ.".into());
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| "Сервер API вернул ответ с неизвестным форматом.".into())
+}
+
+pub fn map_prompt(
+    url: Url,
+    model: &str,
+    context: &crate::map_prompt::MapContext,
+) -> Result<crate::map_prompt::MapPrompt> {
+    let secret = saved_secret(Service::Api, &url, "")?;
+    let client = ChatClient::new(url);
+    let result = client.complete(
+        model.trim(),
+        &secret,
+        &crate::i18n::text(crate::map_prompt::INSTRUCTION),
+        &serde_json::to_string(context)?,
+        false,
+    )?;
+    crate::map_prompt::parse(&result)
+}
+
+pub struct AnalysisRequest<'a> {
+    pub body: &'a str,
+    pub prompts: &'a PromptOverrides,
+    pub world: Option<&'a World>,
+    pub language: AnalysisLanguage,
+}
+
+pub fn analyze(
+    url: Url,
+    model: &str,
+    request: AnalysisRequest<'_>,
+    control: &JobControl,
+    progress: impl FnMut(String),
+) -> Result<AnalysisDraft> {
+    let secret = saved_secret(Service::Api, &url, "")?;
+    analyze_with_client(
+        &ChatClient::new(url),
+        model,
+        &secret,
+        request,
+        control,
+        progress,
+    )
+}
+
+fn analyze_with_client(
+    client: &ChatClient,
+    model: &str,
+    secret: &str,
+    request: AnalysisRequest<'_>,
+    control: &JobControl,
+    mut progress: impl FnMut(String),
+) -> Result<AnalysisDraft> {
+    control.check()?;
+    let draft = pipeline::analyze_in_language(
+        request.body,
+        request.prompts,
+        8192,
+        request.world,
+        request.language,
+        |stage, prompt, data, schema, index, total| {
+            let stage_name = crate::i18n::text(stage.title());
+            progress(format!("Фрагмент {index} из {total} · {stage_name}"));
+            let run = || -> Result<Value> {
+                control.check()?;
+                let system =
+                    format!("{prompt}\n\nReturn a JSON object matching this schema:\n{schema}");
+                let result =
+                    client.complete(model, secret, &system, &serde_json::to_string(data)?, true)?;
+                control.check()?;
+                let content = result.trim();
+                let content = content
+                    .strip_prefix("```json")
+                    .or_else(|| content.strip_prefix("```"))
+                    .and_then(|code| code.strip_suffix("```"))
+                    .unwrap_or(content)
+                    .trim();
+                let value: Value = serde_json::from_str(content)
+                    .map_err(|_| "Модель вернула ответ с недопустимой структурой JSON.")?;
+                if !value.is_object() {
+                    return Err("Модель вернула ответ с недопустимой структурой JSON.".into());
+                }
+                Ok(value)
+            };
+            run().map_err(|error| format!("{stage_name} · фрагмент {index} из {total}. {error}"))
+        },
+    )?;
+    control.check()?;
+    Ok(draft)
+}
+
+struct ChatClient {
+    agent: ureq::Agent,
+    url: Url,
+}
+
+impl ChatClient {
+    fn new(url: Url) -> Self {
+        let mut config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(90)))
+            .max_redirects(0)
+            .http_status_as_error(false);
+        if is_loopback(&url) {
+            config = config.proxy(None);
+        }
+        Self {
+            agent: config.build().into(),
+            url: api_route(url, "chat/completions"),
+        }
+    }
+
+    fn complete(
+        &self,
+        model: &str,
+        secret: &str,
+        system: &str,
+        user: &str,
+        analysis: bool,
+    ) -> Result<String> {
+        if model.trim().is_empty() {
+            return Err("Укажите модель в настройках внешнего API.".into());
+        }
+        let mut payload = json!({
+            "model": model.trim(), "stream": false, "max_tokens": if analysis { 3072 } else { 1536 },
+            "messages": [{"role": "system", "content": system}, {"role":"user", "content":user}]
+        });
+        if analysis {
+            payload["temperature"] = json!(0);
+            payload["response_format"] = json!({"type": "json_object"});
+            if self.url.host_str() == Some("api.b.ai")
+                && model.trim().to_ascii_lowercase().starts_with("qwen")
+            {
+                payload["enable_thinking"] = json!(false);
+            }
+        }
+        let mut request = self.agent.post(self.url.as_str());
+        if !secret.is_empty() {
+            request = request.header("Authorization", format!("Bearer {secret}"));
+        }
+        let mut response = request
+            .send_json(payload)
+            .map_err(|_| "Сервер API недоступен или проверка заняла слишком много времени.")?;
+        if !response.status().is_success() {
+            return Err(status_error(Service::Api, response.status().as_u16()));
+        }
+        let result = api_json(&mut response)?;
+        if result["choices"][0]["finish_reason"] == "length" {
+            return Err(if analysis {
+                "API обрезал ответ по лимиту. Сократите текст или выберите другую модель."
+            } else {
+                "API обрезал ответ по лимиту. Сократите контекст карты."
+            }
+            .into());
+        }
+        result["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "Модель вернула пустой ответ.".into())
+    }
+}
+
+fn status_error(service: Service, status: u16) -> Box<dyn std::error::Error> {
+    match status {
+        401 | 403 => format!(
+            "{} отклонил учётные данные (HTTP {status}).",
+            service.name()
+        )
+        .into(),
+        300..=399 => "Сервер перенаправляет запрос. Укажите конечный URL.".into(),
+        429 if matches!(service, Service::Api) => {
+            "API отклонил запрос из-за ограничения частоты или квоты (HTTP 429).".into()
+        }
+        _ => format!(
+            "{} вернул HTTP {status}. Проверьте адрес подключения.",
+            service.name()
+        )
+        .into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+    };
+
+    #[test]
+    fn prepares_map_prompt_through_openai_compatible_api() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = endpoint(&format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr()?
+        ))?;
+        let temp = tempfile::tempdir()?;
+        let archive = writer_archive_core::storage::Archive::new(temp.path().to_path_buf())?;
+        let project = archive.create("Проверка API карты".into(), String::new(), true)?;
+        let world = archive.world(&project.id)?;
+        let selected = world
+            .records
+            .iter()
+            .filter(|card| ["Вельмар", "Северное королевство"].contains(&card.title.as_str()))
+            .map(|card| card.id.clone())
+            .collect();
+        let context = crate::map_prompt::collect(&world, &selected, &[], 0, "Ранняя весна")?;
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            assert!(request.starts_with("POST /v1/chat/completions HTTP/"));
+            assert!(request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer unit-test"));
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["model"], "test-model");
+            assert_eq!(
+                request["messages"][0]["content"],
+                crate::map_prompt::INSTRUCTION
+            );
+            let context: Value =
+                serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+            assert_eq!(context["brief"], "Ранняя весна");
+            assert_eq!(context["cards"].as_array().unwrap().len(), 2);
+            assert_eq!(context["relations"][0]["label"], "столица");
+            assert!(!context.to_string().contains("Нира Соль"));
+            let result = json!({"positive":"Top-down atlas map","negative":"text","uncertainties":"Границы неизвестны"});
+            let body = json!({"choices":[{"message":{"content":result.to_string()}}]}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let response = ChatClient::new(url).complete(
+            "test-model",
+            "unit-test",
+            crate::map_prompt::INSTRUCTION,
+            &serde_json::to_string(&context)?,
+            false,
+        )?;
+        let result = crate::map_prompt::parse(&response)?;
+        assert_eq!(result.positive, "Top-down atlas map");
+        server
+            .join()
+            .expect("server checked the selected map context");
+        Ok(())
+    }
+
+    #[test]
+    fn validates_endpoint_separately_from_credentials() {
+        assert!(endpoint("https://example.org/v1").is_ok());
+        assert!(endpoint("http://[::1]:8080/v1").is_ok());
+        assert!(endpoint("http://example.org/v1").is_err());
+        assert!(endpoint("https://account:key@example.org/v1").is_err());
+        assert!(endpoint("https://example.org/v1?key=example").is_err());
+        for address in [
+            "https://example.org/v1",
+            "https://example.org/v1/chat/completions/",
+        ] {
+            let url = endpoint(address).unwrap();
+            assert_eq!(api_route(url.clone(), "models").path(), "/v1/models");
+            assert_eq!(
+                api_route(url, "chat/completions").path(),
+                "/v1/chat/completions"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "sends two synthetic samples to B.AI using BAI_API_KEY"]
+    fn analyzes_bilingual_samples_through_bai() -> Result<()> {
+        use writer_archive_core::model::Kind;
+        let secret = std::env::var("BAI_API_KEY").map_err(|_| "BAI_API_KEY is missing")?;
+        let client = ChatClient::new(endpoint("https://api.b.ai/v1/chat/completions")?);
+        let prompts = PromptOverrides::default();
+        let control = JobControl::default();
+        for (language, body, person, place) in [
+            (
+                AnalysisLanguage::Russian,
+                "Весной 415 года Мира Вейл прибыла в город Лирен. Там она встретила Тарена. Мира Вейл работает картографом.",
+                "Мира Вейл",
+                "Лирен",
+            ),
+            (
+                AnalysisLanguage::Source,
+                "In the spring of 415, Iona Reed arrived in Northbridge. There she met Taren. Iona Reed works as an archivist.",
+                "Iona Reed",
+                "Northbridge",
+            ),
+        ] {
+            let draft = analyze_with_client(
+                &client,
+                "qwen3.8-flash",
+                &secret,
+                AnalysisRequest { body, prompts: &prompts, world: None, language },
+                &control,
+                |_| {},
+            )?;
+            let records = &draft.packet.records;
+            assert!(records.iter().any(|entry| entry.kind == Kind::Character && entry.title == person));
+            assert!(records.iter().any(|entry| entry.kind == Kind::Place && entry.title == place));
+            assert!(
+                records.iter().any(|entry| entry.kind == Kind::Event),
+                "missing a verified event for {person}"
+            );
+            assert!(records.iter().all(|entry| !entry.evidence.is_empty() && entry.evidence.iter().all(|excerpt| body.contains(&excerpt.quote))));
+            eprintln!("{person} · {place} · {} records · {} facts", records.len(), draft.packet.facts.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sends_only_connection_probes() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            for (method, status, body) in [
+                ("GET", "200 OK", r#"{"data":[{"id":"test-model"}]}"#),
+                (
+                    "POST",
+                    "200 OK",
+                    r#"{"choices":[{"message":{"content":"ARCHIVE_OK"}}]}"#,
+                ),
+                ("PROPFIND", "207 Multi-Status", ""),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut request = String::new();
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                    request.push_str(&line);
+                }
+                let mut payload = vec![0; size];
+                reader.read_exact(&mut payload).unwrap();
+                let headers = request.to_ascii_lowercase();
+                if method == "GET" {
+                    assert!(request.starts_with("GET /v1/models HTTP/"));
+                    assert!(headers.contains("authorization: bearer unit-test"));
+                    assert!(payload.is_empty());
+                } else if method == "POST" {
+                    assert!(request.starts_with("POST /v1/chat/completions HTTP/"));
+                    assert!(headers.contains("authorization: bearer unit-test"));
+                    let data: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+                    assert_eq!(
+                        data,
+                        json!({
+                            "model": "test-model", "stream": false, "max_tokens": 64,
+                            "messages": [{"role": "user", "content": "Connection test. Reply with ARCHIVE_OK."}]
+                        })
+                    );
+                } else {
+                    assert!(request.starts_with("PROPFIND /dav/ HTTP/"));
+                    assert!(headers.contains("depth: 0"));
+                    assert!(request.contains("Basic d3JpdGVyOnVuaXQtdGVzdA=="));
+                    assert_eq!(
+                        payload,
+                        b"<propfind xmlns=\"DAV:\"><prop><resourcetype/></prop></propfind>"
+                    );
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let api = endpoint(&format!("http://{address}/v1/"))?;
+        let dav = endpoint(&format!("http://{address}/dav/"))?;
+        assert!(probe(
+            Service::Api,
+            api.clone(),
+            "",
+            "unit-test",
+            "test-model",
+            false
+        )?
+        .contains("найдена"));
+        assert!(
+            probe(Service::Api, api, "", "unit-test", "test-model", true)?.contains("ответила")
+        );
+        assert!(
+            probe(Service::WebDav, dav, "writer", "unit-test", "", false)?.contains("PROPFIND")
+        );
+        server.join().expect("server checked both requests");
+        Ok(())
+    }
+}
