@@ -46,6 +46,10 @@ cargo test --locked --manifest-path src-slint/Cargo.toml
 
 [Architecture and data formats](SPEC.md) · [Interface translations](src-slint/i18n/README.md)
 
+## Support the project
+
+If Writer's Workshop helps you with your writing, you can support its development. [Support the project on Boosty](https://boosty.to/key_of_stars)
+
 ## License
 
 Writer's Workshop source code is available under the Apache License 2.0. The author and copyright holder is Svetozar Krylov (Key_of_Stars). [License](LICENSE) · [Copyright notice](NOTICE) · [Third-party materials and licenses](THIRD_PARTY.md)
