@@ -11,6 +11,7 @@ import { ColourInput } from "colour_picker.slint";
 import { RemovalDialog } from "removal_dialog.slint";
 
 export struct ColourField { title: string, hex: string, swatch: color }
+export struct ShortcutRow { label: string, binding: string }
 
 component Metric inherits HorizontalLayout {
     in property <string> title;
@@ -84,6 +85,9 @@ component SettingsGroup inherits VerticalLayout {
 }
 
 export component SettingsView inherits HorizontalLayout {
+    in property <[ShortcutRow]> shortcut-rows;
+    callback edit-shortcut(int, string);
+    callback save-shortcuts(bool);
     in property <[string]> project-names;
     in property <int> active-project;
     in property <bool> project-actions-enabled;
@@ -205,9 +209,9 @@ export component SettingsView inherits HorizontalLayout {
                 alignment: start;
                 padding: 8px;
                 spacing: 10px;
-                SettingsGroup { heading: I18n.tr("Оформление"); current: (root.tab >= 0 && root.tab <= 2) || root.tab == 15; active <=> root.tab; links: [
+                SettingsGroup { heading: I18n.tr("Оформление"); current: (root.tab >= 0 && root.tab <= 2) || root.tab == 15 || root.tab == 17; active <=> root.tab; links: [
                     { page: 0, label: I18n.tr("Интерфейс") }, { page: 1, label: I18n.tr("Палитра") }, { page: 2, label: I18n.tr("Шрифты") },
-                    { page: 15, label: I18n.tr("Язык") },
+                    { page: 15, label: I18n.tr("Язык") }, { page: 17, label: I18n.tr("Горячие клавиши") },
                 ]; }
                 SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10; active <=> root.tab; links: [
                     { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") }, { page: 4, label: I18n.tr("Синхронизация") },
@@ -228,13 +232,35 @@ export component SettingsView inherits HorizontalLayout {
         }
     }
 
-    if root.tab == 15 || root.tab == 16 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
+    if root.tab >= 15 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
         horizontal-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         content-width: self.visible-width;
         VerticalLayout {
             alignment: start;
             padding-right: 6px;
+
+            if root.tab == 17 : VerticalLayout {
+                spacing: 8px;
+                SectionTitle { text: I18n.tr("Горячие клавиши"); }
+                Caption { text: I18n.tr("Введите сочетание, например Ctrl+Shift+S. Пустое поле отключает команду. На macOS можно использовать Cmd."); }
+                Caption { text: I18n.tr("В черновиках анализа Shift+щелчок отмечает диапазон, Ctrl+щелчок меняет отметку одной строки."); }
+                for shortcut[index] in root.shortcut-rows : HorizontalLayout {
+                    spacing: 8px;
+                    Caption { text: I18n.tr(shortcut.label); vertical-alignment: center; horizontal-stretch: 1; }
+                    LineEdit {
+                        width: 154px; text: shortcut.binding;
+                        accessible-label: I18n.tr(shortcut.label);
+                        edited => { root.edit-shortcut(index, self.text); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton { text: I18n.tr("Сохранить"); primary: true; clicked => { root.save-shortcuts(false); } }
+                    ActionButton { text: I18n.tr("Восстановить сочетания"); clicked => { root.save-shortcuts(true); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
 
             if root.tab == 15 : VerticalLayout {
                 alignment: start;

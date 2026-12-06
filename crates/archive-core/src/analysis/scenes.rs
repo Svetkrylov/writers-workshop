@@ -26,21 +26,33 @@ pub(super) fn split<'a>(
     let mut used = 0;
     let mut has_content = false;
     let mut previous_paragraph = None;
+    let mut ranges: Vec<_> = scope.iter().filter(|range| !range.is_empty()).collect();
+    ranges.sort_unstable_by_key(|range| *range.start());
+    let mut range_index = 0;
     for (index, line) in body
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .enumerate()
-        .filter(|(index, _)| {
-            scope.is_empty()
-                || scope
-                    .iter()
-                    .any(|range| range.contains(&(*index as u32 + 1)))
-        })
     {
         let paragraph = index as u32 + 1;
-        let boundary = previous_paragraph.is_some_and(|previous| previous + 1 < paragraph)
-            || starts_scene(line);
+        if !scope.is_empty() {
+            while ranges
+                .get(range_index)
+                .is_some_and(|range| *range.end() < paragraph)
+            {
+                range_index += 1;
+            }
+            let Some(range) = ranges.get(range_index) else {
+                break;
+            };
+            if paragraph < *range.start() {
+                continue;
+            }
+        }
+        let marker = starts_scene(line);
+        let boundary =
+            previous_paragraph.is_some_and(|previous| previous + 1 < paragraph) || marker;
         previous_paragraph = Some(paragraph);
         if boundary && has_content {
             scene += 1;
@@ -73,58 +85,53 @@ pub(super) fn split<'a>(
             used += end + 48;
             rest = rest[end..].trim_start();
         }
-        has_content |= !boundary;
+        has_content |= !marker;
     }
 
-    groups
-        .iter()
-        .enumerate()
-        .map(|(index, group)| {
-            let mut passages = Vec::with_capacity(group.len() + 2);
-            if let Some(previous) =
-                index
-                    .checked_sub(1)
-                    .and_then(|i| groups[i].last())
-                    .filter(|previous| {
-                        group
-                            .first()
-                            .is_some_and(|first| previous.paragraph + 1 >= first.paragraph)
-                    })
-            {
-                let start = previous
-                    .text
-                    .ceil_char_boundary(previous.text.len().saturating_sub(480));
-                passages.push(Passage {
-                    text: &previous.text[start..],
-                    mode: "context",
-                    ..*previous
-                });
-            }
-            passages.extend_from_slice(group);
-            if let Some(next) = groups
-                .get(index + 1)
-                .and_then(|group| group.first())
-                .filter(|next| {
-                    group
-                        .last()
-                        .is_some_and(|last| last.paragraph + 1 >= next.paragraph)
-                })
-            {
-                let end = next.text.floor_char_boundary(next.text.len().min(480));
-                passages.push(Passage {
-                    text: &next.text[..end],
-                    mode: "context",
-                    ..*next
-                });
-            }
-            ScenePart {
-                passages,
-                scene: scenes[index],
-                continues_scene: index > 0 && scenes[index - 1] == scenes[index],
-                ends_scene: scenes.get(index + 1) != Some(&scenes[index]),
-            }
-        })
-        .collect()
+    let mut parts = Vec::with_capacity(groups.len());
+    let mut remaining = groups.into_iter().zip(scenes).peekable();
+    let mut previous: Option<Passage<'_>> = None;
+    let mut previous_scene = None;
+    while let Some((group, scene)) = remaining.next() {
+        let last = group.last().copied();
+        let next_part = remaining.peek();
+        let mut passages = Vec::with_capacity(group.len() + 2);
+        if let Some(previous) = previous.filter(|previous| {
+            group
+                .first()
+                .is_some_and(|first| previous.paragraph + 1 >= first.paragraph)
+        }) {
+            let start = previous
+                .text
+                .ceil_char_boundary(previous.text.len().saturating_sub(480));
+            passages.push(Passage {
+                text: &previous.text[start..],
+                mode: "context",
+                ..previous
+            });
+        }
+        passages.extend(group);
+        if let Some(next) = next_part
+            .and_then(|(group, _)| group.first())
+            .filter(|next| last.is_some_and(|last| last.paragraph + 1 >= next.paragraph))
+        {
+            let end = next.text.floor_char_boundary(next.text.len().min(480));
+            passages.push(Passage {
+                text: &next.text[..end],
+                mode: "context",
+                ..*next
+            });
+        }
+        parts.push(ScenePart {
+            passages,
+            scene,
+            continues_scene: previous_scene == Some(scene),
+            ends_scene: next_part.map(|(_, next_scene)| *next_scene) != Some(scene),
+        });
+        previous = last;
+        previous_scene = Some(scene);
+    }
+    parts
 }
 
 pub(super) fn starts_scene(text: &str) -> bool {
@@ -180,5 +187,26 @@ mod tests {
             numbers,
             vec![(1, "target"), (2, "target"), (5, "target"), (6, "target")]
         );
+    }
+
+    #[test]
+    fn sorts_and_combines_overlapping_ranges_without_crossing_gaps() {
+        let parts = split(
+            "First.\nSecond.\nThird.\nFourth.\nFifth.\nSixth.\nSeventh.",
+            1024,
+            &[7..=7, 3..=4, 1..=1, 4..=4],
+        );
+        let paragraphs: Vec<Vec<_>> = parts
+            .iter()
+            .map(|part| {
+                assert!(part.ends_scene);
+                assert!(part.passages.iter().all(|passage| passage.mode == "target"));
+                part.passages
+                    .iter()
+                    .map(|passage| passage.paragraph)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(paragraphs, [vec![1], vec![3, 4], vec![7]]);
     }
 }

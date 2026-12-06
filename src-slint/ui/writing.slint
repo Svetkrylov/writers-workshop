@@ -164,6 +164,8 @@ export component WritingView inherits VerticalLayout {
     callback accept-revision();
     callback discard-revision();
     callback configure();
+    callback shortcut(KeyEvent) -> string;
+    in property <int> find-request;
 
     spacing: 7px;
     horizontal-stretch: 1;
@@ -184,6 +186,7 @@ export component WritingView inherits VerticalLayout {
         if !root.show-preview { root.focus-editor(); }
     }
     changed colour-open => { if !root.colour-open { root.focus-editor(); } }
+    changed find-request => { root.select-tab(3); }
     function select-tab(index: int) {
         let was-preview = root.show-preview;
         let anchor = root.edit-anchor;
@@ -224,14 +227,11 @@ export component WritingView inherits VerticalLayout {
     }
 
     function editor-key(event: KeyEvent) -> EventResult {
-        if event.modifiers.control || event.modifiers.meta {
-            if event.text == "z" || event.text == "Z" { root.run(event.modifiers.shift ? "redo" : "undo"); return accept; }
-            if event.text == "y" || event.text == "Y" { root.run("redo"); return accept; }
-            if event.text == "s" || event.text == "S" { root.save-document(); return accept; }
-            if event.text == "f" || event.text == "F" { root.select-tab(3); return accept; }
-            if event.text == "b" || event.text == "B" { root.run("bold"); return accept; }
-            if event.text == "i" || event.text == "I" { root.run("italic"); return accept; }
-            if event.text == "u" || event.text == "U" { root.run("underline"); return accept; }
+        let action = root.shortcut(event);
+        if root.format-enabled && (action == "undo" || action == "redo" || action == "bold"
+            || action == "italic" || action == "underline") {
+            root.run(action);
+            return accept;
         }
         return reject;
     }

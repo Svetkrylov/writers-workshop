@@ -79,6 +79,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> focus-on-click: true;
     out property <length> label-height: label.preferred-height;
     callback clicked();
+    callback modified-click(bool, bool);
 
     private property <length> side-padding: min(Style.spacing, root.compact ? 7 : 10) * 1px;
     private property <length> glyph-size: root.compact ? Style.compact-icon-size : Style.icon-size * 1px;
@@ -161,7 +162,19 @@ export component ActionButton inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { if root.focus-on-click { focus.focus(); } root.clicked(); }
+        property <bool> shift-down;
+        property <bool> control-down;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.shift-down = event.modifiers.shift;
+                self.control-down = event.modifiers.control || event.modifiers.meta;
+            }
+        }
+        clicked => {
+            if root.focus-on-click { focus.focus(); }
+            root.modified-click(self.shift-down, self.control-down);
+            root.clicked();
+        }
     }
 }
 

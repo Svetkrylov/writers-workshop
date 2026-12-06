@@ -49,7 +49,7 @@ pub fn parse(format: &str, bytes: &[u8]) -> Result<BookText> {
     }
     if book.body.len() > MAX_SOURCE_BYTES {
         return Err(input(
-            "Текст книги превышает 8 МБ. Импортируйте её по частям.",
+            "Текст книги превышает 32 МиБ. Импортируйте её по частям.",
         ));
     }
     Ok(book)
@@ -318,7 +318,7 @@ fn epub(bytes: &[u8]) -> Result<BookText> {
             body.push_str(&chapter.body);
             if body.len() > MAX_SOURCE_BYTES {
                 return Err(input(
-                    "Текст книги превышает 8 МБ. Импортируйте её по частям.",
+                    "Текст книги превышает 32 МиБ. Импортируйте её по частям.",
                 ));
             }
         }

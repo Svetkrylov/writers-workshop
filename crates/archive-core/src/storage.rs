@@ -15,7 +15,7 @@ const SELECT_RECORDS: &str = "SELECT id,kind,title,summary,aliases,tags,properti
   FROM (SELECT data,source_id FROM record_facts WHERE record_id=records.id ORDER BY id))
  FROM records";
 const SELECT_RELATIONS: &str = "SELECT id,source_id,target_id,label,directed,start_event_id,end_event_id,end_unknown,evidence_source_id,evidence_paragraph FROM relations";
-pub(crate) const SCHEMA_VERSION: u32 = 9;
+pub(crate) const SCHEMA_VERSION: u32 = 10;
 pub const MAX_RECORD_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
 pub struct CardImage {
@@ -35,7 +35,7 @@ pub struct RecordThumbnail {
     pub image_id: i64,
     pub bytes: Vec<u8>,
 }
-pub(crate) const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -444,7 +444,7 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, title, body, reviewed, false, None)
+        self.store_analysis(project_id, title, body, reviewed, false, None, None)
     }
 
     pub fn append_reviewed_analysis(
@@ -454,7 +454,7 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, title, body, reviewed, true, None)
+        self.store_analysis(project_id, title, body, reviewed, true, None, None)
     }
 
     pub fn append_reviewed_analysis_to_source(
@@ -464,10 +464,10 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, String::new(), body, reviewed, true, Some(source_id))
+        self.store_analysis(project_id, String::new(), body, reviewed, true, Some(source_id), None)
     }
 
-    fn store_analysis(
+    pub(crate) fn store_analysis(
         &self,
         project_id: &str,
         title: String,
@@ -475,11 +475,13 @@ impl Archive {
         reviewed: ReviewedAnalysis,
         append: bool,
         source_id: Option<&str>,
+        draft: Option<(&str, &HashSet<String>)>,
     ) -> Result<AppliedAnalysis> {
         if reviewed.records.is_empty()
             && reviewed.facts.is_empty()
             && reviewed.tags.is_empty()
             && (!append || reviewed.relations.is_empty())
+            && (draft.is_none() || reviewed.references.is_empty())
         {
             return Err(invalid(
                 "Отметьте хотя бы одну карточку, связь, тег или новое сведение.",
@@ -725,10 +727,13 @@ impl Archive {
             write_relation(&tx, relation)?;
             relation_count += 1;
         }
-        if record_count == 0 && relation_count == 0 && fact_count == 0 && tag_count == 0 {
+        if draft.is_none() && record_count == 0 && relation_count == 0 && fact_count == 0 && tag_count == 0 {
             return Err(invalid(
                 "Отмеченные сведения, связи и теги уже есть в проекте.",
             ));
+        }
+        if let Some((id, keys)) = draft {
+            crate::analysis_history::record_save(&tx, id, &source.id, keys, &ids)?;
         }
         tx.commit()?;
         Ok(AppliedAnalysis {
@@ -821,6 +826,9 @@ pub(crate) fn open_at_version(path: &Path, create: bool, target: u32) -> Result<
         }
         if version < 9 && target >= 9 {
             tx.execute_batch(include_str!("../migrations/009_record_gallery.sql"))?;
+        }
+        if version < 10 && target >= 10 {
+            tx.execute_batch(include_str!("../migrations/010_analysis_drafts.sql"))?;
         }
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(invalid("В базе проекта есть повреждённые ссылки."));
@@ -1304,7 +1312,7 @@ fn write_source(tx: &Transaction<'_>, title: String, body: String) -> Result<Sou
         .trim()
         .to_owned();
     if body.is_empty() || body.len() > MAX_SOURCE_BYTES {
-        return Err(invalid("Добавьте текст источника объёмом до 8 МБ."));
+        return Err(invalid("Добавьте текст источника объёмом до 32 МиБ."));
     }
     if let Some(info) = tx
         .query_row(
@@ -1475,7 +1483,7 @@ mod tests {
         let card = archive.world(&project.id)?.records.remove(0);
         {
             let db = archive.connection(&project.id)?;
-            db.execute_batch("DROP TABLE record_gallery;")?;
+            db.execute_batch("DROP TABLE record_gallery; DROP TABLE analysis_drafts;")?;
             db.execute_batch(include_str!("../migrations/008_record_images.sql"))?;
             db.execute(
                 "INSERT INTO record_images(record_id,image,thumbnail) VALUES(?1,?2,?3)",

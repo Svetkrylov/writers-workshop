@@ -135,6 +135,8 @@ export component ComboBox inherits Rectangle {
 }
 
 export component SearchField inherits LineEdit {
+    in property <int> focus-request;
+    changed focus-request => { root.focus(); }
     clear-button: false;
     min-height: root.compact ? Style.compact-control-height : max(32, Style.button-size) * 1px;
     min-width: 108px;

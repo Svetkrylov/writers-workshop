@@ -35,7 +35,7 @@ const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROW_BYTES: i32 = 64 * 1024 * 1024;
 
-const TABLES: [(&str, u32); 13] = [
+const TABLES: [(&str, u32); 14] = [
     ("project", 1),
     ("sources", 1),
     ("custom_record_types", 4),
@@ -49,6 +49,7 @@ const TABLES: [(&str, u32); 13] = [
     ("world_maps", 7),
     ("map_markers", 7),
     ("record_images", 8),
+    ("analysis_drafts", 10),
 ];
 
 #[derive(Serialize, Deserialize)]

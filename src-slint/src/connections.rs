@@ -1,11 +1,18 @@
-use crate::{local_model::JobControl, settings::Result};
+use crate::{
+    analysis_checkpoint::{AnalysisCheckpoint, CheckpointKey},
+    local_model::JobControl,
+    settings::Result,
+};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{io::Read, num::NonZeroU32, time::Duration};
 use url::{Host, Url};
 use writer_archive_core::{
     analysis::{
-        pipeline::{self, AnalysisDraft, AnalysisOptions, AnalysisPreset, AnalysisScope, MAX_FRAGMENT_KIB},
+        pipeline::{
+            self, AnalysisDraft, AnalysisInference, AnalysisOptions, AnalysisPreset,
+            AnalysisScope, InferenceRequest, MAX_FRAGMENT_KIB,
+        },
         AnalysisLanguage, PromptOverrides,
     },
     model::World,
@@ -243,6 +250,7 @@ pub fn map_prompt(
 }
 
 pub struct AnalysisRequest<'a> {
+    pub checkpoint: Option<&'a AnalysisCheckpoint>,
     pub body: &'a str,
     pub prompts: &'a PromptOverrides,
     pub world: Option<&'a World>,
@@ -276,21 +284,37 @@ fn analyze_with_client(
     secret: &str,
     request: AnalysisRequest<'_>,
     control: &JobControl,
-    mut progress: impl FnMut(String),
+    progress: impl FnMut(String),
 ) -> Result<AnalysisDraft> {
     control.checkpoint()?;
     let max_tokens = request.max_tokens.map(NonZeroU32::get).unwrap_or_else(|| {
         if is_loopback(&client.url) {
             LOOPBACK_ANALYSIS_MAX_TOKENS
         } else if request.options.preset == AnalysisPreset::Quick
-            && request.options.fragment_kib.is_some_and(|size| size > MAX_FRAGMENT_KIB)
+            && request
+                .options
+                .fragment_kib
+                .is_some_and(|size| size > MAX_FRAGMENT_KIB)
         {
             LONG_FRAGMENT_ANALYSIS_MAX_TOKENS
         } else {
             REMOTE_ANALYSIS_MAX_TOKENS
         }
     });
-    let draft = pipeline::analyze_scoped(
+    let mut inference = ApiInference {
+        transport: AnalysisTransport {
+            client,
+            model,
+            secret,
+            control,
+            max_tokens,
+            automatic_tokens: request.max_tokens.is_none(),
+        },
+        checkpoint: request.checkpoint,
+        progress,
+        parallel: !is_loopback(&client.url),
+    };
+    let draft = pipeline::analyze_scoped_with_inference(
         request.body,
         request.prompts,
         None,
@@ -298,47 +322,275 @@ fn analyze_with_client(
         request.language,
         request.options,
         request.scope,
-        |stage, prompt, data, schema, index, total| {
-            control.checkpoint().map_err(|error| error.to_string())?;
-            let stage_name = crate::i18n::text(stage.title());
-            progress(format!("Фрагмент {index} из {total} · {stage_name}"));
-            let run = || -> Result<Value> {
-                control.check()?;
-                let system =
-                    format!("{prompt}\n\nReturn a JSON object matching this schema:\n{schema}");
-                let result = client.complete(
-                    model,
-                    secret,
-                    &system,
-                    &serde_json::to_string(data)?,
-                    Some(max_tokens),
-                )?;
-                control.check()?;
-                let content = result.trim();
-                let content = content
-                    .strip_prefix("```json")
-                    .or_else(|| content.strip_prefix("```"))
-                    .and_then(|code| code.strip_suffix("```"))
-                    .unwrap_or(content)
-                    .trim();
-                let value: Value = serde_json::from_str(content)
-                    .map_err(|_| "Модель вернула ответ с недопустимой структурой JSON.")?;
-                if !value.is_object() {
-                    return Err("Модель вернула ответ с недопустимой структурой JSON.".into());
-                }
-                Ok(value)
-            };
-            run().map_err(|error| format!("{stage_name} · фрагмент {index} из {total}. {error}"))
-        },
+        &mut inference,
     )?;
     control.checkpoint()?;
     Ok(draft)
+}
+
+struct AnalysisTransport<'a> {
+    client: &'a ChatClient,
+    model: &'a str,
+    secret: &'a str,
+    control: &'a JobControl,
+    max_tokens: u32,
+    automatic_tokens: bool,
+}
+
+impl AnalysisTransport<'_> {
+    fn send(&self, request: InferenceRequest<'_>) -> Result<Value> {
+        self.control.check()?;
+        let system = format!(
+            "{}\n\nReturn a JSON object matching this schema:\n{}",
+            request.prompt, request.schema
+        );
+        let user = pipeline::request_json(request.input)?;
+        let result = complete_analysis(
+            self.max_tokens,
+            self.automatic_tokens,
+            self.control,
+            |limit| {
+                self.client
+                    .complete(self.model, self.secret, &system, &user, Some(limit))
+            },
+        )?;
+        let content = result.trim();
+        let content = content
+            .strip_prefix("```json")
+            .or_else(|| content.strip_prefix("```"))
+            .and_then(|code| code.strip_suffix("```"))
+            .unwrap_or(content)
+            .trim();
+        let value: Value = serde_json::from_str(content)
+            .map_err(|_| "Модель вернула ответ с недопустимой структурой JSON.")?;
+        if !value.is_object() {
+            return Err("Модель вернула ответ с недопустимой структурой JSON.".into());
+        }
+        Ok(value)
+    }
+
+    fn finish(
+        &self,
+        request: InferenceRequest<'_>,
+        answer: Result<Value>,
+    ) -> std::result::Result<Value, String> {
+        self.control.check().and(answer).map_err(|error| {
+            let stage = crate::i18n::text(request.stage.title());
+            format!(
+                "{stage} · фрагмент {} из {}. {error}",
+                request.index, request.total
+            )
+        })
+    }
+}
+
+struct ApiInference<'a, P> {
+    transport: AnalysisTransport<'a>,
+    checkpoint: Option<&'a AnalysisCheckpoint>,
+    progress: P,
+    parallel: bool,
+}
+
+impl<P: FnMut(String)> ApiInference<'_, P> {
+    fn notify(&mut self, request: InferenceRequest<'_>) {
+        let stage = crate::i18n::text(request.stage.title());
+        (self.progress)(format!(
+            "Фрагмент {} из {} · {stage}",
+            request.index, request.total
+        ));
+    }
+
+    fn save(&self, key: Option<&CheckpointKey>, answer: &Value) {
+        if let Some((checkpoint, key)) = self.checkpoint.zip(key) {
+            checkpoint.save(key, answer);
+        }
+    }
+}
+
+enum PairedFailure {
+    RateLimited(Option<Duration>),
+    Other(String),
+}
+
+impl From<Box<dyn std::error::Error>> for PairedFailure {
+    fn from(error: Box<dyn std::error::Error>) -> Self {
+        match error.downcast_ref::<ApiRateLimit>() {
+            Some(rate) => Self::RateLimited(rate.retry_after),
+            None => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl From<PairedFailure> for Box<dyn std::error::Error> {
+    fn from(error: PairedFailure) -> Self {
+        match error {
+            PairedFailure::RateLimited(retry_after) => ApiRateLimit { retry_after }.into(),
+            PairedFailure::Other(message) => message.into(),
+        }
+    }
+}
+
+impl<P: FnMut(String)> AnalysisInference for ApiInference<'_, P> {
+    fn complete(&mut self, request: InferenceRequest<'_>) -> std::result::Result<Value, String> {
+        self.transport
+            .control
+            .checkpoint()
+            .map_err(|error| error.to_string())?;
+        let checkpoint = self.checkpoint;
+        let mut run = || {
+            self.notify(request);
+            self.transport.send(request)
+        };
+        let answer = match checkpoint {
+            Some(checkpoint) => checkpoint.complete(
+                request.stage,
+                request.prompt,
+                request.input,
+                request.schema,
+                run,
+            ),
+            None => run(),
+        };
+        if answer
+            .as_ref()
+            .is_err_and(|error| error.is::<ApiRateLimit>())
+        {
+            self.parallel = false;
+        }
+        self.transport.finish(request, answer)
+    }
+
+    fn parallel_requests(&self) -> bool {
+        self.parallel
+    }
+
+    fn complete_pair(
+        &mut self,
+        requests: [InferenceRequest<'_>; 2],
+    ) -> [std::result::Result<Value, String>; 2] {
+        if let Err(error) = self.transport.control.checkpoint() {
+            return std::array::from_fn(|_| Err(error.to_string()));
+        }
+        let keys = requests.map(|request| {
+            self.checkpoint.and_then(|_| {
+                CheckpointKey::new(request.stage, request.prompt, request.input, request.schema)
+                    .ok()
+            })
+        });
+        let stored = keys.each_ref().map(|key| {
+            self.checkpoint
+                .zip(key.as_ref())
+                .and_then(|(checkpoint, key)| checkpoint.load(key))
+        });
+        if stored.iter().any(Option::is_some) {
+            let mut results =
+                requests
+                    .into_iter()
+                    .zip(keys)
+                    .zip(stored)
+                    .map(|((request, key), answer)| {
+                        let result = answer.map_or_else(
+                            || {
+                                self.notify(request);
+                                let result = self.transport.send(request);
+                                if let Ok(ref value) = result {
+                                    self.save(key.as_ref(), value);
+                                }
+                                if result
+                                    .as_ref()
+                                    .is_err_and(|error| error.is::<ApiRateLimit>())
+                                {
+                                    self.parallel = false;
+                                }
+                                result
+                            },
+                            Ok,
+                        );
+                        self.transport.finish(request, result)
+                    });
+            return std::array::from_fn(|_| results.next().unwrap());
+        }
+
+        self.notify(requests[0]);
+        let transport = &self.transport;
+        let results = std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for (index, request) in requests.into_iter().enumerate() {
+                let send = send.clone();
+                scope.spawn(move || {
+                    let result = transport.send(request).map_err(PairedFailure::from);
+                    let _ = send.send((index, result));
+                });
+            }
+            drop(send);
+            let mut results = [None, None];
+            for (index, result) in receive {
+                if let Ok(ref answer) = result {
+                    self.save(keys[index].as_ref(), answer);
+                }
+                results[index] = Some(result);
+            }
+            results.map(|result| result.expect("each request worker returns its result"))
+        });
+
+        let successful_peer = results.iter().any(std::result::Result::is_ok);
+        let mut answers = requests.into_iter().zip(results).map(|(request, result)| {
+            if let Err(PairedFailure::RateLimited(delay)) = result {
+                self.parallel = false;
+                if let Some(delay) =
+                    delay.filter(|delay| successful_peer && *delay <= Duration::from_secs(10))
+                {
+                    if wait_for_retry(self.transport.control, delay).is_ok() {
+                        return self.complete(request);
+                    }
+                }
+                return self
+                    .transport
+                    .finish(request, Err(ApiRateLimit { retry_after: delay }.into()));
+            }
+            self.transport.finish(request, result.map_err(Into::into))
+        });
+        std::array::from_fn(|_| answers.next().unwrap())
+    }
+}
+
+fn wait_for_retry(control: &JobControl, delay: Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + delay;
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        control.checkpoint()?;
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    control.checkpoint()
 }
 
 struct ChatClient {
     agent: ureq::Agent,
     url: Url,
 }
+
+#[derive(Debug)]
+struct AnalysisGenerationLimit;
+
+impl std::fmt::Display for AnalysisGenerationLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("API достиг лимита генерации. Увеличьте лимит в настройках внешнего API или сократите текст.")
+    }
+}
+
+impl std::error::Error for AnalysisGenerationLimit {}
+
+#[derive(Debug)]
+struct ApiRateLimit {
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for ApiRateLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("API отклонил запрос из-за ограничения частоты или квоты (HTTP 429).")
+    }
+}
+
+impl std::error::Error for ApiRateLimit {}
 
 impl ChatClient {
     fn new(url: Url) -> Self {
@@ -397,17 +649,31 @@ impl ChatClient {
         let mut response = request
             .send_json(payload)
             .map_err(|_| "Сервер API недоступен или проверка заняла слишком много времени.")?;
+        if response.status().as_u16() == 429 {
+            let retry_after = response.headers().get("Retry-After").map_or(
+                Some(Duration::from_secs(1)),
+                |value| {
+                    value
+                        .to_str()
+                        .ok()?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                        .map(Duration::from_secs)
+                },
+            );
+            return Err(ApiRateLimit { retry_after }.into());
+        }
         if !response.status().is_success() {
             return Err(status_error(Service::Api, response.status().as_u16()));
         }
         let result = api_json(&mut response)?;
         if result["choices"][0]["finish_reason"] == "length" {
             return Err(if analysis_max_tokens.is_some() {
-                "API достиг лимита генерации. Увеличьте лимит в настройках внешнего API или сократите текст."
+                AnalysisGenerationLimit.into()
             } else {
-                "API обрезал ответ по лимиту. Сократите контекст карты."
-            }
-            .into());
+                "API обрезал ответ по лимиту. Сократите контекст карты.".into()
+            });
         }
         result["choices"][0]["message"]["content"]
             .as_str()
@@ -434,6 +700,23 @@ fn status_error(service: Service, status: u16) -> Box<dyn std::error::Error> {
             service.name()
         )
         .into(),
+    }
+}
+
+fn complete_analysis(
+    limit: u32,
+    automatic: bool,
+    control: &JobControl,
+    mut send: impl FnMut(u32) -> Result<String>,
+) -> Result<String> {
+    match send(limit) {
+        Err(error) if automatic && limit < LOOPBACK_ANALYSIS_MAX_TOKENS
+            && error.is::<AnalysisGenerationLimit>() =>
+        {
+            control.checkpoint()?;
+            send((limit * 2).min(LOOPBACK_ANALYSIS_MAX_TOKENS))
+        }
+        result => result,
     }
 }
 
@@ -502,6 +785,7 @@ mod tests {
                 "test-model",
                 "",
                 AnalysisRequest {
+                    checkpoint: None,
                     body: "A short note.",
                     prompts: &prompts,
                     world: None,
@@ -515,6 +799,230 @@ mod tests {
             )?;
         }
         server.join().expect("server checked the analysis request");
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_api_analysis_at_the_failed_stage_after_reopening() -> Result<()> {
+        use crate::analysis_checkpoint::AnalysisCheckpoint;
+
+        const CHAPTERS: usize = 300;
+        const INTERRUPTED_CHAPTER: usize = 151;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let client = ChatClient::new(endpoint(&format!("http://{}/v1", listener.local_addr()?))?);
+        let server = thread::spawn(move || {
+            let reply = |scene, status, content: Option<Value>| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, request) = read_json_request(&mut stream);
+                let input: Value = serde_json::from_str(
+                    request["messages"][1]["content"].as_str().unwrap()
+                ).unwrap();
+                assert_eq!(input["scene"], scene);
+                let body = content.map_or_else(|| "{}".into(), |content| {
+                    json!({"choices":[{"finish_reason":"stop","message":{"content":content.to_string()}}]}).to_string()
+                });
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            for scene in 1..=CHAPTERS {
+                let catalog = if scene == 1 {
+                    json!({"cards":[{
+                        "kind":"character","title":"Iona Reed","aliases":[],
+                        "facts":[{"field":"Role","value":"Archivist","status":"stated","evidence":[
+                            {"source_id":"source","paragraph":2,"quote":"Iona Reed is an archivist."}
+                        ]}]
+                    }]})
+                } else {
+                    json!({"cards":[]})
+                };
+                reply(scene, "200 OK", Some(catalog));
+                if scene == INTERRUPTED_CHAPTER {
+                    reply(scene, "503 Service Unavailable", None);
+                }
+                reply(scene, "200 OK", Some(json!({"events":[],"relations":[]})));
+            }
+        });
+        let root = tempfile::tempdir()?;
+        let body = (1..=CHAPTERS).map(|chapter| {
+            format!("Chapter {chapter}\nIona Reed is an archivist.")
+        }).collect::<Vec<_>>().join("\n");
+        let settings = json!({"model":"test-model"});
+        let prompts = PromptOverrides::default();
+        let scope = AnalysisScope::default();
+        let control = JobControl::default();
+        let run = |checkpoint: &AnalysisCheckpoint| analyze_with_client(
+            &client, "test-model", "",
+            AnalysisRequest {
+                checkpoint: Some(checkpoint), body: &body, prompts: &prompts, world: None,
+                language: AnalysisLanguage::English,
+                options: AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+                scope: &scope, max_tokens: None,
+            },
+            &control, |_| {},
+        );
+        {
+            let checkpoint = AnalysisCheckpoint::open(root.path(), "project", &body, &settings)?;
+            assert!(run(&checkpoint).err().unwrap().to_string().contains("503"));
+        }
+        let checkpoint = AnalysisCheckpoint::open(root.path(), "project", &body, &settings)?;
+        let draft = run(&checkpoint)?;
+        assert_eq!(checkpoint.replayed(), INTERRUPTED_CHAPTER * 2 - 1);
+        assert_eq!(draft.packet.facts.len(), 1);
+        assert_eq!(draft.packet.facts[0].claim.evidence[0].paragraph, 2);
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn retries_truncated_api_output_once_and_honors_the_manual_limit() -> Result<()> {
+        let control = JobControl::default();
+        let mut limits = Vec::new();
+        let response = complete_analysis(3072, true, &control, |limit| {
+            limits.push(limit);
+            if limit == 3072 { Err(AnalysisGenerationLimit.into()) } else { Ok("{}".into()) }
+        })?;
+        assert_eq!(response, "{}");
+        assert_eq!(limits, [3072, 6144]);
+        for (limit, automatic, expected) in [(6144, true, vec![6144, 8192]), (3072, false, vec![3072])] {
+            limits.clear();
+            assert!(complete_analysis(limit, automatic, &control, |limit| {
+                limits.push(limit);
+                Err(AnalysisGenerationLimit.into())
+            }).is_err());
+            assert_eq!(limits, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlaps_remote_review_batches_and_retries_only_the_limited_batch() -> Result<()> {
+        const BODY: &str = "Iona Reed works with Perrin Vale at the archive.";
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let client = ChatClient::new(endpoint(&format!("http://{}/v1", listener.local_addr()?))?);
+        let server = thread::spawn(move || {
+            let accept = || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                loop {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            let (_, request) = read_json_request(&mut stream);
+                            let input: Value = serde_json::from_str(
+                                request["messages"][1]["content"].as_str().unwrap(),
+                            )
+                            .unwrap();
+                            return (stream, input);
+                        }
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("missing API request: {error}"),
+                    }
+                }
+            };
+            let respond = |mut stream: TcpStream, content: Value| {
+                let body = json!({"choices":[{"finish_reason":"stop",
+                    "message":{"content":content.to_string()}}]})
+                .to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            };
+            let proof = json!([{"source_id":"source","paragraph":1,"quote":BODY}]);
+            let cards = ["Iona Reed", "Perrin Vale"].map(|title| {
+                let facts: Vec<_> = (1..=3)
+                    .map(|id| {
+                        json!({
+                            "field":format!("Detail {id}"),"value":"Works at the archive",
+                            "status":"stated","evidence":proof
+                        })
+                    })
+                    .collect();
+                json!({"kind":"character","title":title,"aliases":[],"facts":facts})
+            });
+            let (catalog, input) = accept();
+            assert!(input.get("cards").is_none());
+            respond(catalog, json!({"cards":cards}));
+            let (chronology, input) = accept();
+            assert_eq!(input["cards"].as_array().unwrap().len(), 2);
+            respond(chronology, json!({"events":[],"relations":[]}));
+
+            let decisions = |input: &Value| {
+                let decisions: Vec<_> = input["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|candidate| {
+                        json!({
+                            "key":candidate["key"],"decision":"accept","evidence":proof
+                        })
+                    })
+                    .collect();
+                json!({"decisions":decisions})
+            };
+            let (a, a_input) = accept();
+            let (b, b_input) = accept();
+            let ((mut first, first_input), (second, second_input)) =
+                if a_input["candidates"][0]["key"] == "fact-1" {
+                    ((a, a_input), (b, b_input))
+                } else {
+                    ((b, b_input), (a, a_input))
+                };
+            assert_eq!(first_input["candidates"][0]["key"], "fact-1");
+            assert_eq!(second_input["candidates"][0]["key"], "fact-5");
+            respond(second, decisions(&second_input));
+            write!(first, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            let (retry, retry_input) = accept();
+            assert_eq!(retry_input, first_input);
+            respond(retry, decisions(&retry_input));
+        });
+        let root = tempfile::tempdir()?;
+        let settings = json!({"model":"test-model"});
+        let checkpoint = AnalysisCheckpoint::open(root.path(), "project", BODY, &settings)?;
+        let control = JobControl::default();
+        let mut transport = ApiInference {
+            transport: AnalysisTransport {
+                client: &client,
+                model: "test-model",
+                secret: "",
+                control: &control,
+                max_tokens: 3072,
+                automatic_tokens: true,
+            },
+            checkpoint: Some(&checkpoint),
+            progress: |_| {},
+            parallel: true,
+        };
+        let run = |api: &mut ApiInference<'_, _>| {
+            pipeline::analyze_scoped_with_inference(
+                BODY,
+                &PromptOverrides::default(),
+                None,
+                None,
+                AnalysisLanguage::English,
+                AnalysisOptions {
+                    preset: AnalysisPreset::Detailed,
+                    fragment_kib: None,
+                },
+                &AnalysisScope::default(),
+                api,
+            )
+        };
+        let draft = run(&mut transport)?;
+        server.join().unwrap();
+        assert!(!transport.parallel_requests());
+        assert_eq!(draft.packet.facts.len(), 6);
+        assert_eq!(draft.review.len(), 8);
+        assert!(draft
+            .review
+            .values()
+            .all(|note| note.starts_with("Модель подтвердила")));
+        assert!(draft.notes.is_empty());
+        let replayed = run(&mut transport)?;
+        assert_eq!(checkpoint.replayed(), 4);
+        assert_eq!(json!(replayed.packet), json!(draft.packet));
+        assert_eq!(replayed.review, draft.review);
         Ok(())
     }
 
@@ -621,6 +1129,7 @@ mod tests {
                 "qwen3.8-flash",
                 &secret,
                 AnalysisRequest {
+                    checkpoint: None,
                     body,
                     prompts: &prompts,
                     world: None,
@@ -691,6 +1200,7 @@ mod tests {
                             "qwen3.8-flash",
                             secret,
                             AnalysisRequest {
+                                checkpoint: None,
                                 body: BODY,
                                 prompts,
                                 world: None,

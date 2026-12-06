@@ -1,5 +1,5 @@
 use super::{
-    project_context::{clip, ProjectCard, ProjectContext},
+    project_context::{clip, mentions_name, ProjectCard, ProjectContext},
     quality,
     scenes::{self, Passage, ScenePart},
     AnalysisLanguage, Claim, ClaimStatus, Excerpt, PromptOverrides, PromptStage, RelativeEvidence,
@@ -56,6 +56,24 @@ pub struct AnalysisOptions {
 pub struct AnalysisScope {
     pub paragraphs: Vec<RangeInclusive<u32>>,
     pub previous_source: Option<String>,
+}
+
+pub fn request_json(input: &Value) -> serde_json::Result<String> {
+    use serde::ser::SerializeMap;
+
+    let Some(fields) = input.as_object().filter(|fields| fields.contains_key("candidates")) else {
+        return serde_json::to_string(input);
+    };
+    // Review batches share the fragment. Put the varying suffix last so prefix caches can reuse it.
+    let mut buffer = Vec::new();
+    let mut serializer = serde_json::Serializer::new(&mut buffer);
+    let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
+    for (key, value) in fields.iter().filter(|(key, _)| key.as_str() != "candidates") {
+        map.serialize_entry(key, value)?;
+    }
+    map.serialize_entry("candidates", &fields["candidates"])?;
+    map.end()?;
+    Ok(String::from_utf8(buffer).expect("serde_json produces valid UTF-8"))
 }
 
 fn fragment_budget(context: u32) -> usize {
@@ -168,6 +186,7 @@ struct RelationRevision {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FactRevision {
+    subject_key: Option<String>,
     value: String,
     status: ClaimStatus,
     attributed_to: Option<String>,
@@ -176,15 +195,73 @@ struct FactRevision {
 
 enum Revision {
     Relation(usize, ReviewedRelation),
-    Fact(usize, Claim),
+    Fact {
+        index: usize,
+        claim: Claim,
+        new_subject: Option<(String, Excerpt)>,
+    },
 }
 
 impl Revision {
-    fn apply(self, draft: &mut AnalysisDraft) {
+    fn changes_subject(&self) -> bool {
+        matches!(
+            self,
+            Self::Fact {
+                new_subject: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn apply(
+        self,
+        draft: &mut AnalysisDraft,
+        project_cards: &[&ProjectCard<'_>],
+        facts_by_owner: &mut HashMap<String, Vec<usize>>,
+    ) -> Result<(), &'static str> {
         match self {
             Self::Relation(index, relation) => draft.packet.relations[index] = relation,
-            Self::Fact(index, claim) => draft.packet.facts[index].claim = claim,
+            Self::Fact {
+                index,
+                claim,
+                new_subject,
+            } => {
+                if let Some((new_key, proof)) = new_subject {
+                    if draft.rejected.contains(&new_key) {
+                        return Err("Карточка нового владельца отклонена при перепроверке.");
+                    }
+                    if facts_by_owner.get(&new_key).is_some_and(|indices| {
+                        indices.iter().any(|&i| {
+                            let fact = &draft.packet.facts[i];
+                            !draft.rejected.contains(&fact.key)
+                                && same_claim(&fact.claim, &claim)
+                                && fact.claim.evidence.iter().any(|existing| {
+                                    claim
+                                        .evidence
+                                        .iter()
+                                        .any(|quote| existing.paragraph == quote.paragraph)
+                                })
+                        })
+                    }) {
+                        return Err("У правильного владельца уже есть это сведение в черновике.");
+                    }
+                    if let Some(card) = project_cards.iter().find(|card| card.key == new_key) {
+                        register_reference(draft, card, &proof);
+                    }
+                    let fact = &mut draft.packet.facts[index];
+                    if let Some(previous) = facts_by_owner.get_mut(&fact.record_key) {
+                        previous.retain(|&i| i != index);
+                    }
+                    facts_by_owner
+                        .entry(new_key.clone())
+                        .or_default()
+                        .push(index);
+                    fact.record_key = new_key;
+                }
+                draft.packet.facts[index].claim = claim;
+            }
         }
+        Ok(())
     }
 
     fn proposed(
@@ -192,12 +269,13 @@ impl Revision {
         decision: &Value,
         passages: &[Passage<'_>],
         draft: &AnalysisDraft,
+        review_subjects: &BTreeMap<String, ReviewSubject>,
     ) -> Option<(Self, Value)> {
         let key = candidate["key"].as_str()?;
-        let proof = quotes(decision, passages).next()?;
         let mut revised = candidate.clone();
-        revised["evidence"] = json!(review_evidence(std::slice::from_ref(&proof), passages));
         if candidate["kind"] == "relation" {
+            let proof = quotes(decision, passages).next()?;
+            revised["evidence"] = json!(review_evidence(std::slice::from_ref(&proof), passages));
             let revision: RelationRevision =
                 serde_json::from_value(decision["relation_revision"].clone()).ok()?;
             let index = proposal_index(key, "link-")?;
@@ -224,10 +302,22 @@ impl Revision {
         if candidate["kind"] != "fact" {
             return None;
         }
-        let revision: FactRevision =
-            serde_json::from_value(decision["fact_revision"].clone()).ok()?;
         let index = proposal_index(key, "fact-")?;
-        let previous = &draft.packet.facts.get(index)?.claim;
+        let previous = draft.packet.facts.get(index)?;
+        let mut evidence: Vec<_> = quotes(decision, passages).take(2).collect();
+        if evidence.is_empty() {
+            return None;
+        }
+        let revision: FactRevision = if decision["fact_revision"].is_null() {
+            text_subject_revision(
+                previous,
+                decision["correction"].as_str()?,
+                &evidence,
+                review_subjects,
+            )?
+        } else {
+            serde_json::from_value(decision["fact_revision"].clone()).ok()?
+        };
         if !fits(&revision.value, 1200)
             || revision
                 .attributed_to
@@ -238,23 +328,122 @@ impl Revision {
         {
             return None;
         }
+        let mut new_subject = None;
+        if let Some(subject_key) = revision
+            .subject_key
+            .filter(|key| *key != previous.record_key)
+        {
+            let subject = review_subjects.get(subject_key.as_str())?;
+            let proof = evidence
+                .iter()
+                .find(|quote| subject.mentioned_in(&quote.quote))?
+                .clone();
+            if !digit_runs(&revision.value).all(|number| {
+                evidence
+                    .iter()
+                    .any(|quote| digit_runs(&quote.quote).any(|literal| literal == number))
+            }) {
+                return None;
+            }
+            revised["subject_key"] = json!(subject_key);
+            revised["subject"] = json!(subject.title);
+            revised.as_object_mut()?.remove("earlier_values");
+            new_subject = Some((subject_key, proof));
+        } else if decision["wrong_subject"] == true {
+            return None;
+        } else {
+            evidence.truncate(1);
+        }
         let claim = Claim {
-            field: previous.field.clone(),
+            field: previous.claim.field.clone(),
             value: revision.value.trim().into(),
             status: revision.status,
             attributed_to: revision.attributed_to,
             time: revision.time,
-            evidence: vec![proof],
+            evidence,
         };
-        if previous == &claim {
+        if previous.claim == claim && new_subject.is_none() {
             return None;
         }
+        revised["evidence"] = json!(review_evidence(&claim.evidence, passages));
         revised["value"] = json!(claim.value);
         revised["status"] = json!(claim.status);
         revised["attributed_to"] = json!(claim.attributed_to);
         revised["time"] = json!(claim.time);
-        Some((Self::Fact(index, claim), revised))
+        Some((
+            Self::Fact {
+                index,
+                claim,
+                new_subject,
+            },
+            revised,
+        ))
     }
+}
+
+#[derive(Serialize)]
+struct ReviewSubject {
+    title: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    aliases: Vec<String>,
+}
+
+impl ReviewSubject {
+    fn mentioned_in(&self, text: &str) -> bool {
+        std::iter::once(self.title.as_str())
+            .chain(self.aliases.iter().map(String::as_str))
+            .any(|name| mentions_name(text, name))
+    }
+}
+
+fn digit_runs(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|digits| !digits.is_empty())
+}
+
+fn text_subject_revision(
+    original: &ReviewedFact,
+    correction: &str,
+    evidence: &[Excerpt],
+    subjects: &BTreeMap<String, ReviewSubject>,
+) -> Option<FactRevision> {
+    let claim = &original.claim;
+    if !fits(correction, 320)
+        || !contains_name(correction, &claim.value)
+        || !evidence
+            .iter()
+            .any(|quote| contains_name(&quote.quote, &claim.value))
+    {
+        return None;
+    }
+    let mut matching = subjects.iter().filter(|(_, subject)| {
+        subject.mentioned_in(correction)
+            && evidence
+                .iter()
+                .any(|quote| subject.mentioned_in(&quote.quote))
+    });
+    let (key, _) = matching.next().filter(|_| matching.next().is_none())?;
+    if key == &original.record_key {
+        return None;
+    }
+    Some(FactRevision {
+        subject_key: Some(key.clone()),
+        value: claim.value.clone(),
+        status: claim.status,
+        attributed_to: claim.attributed_to.clone(),
+        time: claim.time.clone(),
+    })
+}
+
+fn wrong_subject(candidate: &Value, decision: Option<&Value>) -> bool {
+    candidate["kind"] == "fact"
+        && decision.is_some_and(|entry| {
+            entry["wrong_subject"] == true
+                || entry["fact_revision"]["subject_key"]
+                    .as_str()
+                    .is_some_and(|key| candidate["subject_key"].as_str() != Some(key))
+        })
 }
 
 fn proposal_index(key: &str, prefix: &str) -> Option<usize> {
@@ -264,6 +453,7 @@ fn proposal_index(key: &str, prefix: &str) -> Option<usize> {
         .checked_sub(1)
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AnalysisDraft {
     pub packet: ReviewedAnalysis,
     pub notes: Vec<String>,
@@ -271,6 +461,7 @@ pub struct AnalysisDraft {
     pub identity_choices: BTreeMap<String, Vec<ReviewedReference>>,
     pub rejected: HashSet<String>,
     used_titles: HashSet<(String, String)>,
+    reference_positions: HashMap<String, usize>,
 }
 
 impl AnalysisDraft {
@@ -288,6 +479,7 @@ impl AnalysisDraft {
             identity_choices: BTreeMap::new(),
             rejected: HashSet::new(),
             used_titles: HashSet::new(),
+            reference_positions: HashMap::new(),
         }
     }
 
@@ -299,14 +491,14 @@ impl AnalysisDraft {
         format!("choice-{record_key}-{}", index + 1)
     }
 
+    fn reference(&self, key: &str) -> Option<&ReviewedReference> {
+        self.reference_positions.get(key).map(|&index| &self.packet.references[index])
+    }
+
     /// Resolve cards added since analysis started, without changing their draft keys.
     pub fn match_project(&mut self, world: &World) {
         let context = ProjectContext::new(world);
-        self.used_titles = world
-            .records
-            .iter()
-            .map(|record| (record.kind.as_str().into(), catalog_key(&record.title)))
-            .collect();
+        self.refresh_titles(world);
         let choices: Vec<_> = self
             .packet
             .records
@@ -333,6 +525,44 @@ impl AnalysisDraft {
         }
     }
 
+    pub fn refresh_titles(&mut self, world: &World) {
+        self.used_titles = world.records.iter()
+            .map(|record| (record.kind.as_str().into(), catalog_key(&record.title)))
+            .collect();
+    }
+
+    pub fn ready_keys(&self, mut keys: HashSet<String>, resolved: &[ReviewedReference]) -> HashSet<String> {
+        let mut available: HashSet<_> = resolved.iter().map(|reference| reference.key.as_str())
+            .chain(self.packet.references.iter().filter(|reference| keys.contains(&reference.key)).map(|reference| reference.key.as_str()))
+            .chain(self.identity_choices.iter().filter(|(key, options)| (0..options.len())
+                .any(|index| keys.contains(&Self::choice_key(key, index))))
+                .map(|(key, _)| key.as_str())).collect();
+        loop {
+            let count = available.len();
+            for record in &self.packet.records {
+                if keys.contains(&record.key) && record.relative.as_ref()
+                    .is_none_or(|anchor| available.contains(anchor.key.as_str())) {
+                    available.insert(record.key.as_str());
+                }
+            }
+            if count == available.len() { break; }
+        }
+        for record in &self.packet.records {
+            if !available.contains(record.key.as_str()) { keys.remove(&record.key); }
+        }
+        for (key, subject) in self.packet.facts.iter().map(|item| (&item.key, &item.record_key))
+            .chain(self.packet.tags.iter().map(|item| (&item.key, &item.record_key))) {
+            if !available.contains(subject.as_str()) { keys.remove(key); }
+        }
+        for (index, edge) in self.packet.relations.iter().enumerate() {
+            if [&edge.from, &edge.to].into_iter().chain(edge.start.iter()).chain(edge.end.iter())
+                .any(|key| !available.contains(key.as_str())) {
+                keys.remove(&Self::relation_key(index));
+            }
+        }
+        keys
+    }
+
     fn offer_choices(&mut self, key: &str, evidence: &Excerpt, matches: &[&ProjectCard<'_>]) {
         if matches.is_empty() {
             return;
@@ -349,6 +579,14 @@ impl AnalysisDraft {
     }
 
     pub fn selected(&self, keys: &HashSet<String>) -> Result<ReviewedAnalysis, String> {
+        self.selected_with_resolved(keys, &[])
+    }
+
+    pub fn selected_with_resolved(
+        &self,
+        keys: &HashSet<String>,
+        resolved: &[ReviewedReference],
+    ) -> Result<ReviewedAnalysis, String> {
         if keys.iter().any(|key| self.rejected.contains(key)) {
             return Err("Одно из отмеченных предложений отклонено при перепроверке.".into());
         }
@@ -389,6 +627,18 @@ impl AnalysisDraft {
                 references.push(reference.clone());
             }
         }
+        let needed: HashSet<_> = facts.iter().map(|fact| fact.record_key.as_str())
+            .chain(tags.iter().map(|tag| tag.record_key.as_str()))
+            .chain(self.packet.records.iter().filter(|record| keys.contains(&record.key))
+                .filter_map(|record| record.relative.as_ref().map(|relative| relative.key.as_str())))
+            .chain(self.packet.relations.iter().enumerate()
+                .filter(|(index, _)| keys.contains(&Self::relation_key(*index)))
+                .flat_map(|(_, edge)| [Some(&edge.from), Some(&edge.to), edge.start.as_ref(), edge.end.as_ref()]
+                    .into_iter().flatten().map(String::as_str)))
+            .collect();
+        let mut selected_references: HashSet<_> = references.iter().map(|entry| entry.key.clone()).collect();
+        references.extend(resolved.iter().filter(|entry| needed.contains(entry.key.as_str())
+            && selected_references.insert(entry.key.clone())).cloned());
         let mut available: HashSet<_> = references.iter().map(|entry| entry.key.as_str()).collect();
         let mut pending: Vec<_> = self
             .packet
@@ -524,8 +774,119 @@ pub fn analyze_scoped(
     scope: &AnalysisScope,
     mut infer: impl FnMut(PromptStage, &str, &Value, &Value, usize, usize) -> Result<Value, String>,
 ) -> Result<AnalysisDraft, String> {
+    let mut single = |request: InferenceRequest<'_>| {
+        infer(
+            request.stage,
+            request.prompt,
+            request.input,
+            request.schema,
+            request.index,
+            request.total,
+        )
+    };
+    analyze_scoped_with_inference(
+        body,
+        prompts,
+        local_context,
+        world,
+        language,
+        options,
+        scope,
+        &mut single,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub struct InferenceRequest<'a> {
+    pub stage: PromptStage,
+    pub prompt: &'a str,
+    pub input: &'a Value,
+    pub schema: &'a Value,
+    pub index: usize,
+    pub total: usize,
+}
+
+pub trait AnalysisInference {
+    fn complete(&mut self, request: InferenceRequest<'_>) -> Result<Value, String>;
+
+    fn parallel_requests(&self) -> bool {
+        false
+    }
+
+    fn complete_pair(&mut self, requests: [InferenceRequest<'_>; 2]) -> [Result<Value, String>; 2] {
+        requests.map(|request| self.complete(request))
+    }
+}
+
+impl<F> AnalysisInference for F
+where
+    F: FnMut(InferenceRequest<'_>) -> Result<Value, String>,
+{
+    fn complete(&mut self, request: InferenceRequest<'_>) -> Result<Value, String> {
+        self(request)
+    }
+}
+
+struct StageTemplates(BTreeMap<PromptStage, (String, Value)>);
+
+impl StageTemplates {
+    fn new(prompts: &PromptOverrides, revisiting: bool) -> Self {
+        Self(PromptStage::ALL.into_iter().map(|stage| {
+            let mut instruction = format!("{}\n\n{LANGUAGE_RULE}", prompts.system_prompt(stage));
+            let checks: &[&str] = match stage {
+                    PromptStage::Catalog => &[
+                        PLACE_RULE, quality::IDENTITY, quality::TAGS, quality::REPORTS, quality::SYSTEM_RECORDS,
+                    ],
+                    PromptStage::Chronology => &[
+                        EVENT_KEY_RULE, quality::RELATIONS, quality::TAGS, quality::REPORTS, quality::SYSTEM_RECORDS,
+                    ],
+                PromptStage::Review => &[quality::REVIEW],
+            };
+            for rule in checks {
+                instruction.push('\n');
+                instruction.push_str(rule);
+            }
+            if revisiting {
+                instruction.push('\n');
+                instruction.push_str(match stage {
+                    PromptStage::Review => "Check proposed refinements against the exact target paragraphs. Saved claims are prior readings; verify any agreement or conflict against the source.",
+                    _ => REANALYSIS_RULE,
+                });
+            }
+            (stage, (instruction, schema(stage)))
+        }).collect())
+    }
+
+    fn request<'a>(
+        &'a self,
+        stage: PromptStage,
+        input: &'a Value,
+        (index, total): (usize, usize),
+    ) -> InferenceRequest<'a> {
+        let (prompt, schema) = &self.0[&stage];
+        InferenceRequest {
+            stage,
+            prompt,
+            input,
+            schema,
+            index,
+            total,
+        }
+    }
+}
+
+pub fn analyze_scoped_with_inference(
+    body: &str,
+    prompts: &PromptOverrides,
+    local_context: Option<u32>,
+    world: Option<&World>,
+    language: AnalysisLanguage,
+    options: AnalysisOptions,
+    scope: &AnalysisScope,
+    infer: &mut impl AnalysisInference,
+) -> Result<AnalysisDraft, String> {
     if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
-        return Err("Введите текст объёмом от одного абзаца до 8 МиБ.".into());
+        return Err("Введите текст объёмом от одного абзаца до 32 МиБ.".into());
     }
     let budget = options.fragment_kib.map_or_else(
         || fragment_budget(local_context.unwrap_or(8192)),
@@ -548,20 +909,36 @@ pub fn analyze_scoped(
     let chapter_headings = scenes::chapter_headings(body);
     let project = world.map(ProjectContext::new);
     let compact = local_context.is_some_and(|context| context < 8192);
+    let templates = StageTemplates::new(prompts, revisiting);
     let mut draft = AnalysisDraft::new();
     let mut names = HashMap::<(String, String, Option<u32>), usize>::new();
+    let mut facts_by_owner = HashMap::<String, Vec<usize>>::new();
     let mut links = HashSet::new();
     let mut discarded = 0;
-    for (index, part) in chunks.iter().enumerate() {
+    // Catalog extraction uses the source fragment and the saved project snapshot.
+    // Chronology also sees the entries produced by earlier fragments.
+    let prepare = |part: &ScenePart<'_>| {
         let passages = &part.passages;
         let mut targets = passages.iter().filter(|line| line.mode == "target");
-        let anchor = scope.previous_source.as_deref().zip(targets.next().map(|first| {
-            first.paragraph..=targets.next_back().map_or(first.paragraph, |last| last.paragraph)
-        }));
+        let anchor = scope
+            .previous_source
+            .as_deref()
+            .zip(targets.next().map(|first| {
+                first.paragraph
+                    ..=targets
+                        .next_back()
+                        .map_or(first.paragraph, |last| last.paragraph)
+            }));
         let project_cards = project.as_ref().map_or_else(Vec::new, |project| {
             project.select(
                 passages.iter().map(|line| line.text),
-                if compact { 3 } else if revisiting { 10 } else { 6 },
+                if compact {
+                    3
+                } else if revisiting {
+                    10
+                } else {
+                    6
+                },
                 anchor,
             )
         });
@@ -590,37 +967,25 @@ pub fn analyze_scoped(
                 base["project_relations"] = relations;
             }
         }
-        let mut run = |stage, input: &Value| {
-            let mut instruction = format!("{}\n\n{LANGUAGE_RULE}", prompts.system_prompt(stage));
-            let checks: &[&str] = match stage {
-                PromptStage::Catalog => &[PLACE_RULE, quality::IDENTITY, quality::TAGS],
-                PromptStage::Chronology => &[EVENT_KEY_RULE, quality::RELATIONS, quality::TAGS],
-                PromptStage::Review => &[quality::REVIEW],
-            };
-            for rule in checks {
-                instruction.push('\n');
-                instruction.push_str(rule);
+        (base, project_cards)
+    };
+    let mut prefetched = None;
+    for (index, part) in chunks.iter().enumerate() {
+        let passages = &part.passages;
+        let fragment = (index + 1, chunks.len());
+        let ((base, project_cards), catalog) = match prefetched.take() {
+            Some((prepared, catalog)) => (prepared, catalog),
+            None => {
+                let prepared = prepare(part);
+                let catalog =
+                    infer.complete(templates.request(PromptStage::Catalog, &prepared.0, fragment));
+                (prepared, catalog)
             }
-            if revisiting {
-                instruction.push('\n');
-                instruction.push_str(match stage {
-                    PromptStage::Review => "Check proposed refinements against the exact target paragraphs. Saved claims are prior readings; verify any agreement or conflict against the source.",
-                    _ => REANALYSIS_RULE,
-                });
-            }
-            infer(
-                stage,
-                &instruction,
-                input,
-                &schema(stage),
-                index + 1,
-                chunks.len(),
-            )
         };
-        let catalog = run(PromptStage::Catalog, &base)?;
+        let catalog = catalog?;
         push_notes(&mut draft.notes, &catalog, passages);
         let mut cards = Vec::<String>::new();
-        let mut current_facts = Vec::new();
+        let fact_start = draft.packet.facts.len();
         let tag_start = draft.packet.tags.len();
         for raw in array(&catalog, "cards")? {
             let Ok(card) = serde_json::from_value::<Card>(raw.clone()) else {
@@ -721,18 +1086,15 @@ pub fn analyze_scoped(
                 }
                 key
             };
+            let owner_facts = facts_by_owner.entry(key.clone()).or_default();
             for claim in claims {
-                if revisiting && already_known_claim(&draft, &project_cards, &key, &claim) {
+                if revisiting && already_known_claim(&draft, owner_facts, &project_cards, &key, &claim) {
                     continue;
                 }
-                if !draft
-                    .packet
-                    .facts
-                    .iter()
-                    .any(|fact| fact.record_key == key && fact.claim == claim)
+                if !owner_facts.iter().any(|&index| draft.packet.facts[index].claim == claim)
                 {
+                    owner_facts.push(draft.packet.facts.len());
                     let fact_key = format!("fact-{}", draft.packet.facts.len() + 1);
-                    current_facts.push(fact_key.clone());
                     draft.packet.facts.push(ReviewedFact {
                         key: fact_key,
                         record_key: key.clone(),
@@ -743,18 +1105,31 @@ pub fn analyze_scoped(
             add_tags(&mut draft.packet.tags, &key, card.tags, passages, world);
             cards.push(key);
         }
-        let references: Vec<_> = draft
+        let mut current = HashSet::new();
+        let current_records = cards
+            .iter()
+            .filter_map(|key| proposal_index(key, "card-"))
+            .filter(|&index| current.insert(index))
+            .map(|index| &draft.packet.records[index])
+            .collect::<Vec<_>>();
+        let searchable = std::cell::OnceCell::new();
+        let prior_records = draft
             .packet
             .records
             .iter()
+            .enumerate()
             .rev()
-            .filter(|entry| {
-                cards.contains(&entry.key)
-                    || entry.kind == Kind::Event
-                    || passages
-                        .iter()
-                        .any(|line| catalog_key(line.text).contains(&catalog_key(&entry.title)))
+            .filter(|(index, entry)| {
+                !current.contains(index)
+                    && (entry.kind == Kind::Event || {
+                        let name = catalog_key(&entry.title);
+                        searchable.get_or_init(|| passages.iter().map(|line| catalog_key(line.text)).collect::<Vec<_>>())
+                            .iter().any(|line| line.contains(&name))
+                    })
             })
+            .map(|(_, entry)| entry);
+        let references: Vec<_> = current_records.into_iter()
+            .chain(prior_records)
             .take(20)
             .map(|entry| json!({"key":entry.key,"title":entry.title,"kind":entry.kind}))
             .chain(project_cards.iter().filter(|entry| {
@@ -769,7 +1144,20 @@ pub fn analyze_scoped(
             .collect();
         let mut stage_input = base.clone();
         stage_input["cards"] = json!(references);
-        let mut timeline = run(PromptStage::Chronology, &stage_input)?;
+        let chronology = templates.request(PromptStage::Chronology, &stage_input, fragment);
+        let next_part = (review_batch == usize::MAX && infer.parallel_requests())
+            .then(|| chunks.get(index + 1))
+            .flatten();
+        let mut timeline = if let Some(next_part) = next_part {
+            let prepared = prepare(next_part);
+            let next_catalog =
+                templates.request(PromptStage::Catalog, &prepared.0, (index + 2, chunks.len()));
+            let [timeline, catalog] = infer.complete_pair([chronology, next_catalog]);
+            prefetched = Some((prepared, catalog));
+            timeline?
+        } else {
+            infer.complete(chronology)?
+        };
         if let Some((tail, end)) = (revisiting || options.preset != AnalysisPreset::Quick)
             .then(|| uncovered_tail(part, &timeline))
             .flatten()
@@ -791,7 +1179,7 @@ pub fn analyze_scoped(
                     paragraph["mode"] = json!("context");
                 }
             }
-            match run(PromptStage::Chronology, &followup) {
+            match infer.complete(templates.request(PromptStage::Chronology, &followup, fragment)) {
                 Ok(recovery) => recover_outcome(&mut timeline, &recovery, passages, tail..=end),
                 Err(error) => draft.notes.push(format!(
                     "Проверка итога сцены {} завершилась ошибкой. {error}",
@@ -822,9 +1210,7 @@ pub fn analyze_scoped(
                 .filter_map(|quote| quote.checked(passages))
                 .collect();
             if evidence.is_empty()
-                || !fits(&event.title, 120)
-                || !fits(&event.summary, 1200)
-                || event.key.trim().is_empty()
+                || !event_outline(&event.key, &event.title, &event.summary)
                 || known.contains_key(&event.key)
             {
                 discarded += 1;
@@ -876,6 +1262,7 @@ pub fn analyze_scoped(
             }) {
                 register_reference(&mut draft, prior, &proof);
                 let key = prior.key.clone();
+                let owner_facts = facts_by_owner.entry(key.clone()).or_default();
                 if let Some(value) = event.clarification.filter(|value| fits(value, 1200)) {
                     let claim = Claim {
                         field: "Уточнение события".into(),
@@ -886,10 +1273,10 @@ pub fn analyze_scoped(
                         evidence: entry.evidence,
                     };
                     if (claim.status != ClaimStatus::Attributed || claim.attributed_to.is_some())
-                        && !already_known_claim(&draft, &project_cards, &key, &claim)
+                        && !already_known_claim(&draft, owner_facts, &project_cards, &key, &claim)
                     {
+                        owner_facts.push(draft.packet.facts.len());
                         let fact_key = format!("fact-{}", draft.packet.facts.len() + 1);
-                        current_facts.push(fact_key.clone());
                         draft.packet.facts.push(ReviewedFact { key: fact_key, record_key: key.clone(), claim });
                     }
                 }
@@ -926,11 +1313,8 @@ pub fn analyze_scoped(
                 known.get(&relative).filter(|(anchor, _)| anchor != &key)
             {
                 if !cycle(&draft.packet.records, &key, anchor) {
-                    if let Some(event) = draft
-                        .packet
-                        .records
-                        .iter_mut()
-                        .find(|entry| entry.key == key)
+                    if let Some(event) = proposal_index(&key, "card-")
+                        .and_then(|index| draft.packet.records.get_mut(index))
                     {
                         if event.relative.is_none() {
                             let proof = event.evidence[0].clone();
@@ -950,7 +1334,7 @@ pub fn analyze_scoped(
             }
             draft.notes.push("Одну из относительных дат нужно проверить: опорное событие не определено или образует цикл.".into());
         }
-        let mut new_edges = Vec::new();
+        let first = draft.packet.relations.len();
         let boundary = |key: &str| {
             known
                 .get(key)
@@ -1032,10 +1416,8 @@ pub fn analyze_scoped(
                 end,
                 evidence,
             });
-            new_edges.push(key);
         }
-        let timeline_edges = new_edges.len();
-        let first = draft.packet.relations.len() - timeline_edges;
+        let participation_start = draft.packet.relations.len();
         let mut participation = HashSet::new();
         for (event, proof) in participant_evidence {
             for (person, kind) in event_participants[&event]
@@ -1054,7 +1436,6 @@ pub fn analyze_scoped(
                 if let Some(card) = project_cards.iter().find(|card| card.key == *person) {
                     register_reference(&mut draft, card, &proof);
                 }
-                new_edges.push(AnalysisDraft::relation_key(draft.packet.relations.len()));
                 draft.packet.relations.push(ReviewedRelation {
                     from: person.clone(),
                     to: event.clone(),
@@ -1078,38 +1459,33 @@ pub fn analyze_scoped(
                 });
             }
         }
-        let titles: HashMap<_, _> = draft
-            .packet
-            .records
-            .iter()
-            .map(|r| (r.key.as_str(), r.title.as_str()))
-            .chain(
-                draft
-                    .packet
-                    .references
-                    .iter()
-                    .map(|r| (r.key.as_str(), r.title.as_str())),
-            )
-            .collect();
-        let title = |key: &str| titles.get(key).copied();
-        let candidates: Vec<_> = draft.packet.facts.iter().filter(|fact| current_facts.contains(&fact.key))
+        let title = |key: &str| proposal_index(key, "card-")
+            .and_then(|index| draft.packet.records.get(index))
+            .map(|record| record.title.as_str())
+            .or_else(|| draft.reference(key).map(|record| record.title.as_str()));
+        let mut card_indices: Vec<_> = cards.iter().filter_map(|key| proposal_index(key, "card-")).collect();
+        card_indices.sort_unstable();
+        card_indices.dedup();
+        let candidates: Vec<_> = draft.packet.facts[fact_start..].iter()
             .map(|fact| {
-                let tracked = draft.packet.references.iter().find(|reference| reference.key == fact.record_key)
-                    .and_then(|reference| world.and_then(|world| world.records.iter().find(|record| record.id == reference.record_id)));
+                let tracked = draft.reference(&fact.record_key)
+                    .and_then(|reference| project.as_ref()?.card(&reference.record_id))
+                    .map(|card| card.record);
+                let normalized_field = catalog_key(&fact.claim.field);
                 let known_values: Vec<_> = tracked.into_iter()
                     .flat_map(|record| record.facts.iter().map(|item| &item.claim)
-                        .filter(|claim| catalog_key(&claim.field) == catalog_key(&fact.claim.field) && claim.value != fact.claim.value)
+                        .filter(|claim| catalog_key(&claim.field) == normalized_field && claim.value != fact.claim.value)
                         .map(Claim::description)
                         .chain(record.properties.iter().filter(|(field, value)|
-                            catalog_key(field) == catalog_key(&fact.claim.field) && **value != fact.claim.value)
+                            catalog_key(field) == normalized_field && **value != fact.claim.value)
                             .map(|(field, value)| format!("{field} — {value}"))))
                     .take(3).collect();
-                json!({"key":fact.key,"kind":"fact","subject":title(&fact.record_key),
+                json!({"key":fact.key,"kind":"fact","subject":title(&fact.record_key),"subject_key":fact.record_key,
                     "field":fact.claim.field,"value":fact.claim.value,"status":fact.claim.status,
                     "attributed_to":fact.claim.attributed_to,"time":fact.claim.time,
                     "earlier_values":known_values,"evidence":review_evidence(&fact.claim.evidence, passages)})
             })
-            .chain(draft.packet.records.iter().filter(|entry| cards.contains(&entry.key)).map(|entry| {
+            .chain(card_indices.into_iter().map(|index| &draft.packet.records[index]).map(|entry| {
                 let participants: Vec<_> = event_participants.get(&entry.key).into_iter().flatten()
                     .filter_map(|id| title(known.get(id).map_or(id.as_str(), |(key, _)| key))).collect();
                 json!({"key":entry.key,"title":entry.title,"kind":entry.kind,
@@ -1119,88 +1495,195 @@ pub fn analyze_scoped(
                     "time":entry.time_label,"year":entry.year,"chapter":entry.chapter,
                     "relative":entry.relative.as_ref().map(|anchor| json!({"event":title(&anchor.key),"order":anchor.order}))})
             }))
-            .chain(draft.packet.relations.iter().enumerate().filter_map(|(index, entry)| {
+            .chain(draft.packet.relations[first..].iter().enumerate().map(|(index, entry)| {
+                let index = first + index;
                 let key = AnalysisDraft::relation_key(index);
-                new_edges.contains(&key).then(|| json!({"key":key,"kind":"relation","from":title(&entry.from),
+                json!({"key":key,"kind":"relation","from":title(&entry.from),
                     "to":title(&entry.to),"label":entry.label,"directed":entry.directed,
                     "start":entry.start.as_deref().and_then(title),"end":entry.end.as_deref().and_then(title),
-                    "end_unknown":entry.end_unknown,"participation_candidate":index >= first + timeline_edges,
-                    "evidence":review_evidence(std::slice::from_ref(&entry.evidence), passages)}))
+                    "end_unknown":entry.end_unknown,"participation_candidate":index >= participation_start,
+                    "evidence":review_evidence(std::slice::from_ref(&entry.evidence), passages)})
             }))
             .chain(draft.packet.tags[tag_start..].iter().map(|tag| json!({
                 "key":tag.key,"kind":"tag","subject":title(&tag.record_key),"name":tag.name,
                 "evidence":review_evidence(std::slice::from_ref(&tag.evidence), passages),
             }))).collect();
-        for batch in candidates.chunks(review_batch) {
+        let review_subjects: BTreeMap<_, _> =
+            if review_batch != usize::MAX && draft.packet.facts.len() > fact_start {
+                cards
+                    .iter()
+                    .filter_map(|key| {
+                        let record = draft.packet.records.get(proposal_index(key, "card-")?)?;
+                        (record.kind != Kind::Event).then(|| {
+                            (
+                                key.clone(),
+                                ReviewSubject {
+                                    title: record.title.clone(),
+                                    aliases: record.aliases.clone(),
+                                },
+                            )
+                        })
+                    })
+                    .chain(
+                        project_cards
+                            .iter()
+                            .filter(|card| card.record.kind != Kind::Event)
+                            .map(|card| {
+                                (
+                                    card.key.clone(),
+                                    ReviewSubject {
+                                        title: card.record.title.clone(),
+                                        aliases: card
+                                            .record
+                                            .aliases
+                                            .iter()
+                                            .take(4)
+                                            .map(|name| clip(name, 70))
+                                            .collect(),
+                                    },
+                                )
+                            }),
+                    )
+                    .chain(cards.iter().filter_map(|key| {
+                        let reference = draft.reference(key)?;
+                        let record = project.as_ref()?.card(&reference.record_id)?.record;
+                        (record.kind != Kind::Event).then(|| {
+                            (
+                                key.clone(),
+                                ReviewSubject {
+                                    title: record.title.clone(),
+                                    aliases: record
+                                        .aliases
+                                        .iter()
+                                        .take(4)
+                                        .map(|name| clip(name, 70))
+                                        .collect(),
+                                },
+                            )
+                        })
+                    }))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
+        let mut review_base = base;
+        if !review_subjects.is_empty() {
+            review_base["review_subjects"] = json!(review_subjects);
+        }
+        let mut repairs = Vec::new();
+        let mut batches = candidates.chunks(review_batch);
+        while let Some(batch) = batches.next() {
             if review_batch == usize::MAX {
-                for candidate in batch.iter().filter(|candidate| requires_review(candidate)) {
+                for candidate in batch {
                     if let Some(key) = candidate["key"].as_str() {
-                        draft.rejected.insert(key.into());
+                        if requires_review(candidate) {
+                            draft.rejected.insert(key.into());
+                        }
+                        if let Some(issue) = stated_fact_issue(candidate, passages) {
+                            draft.review.insert(key.into(), issue.into());
+                        }
                     }
                 }
                 continue;
             }
-            let mut input = base.clone();
+            let mut input = review_base.clone();
             input["candidates"] = json!(batch);
-            let output = match run(PromptStage::Review, &input) {
-                Ok(review) => review,
-                Err(error) => {
-                    draft.notes.push(format!(
-                        "Проверка фрагмента {} завершилась ошибкой. {error}",
-                        index + 1
-                    ));
-                    Value::Null
-                }
+            let first = templates.request(PromptStage::Review, &input, fragment);
+            let (result, second) = if let Some(next_batch) =
+                infer.parallel_requests().then(|| batches.next()).flatten()
+            {
+                let mut next_input = review_base.clone();
+                next_input["candidates"] = json!(next_batch);
+                let next = templates.request(PromptStage::Review, &next_input, fragment);
+                let [result, next_result] = infer.complete_pair([first, next]);
+                (result, Some((next_batch, next_result)))
+            } else {
+                (infer.complete(first), None)
             };
-            apply_review(&mut draft.review, batch, &output, passages);
-            if let Some(issues) = output["unresolved"].as_array() {
-                for issue in issues {
-                    if let Some(question) =
-                        issue["question"].as_str().filter(|text| fits(text, 400))
-                    {
-                        if issue["candidate_keys"].as_array().is_some_and(|keys| {
-                            keys.iter()
-                                .any(|key| batch.iter().any(|item| item["key"] == *key))
-                        }) && !draft.notes.iter().any(|note| note == question)
+            for (batch, result) in std::iter::once((batch, result)).chain(second) {
+                let output = match result {
+                    Ok(review) => review,
+                    Err(error) => {
+                        draft.notes.push(format!(
+                            "Проверка фрагмента {} завершилась ошибкой. {error}",
+                            index + 1
+                        ));
+                        Value::Null
+                    }
+                };
+                apply_review(&mut draft.review, batch, &output, passages);
+                if let Some(issues) = output["unresolved"].as_array() {
+                    for issue in issues {
+                        if let Some(question) =
+                            issue["question"].as_str().filter(|text| fits(text, 400))
                         {
-                            draft.notes.push(question.into());
+                            if issue["candidate_keys"].as_array().is_some_and(|keys| {
+                                keys.iter()
+                                    .any(|key| batch.iter().any(|item| item["key"] == *key))
+                            }) && !draft.notes.iter().any(|note| note == question)
+                            {
+                                draft.notes.push(question.into());
+                            }
+                        }
+                    }
+                }
+                for candidate in batch {
+                    let key = candidate["key"].as_str().unwrap_or_default();
+                    let checked = decision_for(&output, key);
+                    let decision = checked.and_then(|entry| entry["decision"].as_str());
+                    if decision == Some("reject")
+                        || wrong_subject(candidate, checked)
+                        || (requires_review(candidate) && !verified(candidate, checked, passages))
+                    {
+                        draft.rejected.insert(key.into());
+                    }
+                    if matches!(decision, Some("needs_review" | "reject")) {
+                        if let Some(revision) = checked.and_then(|decision| {
+                            Revision::proposed(
+                                candidate,
+                                decision,
+                                passages,
+                                &draft,
+                                &review_subjects,
+                            )
+                        }) {
+                            if revision.0.changes_subject() {
+                                draft.rejected.insert(key.into());
+                                draft.review.entry(key.into()).or_default().push_str(
+                                    "\nИсходное сведение отклонено до подтверждения нового владельца.",
+                                );
+                            }
+                            repairs.push(revision);
                         }
                     }
                 }
             }
-            let mut repairs = Vec::new();
-            for candidate in batch {
-                let key = candidate["key"].as_str().unwrap_or_default();
-                let checked = decision_for(&output, key);
-                let decision = checked.and_then(|entry| entry["decision"].as_str());
-                if decision == Some("reject")
-                    || (requires_review(candidate) && !verified(candidate, checked, passages))
+        }
+        if !repairs.is_empty() {
+            review_base["focus"] = json!("check_revisions");
+            let mut repairs = repairs.into_iter();
+            loop {
+                let batch: Vec<_> = repairs.by_ref().take(review_batch).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                review_base["candidates"] =
+                    json!(batch.iter().map(|(_, item)| item).collect::<Vec<_>>());
+                match infer.complete(templates.request(PromptStage::Review, &review_base, fragment))
                 {
-                    draft.rejected.insert(key.into());
-                }
-                if matches!(decision, Some("needs_review" | "reject")) {
-                    if let Some(revision) = checked.and_then(|decision| {
-                        Revision::proposed(candidate, decision, passages, &draft)
-                    }) {
-                        repairs.push(revision);
-                    }
-                }
-            }
-            if !repairs.is_empty() {
-                input["focus"] = json!("check_revisions");
-                input["candidates"] =
-                    json!(repairs.iter().map(|(_, item)| item).collect::<Vec<_>>());
-                match run(PromptStage::Review, &input) {
                     Ok(output) => {
-                        for (revision, candidate) in repairs {
+                        for (revision, candidate) in batch {
                             let key = candidate["key"].as_str().unwrap_or_default();
                             if verified(&candidate, decision_for(&output, key), passages) {
-                                revision.apply(&mut draft);
-                                draft.rejected.remove(key);
-                                draft.review.insert(
-                                    key.into(),
-                                    "Предложение исправлено после повторной сверки цитаты.".into(),
-                                );
+                                let message = if let Err(message) =
+                                    revision.apply(&mut draft, &project_cards, &mut facts_by_owner)
+                                {
+                                    message
+                                } else {
+                                    draft.rejected.remove(key);
+                                    "Предложение исправлено после повторной сверки цитаты."
+                                };
+                                draft.review.insert(key.into(), message.into());
                             }
                         }
                     }
@@ -1214,7 +1697,10 @@ pub fn analyze_scoped(
             if let (Some(key), Some(values)) =
                 (item["key"].as_str(), item["earlier_values"].as_array())
             {
-                if !values.is_empty() {
+                let subject_unchanged = proposal_index(key, "fact-")
+                    .and_then(|index| draft.packet.facts.get(index))
+                    .is_some_and(|fact| item["subject_key"] == fact.record_key);
+                if !values.is_empty() && subject_unchanged {
                     let values = values
                         .iter()
                         .filter_map(Value::as_str)
@@ -1303,19 +1789,36 @@ fn uncovered_tail(part: &ScenePart<'_>, timeline: &Value) -> Option<(u32, u32)> 
         .filter(|line| !scenes::starts_scene(line.text))
         .collect();
     let last = target.last()?;
-    if (!part.continues_scene && target.len() < 3) || last.text.chars().count() < 20 {
+    if !part.continues_scene && target.len() < 3 {
         return None;
     }
     let tail = target[target.len() - (target.len() / 4).clamp(1, 4)].paragraph;
+    let tail_range = tail..=last.paragraph;
     let covered = array(timeline, "events")
         .ok()
         .into_iter()
         .flatten()
-        .any(|event| {
-            quotes(event, &part.passages)
-                .any(|proof| (tail..=last.paragraph).contains(&proof.paragraph))
-        });
+        .any(|event| scene_outcome(event, &part.passages, &tail_range));
     (!covered).then_some((tail, last.paragraph))
+}
+
+fn event_outline(key: &str, title: &str, summary: &str) -> bool {
+    !key.trim().is_empty() && fits(title, 120) && fits(summary, 1200)
+}
+
+fn scene_outcome(event: &Value, passages: &[Passage<'_>], range: &RangeInclusive<u32>) -> bool {
+    let Ok(event) = serde_json::from_value::<Event>(event.clone()) else {
+        return false;
+    };
+    event_outline(&event.key, &event.title, &event.summary)
+        && !matches!(
+            event.status,
+            Some(ClaimStatus::Planned | ClaimStatus::Uncertain)
+        )
+        && event
+            .evidence
+            .into_iter()
+            .any(|quote| range.contains(&quote.paragraph) && quote.checked(passages).is_some())
 }
 
 fn requires_review(candidate: &Value) -> bool {
@@ -1347,7 +1850,7 @@ fn recover_outcome(
         .ok()
         .into_iter()
         .flatten()
-        .filter(|event| quotes(event, passages).any(|proof| outcome.contains(&proof.paragraph)))
+        .filter(|event| scene_outcome(event, passages, &outcome))
         .take(2)
     {
         let Some(key) = event["key"].as_str() else {
@@ -1391,34 +1894,52 @@ fn decision_for<'a>(output: &'a Value, key: &str) -> Option<&'a Value> {
 fn verified(candidate: &Value, decision: Option<&Value>, passages: &[Passage<'_>]) -> bool {
     decision.is_some_and(|entry| {
         entry["decision"] == "accept"
+            && !wrong_subject(candidate, Some(entry))
             && stated_fact_issue(candidate, passages).is_none()
-            && quotes(entry, passages).any(|proof| {
-                quotes(candidate, passages).any(|original| original.paragraph == proof.paragraph)
-            })
+            && (indexed_review_quote(entry, candidate, passages)
+                || quotes(entry, passages).any(|proof| {
+                    quotes(candidate, passages)
+                        .any(|original| original.paragraph == proof.paragraph)
+                }))
     })
+}
+
+fn indexed_review_quote(decision: &Value, candidate: &Value, passages: &[Passage<'_>]) -> bool {
+    let Some(index) = decision["evidence_index"]
+        .as_u64()
+        .and_then(|index| usize::try_from(index).ok())
+        .and_then(|index| index.checked_sub(1))
+    else {
+        return false;
+    };
+    candidate["evidence"]
+        .as_array()
+        .and_then(|quotes| quotes.get(index))
+        .and_then(|quote| serde_json::from_value::<Quote>(quote.clone()).ok())
+        .and_then(|quote| quote.checked(passages))
+        .is_some()
 }
 
 fn stated_fact_issue(item: &Value, passages: &[Passage<'_>]) -> Option<&'static str> {
     if item["kind"] != "fact" || item["status"] != "stated" {
         return None;
     }
-    if quotes(item, passages).any(|excerpt| {
-        excerpt.quote.contains('?')
-            || catalog_key(&excerpt.quote)
-                .split(|character: char| !character.is_alphabetic())
-                .any(|word| {
-                    matches!(
-                        word,
-                        "наверное"
-                            | "вероятно"
-                            | "возможно"
-                            | "probably"
-                            | "perhaps"
-                            | "maybe"
-                    )
-                })
-    }) {
-        return Some("Проверьте степень достоверности. В цитате есть вопрос или предположение");
+    let value_is_tentative = item["value"].as_str().is_some_and(tentative);
+    for excerpt in quotes(item, passages) {
+        if tentative(&excerpt.quote) {
+            return Some("Проверьте степень достоверности. В цитате есть вопрос или предположение");
+        }
+        if !value_is_tentative
+            && passages.iter().any(|line| {
+                line.mode == "target"
+                    && line.paragraph == excerpt.paragraph
+                    && tentative_context(line.text, &excerpt.quote)
+            })
+        {
+            return Some(
+                "Проверьте степень достоверности. Цитата взята из вопроса или предположения",
+            );
+        }
     }
     if item["subject"]
         .as_str()
@@ -1430,6 +1951,38 @@ fn stated_fact_issue(item: &Value, passages: &[Passage<'_>]) -> Option<&'static 
         return Some("Проверьте атрибуцию. Утверждение опирается на слова другого говорящего");
     }
     None
+}
+
+fn tentative(text: &str) -> bool {
+    text.contains('?')
+        || catalog_key(text)
+            .split(|c: char| !c.is_alphabetic())
+            .any(|word| {
+                matches!(
+                    word,
+                    "наверное"
+                        | "вероятно"
+                        | "возможно"
+                        | "предположил"
+                        | "предположила"
+                        | "подозревал"
+                        | "подозревала"
+                        | "probably"
+                        | "perhaps"
+                        | "maybe"
+                        | "suspected"
+                )
+            })
+}
+
+fn tentative_context(text: &str, quote: &str) -> bool {
+    const BOUNDARY: [char; 6] = ['.', '!', '?', '…', ';', '\n'];
+    text.match_indices(quote).any(|(start, _)| {
+        let before = text[..start].rsplit(BOUNDARY).next().unwrap_or_default();
+        let after = &text[start + quote.len()..];
+        let trailing = after.split_inclusive(BOUNDARY).next().unwrap_or_default();
+        tentative(before) || (!quote.ends_with(BOUNDARY) && tentative(trailing))
+    })
 }
 
 fn apply_review(
@@ -1445,6 +1998,7 @@ fn apply_review(
         let decision = decision_for(output, key);
         let status = match decision.and_then(|entry| entry["decision"].as_str()) {
             Some("accept") if verified(item, decision, passages) => "Модель подтвердила",
+            Some("accept") if wrong_subject(item, decision) => "Модель указала, что сведение относится к другой карточке",
             Some("accept") => stated_fact_issue(item, passages)
                 .unwrap_or("В решении модели нет проверяемой цитаты. Нужна проверка автором"),
             Some("reject") => "Модель предлагает отклонить",
@@ -1488,12 +2042,10 @@ fn fits(value: &str, limit: usize) -> bool {
 }
 
 fn register_reference(draft: &mut AnalysisDraft, entry: &ProjectCard<'_>, proof: &Excerpt) {
-    if draft
-        .packet
-        .references
-        .iter()
-        .all(|reference| reference.key != entry.key)
+    if let std::collections::hash_map::Entry::Vacant(position) =
+        draft.reference_positions.entry(entry.key.clone())
     {
+        position.insert(draft.packet.references.len());
         draft
             .packet
             .references
@@ -1501,17 +2053,34 @@ fn register_reference(draft: &mut AnalysisDraft, entry: &ProjectCard<'_>, proof:
     }
 }
 
-fn already_known_claim(draft: &AnalysisDraft, cards: &[&ProjectCard<'_>], key: &str, claim: &Claim) -> bool {
-    let same = |old: &Claim| {
-        catalog_key(&old.field) == catalog_key(&claim.field)
-            && catalog_key(&old.value) == catalog_key(&claim.value)
-            && old.status == claim.status
-            && old.attributed_to.as_deref().map(catalog_key) == claim.attributed_to.as_deref().map(catalog_key)
-            && old.time.as_deref().map(catalog_key) == claim.time.as_deref().map(catalog_key)
-    };
-    draft.packet.facts.iter().any(|fact| fact.record_key == key && same(&fact.claim))
-        || cards.iter().find(|card| card.key == key)
-            .is_some_and(|card| card.record.facts.iter().any(|fact| same(&fact.claim)))
+fn same_claim(old: &Claim, claim: &Claim) -> bool {
+    catalog_key(&old.field) == catalog_key(&claim.field)
+        && catalog_key(&old.value) == catalog_key(&claim.value)
+        && old.status == claim.status
+        && old.attributed_to.as_deref().map(catalog_key)
+            == claim.attributed_to.as_deref().map(catalog_key)
+        && old.time.as_deref().map(catalog_key) == claim.time.as_deref().map(catalog_key)
+}
+
+fn already_known_claim(
+    draft: &AnalysisDraft,
+    indices: &[usize],
+    cards: &[&ProjectCard<'_>],
+    key: &str,
+    claim: &Claim,
+) -> bool {
+    indices.iter().any(|&index| {
+        let fact = &draft.packet.facts[index];
+        !draft.rejected.contains(&fact.key) && same_claim(&fact.claim, claim)
+    }) || cards
+        .iter()
+        .find(|card| card.key == key)
+        .is_some_and(|card| {
+            card.record
+                .facts
+                .iter()
+                .any(|fact| same_claim(&fact.claim, claim))
+        })
 }
 
 fn project_reference(entry: &ProjectCard<'_>, key: &str, proof: &Excerpt) -> ReviewedReference {
@@ -1617,9 +2186,8 @@ fn cycle<'a>(records: &'a [ReviewedRecord], key: &str, mut anchor: &'a str) -> b
         if anchor == key {
             return true;
         }
-        let Some(next) = records
-            .iter()
-            .find(|entry| entry.key == anchor)
+        let Some(next) = proposal_index(anchor, "card-")
+            .and_then(|index| records.get(index))
             .and_then(|entry| entry.relative.as_ref())
         else {
             return false;
@@ -1733,12 +2301,14 @@ fn schema(stage: PromptStage) -> Value {
             let decision = object(
                 json!({"key":string,"decision":{"enum":["accept","merge_candidate","needs_review","reject"]},
                 "reason":string,"merge_into":nullable,"correction":nullable,"evidence":evidence,
+                "wrong_subject":{"type":"boolean"},
+                "evidence_index":{"type":"integer","minimum":1,"maximum":3},
                 "relation_revision":revision,
                 "fact_revision":object(
-                    json!({"value":string,"status":status,"attributed_to":nullable,"time":nullable}),
+                    json!({"subject_key":string,"value":string,"status":status,"attributed_to":nullable,"time":nullable}),
                     &["value","status"],
                 )}),
-                &["key", "decision", "reason", "evidence"],
+                &["key", "decision"],
             );
             let issue = object(
                 json!({"question":string,"candidate_keys":list(string, 8)}),
@@ -1756,6 +2326,218 @@ fn schema(stage: PromptStage) -> Value {
 mod tests {
     use super::*;
     use crate::model::{Project, Record, Relation, Timing};
+
+    #[test]
+    fn keeps_shared_review_text_before_the_varying_candidates() {
+        let payload = json!({"paragraphs":[{"text":"An archived letter."}], "candidates":[{"key":"fact-1"}]});
+        let mut next = payload.clone();
+        next["candidates"][0]["key"] = json!("fact-2");
+        let first = request_json(&payload).unwrap();
+        let second = request_json(&next).unwrap();
+        let prefix = first.split_once("\"candidates\":").unwrap().0;
+        assert!(prefix.contains("An archived letter."));
+        assert!(second.starts_with(prefix));
+        assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), payload);
+        assert_eq!(serde_json::from_str::<Value>(&second).unwrap(), next);
+    }
+
+    #[test]
+    fn warns_about_tentative_citations_without_a_review_request_in_quick() {
+        let body = "Perrin suspected that Iona Reed sold the map. Iona Reed works at the archive.";
+        let draft = analyze_with_options(
+            body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+            |stage, _, _, _, _, _| match stage {
+                PromptStage::Catalog => Ok(json!({"cards":[{
+                    "kind":"character","title":"Iona Reed","aliases":[],
+                    "facts":[
+                        {"field":"Action","value":"Sold the map","status":"stated","evidence":[
+                            {"source_id":"source","paragraph":1,"quote":"Iona Reed sold the map"}
+                        ]},
+                        {"field":"Occupation","value":"Works at the archive","status":"stated","evidence":[
+                            {"source_id":"source","paragraph":1,"quote":"Iona Reed works at the archive"}
+                        ]}
+                    ]
+                }]})),
+                PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
+                PromptStage::Review => panic!("quick analysis made a review request"),
+            },
+        ).unwrap();
+        assert!(draft.review["fact-1"].contains("предположен"));
+        assert!(!draft.rejected.contains("fact-1"));
+        assert!(!draft.review.contains_key("fact-2"));
+    }
+
+    #[test]
+    fn quick_prefetch_keeps_chronology_in_source_order() {
+        use PromptStage::{Catalog, Chronology, Review};
+
+        #[derive(Default)]
+        struct TestInference {
+            pairs: Vec<[(PromptStage, usize); 2]>,
+            parallel: bool,
+        }
+
+        impl AnalysisInference for TestInference {
+            fn parallel_requests(&self) -> bool {
+                self.parallel
+            }
+
+            fn complete_pair(
+                &mut self,
+                requests: [InferenceRequest<'_>; 2],
+            ) -> [Result<Value, String>; 2] {
+                self.pairs.push(requests.map(|r| (r.stage, r.index)));
+                let [chronology, catalog] = requests;
+                let catalog = self.complete(catalog);
+                [self.complete(chronology), catalog]
+            }
+
+            fn complete(&mut self, request: InferenceRequest<'_>) -> Result<Value, String> {
+                let index = request.index;
+                let paragraph = index * 2;
+                let text = format!("The archivist locked gate {index}.");
+                let proof = json!({"source_id":"source","paragraph":paragraph,"quote":text});
+                Ok(match request.stage {
+                    Catalog => {
+                        assert!(request.input.get("cards").is_none());
+                        json!({"cards":[{"kind":"place","title":format!("Gate {index}"),"aliases":[],"facts":[
+                            {"field":"Condition","value":"Locked","status":"stated","evidence":[proof]}
+                        ]}]})
+                    }
+                    Chronology => {
+                        let cards = request.input["cards"].as_array().unwrap();
+                        assert!(cards
+                            .iter()
+                            .any(|card| card["title"] == format!("Gate {index}")));
+                        if index > 1 {
+                            assert!(cards
+                                .iter()
+                                .any(|card| card["title"] == format!("Locking {}", index - 1)));
+                        }
+                        json!({"events":[{"key":"locked","title":format!("Locking {index}"),"summary":text,"time":{},
+                            "evidence":[proof]}],"relations":[]})
+                    }
+                    Review => panic!("quick analysis omits review"),
+                })
+            }
+        }
+
+        let body = "Chapter 1\nThe archivist locked gate 1.\nChapter 2\nThe archivist locked gate 2.\nChapter 3\nThe archivist locked gate 3.";
+        let run = |infer: &mut TestInference| {
+            analyze_scoped_with_inference(
+                body,
+                &PromptOverrides::default(),
+                None,
+                None,
+                AnalysisLanguage::English,
+                AnalysisOptions {
+                    preset: AnalysisPreset::Quick,
+                    fragment_kib: None,
+                },
+                &AnalysisScope::default(),
+                infer,
+            )
+            .unwrap()
+        };
+        let serial = run(&mut TestInference::default());
+        let mut overlapped = TestInference {
+            parallel: true,
+            ..Default::default()
+        };
+        let draft = run(&mut overlapped);
+        assert_eq!(
+            overlapped.pairs,
+            [
+                [(Chronology, 1), (Catalog, 2)],
+                [(Chronology, 2), (Catalog, 3)]
+            ]
+        );
+        assert_eq!(json!(draft.packet), json!(serial.packet));
+    }
+
+    #[test]
+    fn keeps_a_returning_character_available_after_twenty_other_events() {
+        let body = (1..=24).map(|chapter| {
+            let subject = if matches!(chapter, 1 | 24) { "Iona Reed" } else { "The clerk" };
+            format!("Chapter {chapter}\n{subject} sealed the report.")
+        }).collect::<Vec<_>>().join("\n");
+        let draft = analyze_with_options(
+            &body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+            |stage, _, input, _, index, _| {
+                let iona = matches!(index, 1 | 24);
+                let proof = json!({"source_id":"source","paragraph":index * 2,
+                    "quote":if iona {"Iona Reed sealed the report."} else {"The clerk sealed the report."}});
+                Ok(match stage {
+                    PromptStage::Catalog if iona => json!({"cards":[{
+                        "kind":"character","title":"Iona Reed","aliases":[],
+                        "facts":[{"field":"Action","value":"Sealed the report","status":"stated","evidence":[proof]}]
+                    }]}),
+                    PromptStage::Catalog => json!({"cards":[]}),
+                    PromptStage::Chronology => {
+                        if index == 24 {
+                            let cards = input["cards"].as_array().unwrap();
+                            assert_eq!(cards.len(), 20);
+                            assert_eq!(cards[0]["key"], "card-1");
+                            assert_eq!(cards[0]["title"], "Iona Reed");
+                        }
+                        json!({"events":[{
+                            "key":"report", "title":"Sealed report", "summary":"The report was sealed.",
+                            "time":{}, "evidence":[proof]
+                        }],"relations":[]})
+                    }
+                    PromptStage::Review => panic!("quick analysis made a review request"),
+                })
+            },
+        ).unwrap();
+        assert_eq!(draft.packet.records.len(), 25);
+        assert_eq!(draft.packet.facts.len(), 2);
+    }
+
+    #[test]
+    fn imports_a_large_book_and_analyzes_the_final_chapter_at_its_original_position() {
+        use std::fmt::Write;
+
+        let mut book = String::new();
+        let filler = "The register held the inventory of the vault. ".repeat(24);
+        for chapter in 1..300 {
+            writeln!(book, "Chapter {chapter}").unwrap();
+            for _ in 0..32 {
+                writeln!(book, "{filler}").unwrap();
+            }
+        }
+        let line = "Iona Reed locked the vault.";
+        write!(book, "Chapter 300\n{line}").unwrap();
+        assert!(book.len() > 8 * 1024 * 1024);
+        let folder = tempfile::tempdir().unwrap();
+        let archive = crate::storage::Archive::new(folder.path().to_owned()).unwrap();
+        let project = archive.create("Long book".into(), String::new(), false).unwrap();
+        let source = archive.import_source(&project.id, "Three hundred chapters".into(), book).unwrap();
+        let source = archive.source(&project.id, &source.id).unwrap();
+        let chapter = super::super::chapters::select(&super::super::chapters::find(&source.body), "300").unwrap();
+        let final_paragraph = 299 * 33 + 2;
+        assert_eq!(chapter, [final_paragraph - 1..=final_paragraph]);
+        let draft = analyze_scoped(
+            &source.body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+            &AnalysisScope { paragraphs: chapter, previous_source: None },
+            |stage, _, input, _, index, total| {
+                assert_eq!((index, total), (1, 1));
+                assert_eq!(input["paragraphs"].as_array().unwrap().len(), 2);
+                Ok(match stage {
+                    PromptStage::Catalog => json!({"cards":[]}),
+                    PromptStage::Chronology => json!({"events":[{
+                        "key":"locked", "title":"The vault was locked", "summary":line, "time":{},
+                        "evidence":[{"source_id":"source","paragraph":final_paragraph,"quote":line}]
+                    }],"relations":[]}),
+                    PromptStage::Review => panic!("quick analysis made a review request"),
+                })
+            },
+        ).unwrap();
+        assert_eq!(draft.packet.records[0].chapter, Some(300));
+        assert_eq!(draft.packet.records[0].evidence[0].paragraph, final_paragraph);
+    }
 
     #[test]
     fn revisits_the_selected_chapter_and_appends_corrections_to_the_same_source() {
@@ -1877,6 +2659,76 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn reopens_partial_review_and_commits_remaining_links_without_duplicates() {
+        use crate::{analysis_history::SavedDraft, storage::Archive};
+
+        let body = "Mira met Tomas.";
+        let proof = json!({"source_id":"source","paragraph":1,"quote":body});
+        let draft = analyze(body, &PromptOverrides::default(), 8192, None, |stage, _, _, _, _, _| {
+            Ok(match stage {
+                PromptStage::Catalog => json!({"cards":[
+                    {"kind":"character","title":"Mira","aliases":[],"facts":[
+                        {"field":"Identity","value":"Mira","status":"stated","evidence":[proof]}
+                    ]},
+                    {"kind":"character","title":"Tomas","aliases":[],"facts":[
+                        {"field":"Identity","value":"Tomas","status":"stated","evidence":[proof]}
+                    ]}
+                ],"review_notes":[]}),
+                PromptStage::Chronology => json!({"events":[], "relations":[
+                    {"from":"card-1","to":"card-2","label":"met","directed":true,"end_status":"unknown","evidence":[proof]}
+                ],"review_notes":[]}),
+                PromptStage::Review => json!({"decisions":[],"unresolved":[]}),
+            })
+        }).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().join("projects");
+        let archive = Archive::new(root.clone()).unwrap();
+        let project = archive.create("World".into(), "".into(), false).unwrap();
+        let mut item = SavedDraft {
+            id: "analysis-1".into(), title: "Chapter one".into(), body: body.into(), source_id: None,
+            draft, excluded: HashSet::new(), saved: HashSet::new(), resolved: HashMap::new(),
+        };
+        assert_eq!(item.draft.packet.records.len(), 2);
+        assert_eq!(item.draft.packet.relations.len(), 1);
+        item.draft.notes.push("Keep these review notes".into());
+        archive.create_analysis_draft(&project.id, &item).unwrap();
+        let excluded = HashSet::from(["card-2".into()]);
+        archive.set_analysis_excluded(&project.id, &item.id, &excluded).unwrap();
+        let keys = item.draft.ready_keys(HashSet::from(["card-1".into(), "link-1".into()]), &[]);
+        assert_eq!(keys, HashSet::from(["card-1".into()]));
+        let reviewed = item.draft.selected(&keys).unwrap();
+        let first = archive.apply_analysis_draft(&project.id, &item, reviewed.clone(), &keys).unwrap();
+        assert!(archive.apply_analysis_draft(&project.id, &item, reviewed, &keys).is_err());
+        drop(archive);
+        let archive = Archive::new(root).unwrap();
+        let item = archive.analysis_draft(&project.id, &item.id).unwrap();
+        assert_eq!(item.excluded, excluded);
+        assert_eq!(item.saved, keys);
+        assert_eq!(item.source_id.as_deref(), Some(first.source_id.as_str()));
+        assert!(item.draft.notes.iter().any(|note| note == "Keep these review notes"));
+        let saved_card = &item.draft.packet.records[0];
+        let resolved = [ReviewedReference {
+            key: saved_card.key.clone(), record_id: item.resolved[&saved_card.key].clone(),
+            kind: saved_card.kind, title: saved_card.title.clone(), evidence: saved_card.evidence[0].clone(),
+        }];
+        let keys = item.draft.ready_keys(HashSet::from(["card-2".into(), "link-1".into()]), &resolved);
+        let reviewed = item.draft.selected_with_resolved(&keys, &resolved).unwrap();
+        let second = archive.apply_analysis_draft(&project.id, &item, reviewed, &keys).unwrap();
+        assert_eq!(first.source_id, second.source_id);
+        let world = archive.world(&project.id).unwrap();
+        assert_eq!((world.records.len(), world.relations.len(), world.sources.len()), (2, 1, 1));
+        let package = folder.path().join("with-draft.writerproj");
+        archive.export_package(&project.id, &package, serde_json::Value::Null).unwrap();
+        let target = Archive::new(folder.path().join("recipient")).unwrap();
+        let imported = target.import_project(&package).unwrap();
+        let item = target.analysis_draft(&imported.project.id, &item.id).unwrap();
+        assert_eq!(item.saved.len(), 3);
+        target.delete_analysis_draft(&imported.project.id, &item.id).unwrap();
+        assert!(target.analysis_drafts(&imported.project.id).unwrap().is_empty());
+        assert_eq!(target.world(&imported.project.id).unwrap().records.len(), 2);
     }
 
     #[test]
@@ -2153,7 +3005,7 @@ mod tests {
     fn recovers_a_missed_scene_ending_without_extracting_neighbor_context() {
         let body = concat!(
             "Глава 1\nДина подошла к двери.\nОна отодвинула засов.\n",
-            "Внутри лежали слитки свинца с маркировкой.\n",
+            "Взяли образец, чтобы осмотреть его позже. Нашли свинец.\n",
             "Глава 2\nСнаружи ждал проводник."
         );
         let quote =
@@ -2166,14 +3018,17 @@ mod tests {
                     assert!(input["paragraphs"].as_array().unwrap().iter().any(|p| p["paragraph"] == 2 && p["mode"] == "context"));
                     json!({"events":[
                         {"key":"event","title":"Найдены слитки","summary":"За дверью оказались слитки свинца.",
-                            "time":{},"evidence":[quote(4,"лежали слитки свинца")]},
+                            "time":{},"evidence":[quote(4,"Нашли свинец.")]},
                         {"key":"neighbor","title":"Встреча","summary":"Проводник ждал снаружи.",
                             "time":{},"evidence":[quote(6,"Снаружи ждал проводник.")]}
                     ],"relations":[]})
                 }
                 PromptStage::Chronology if input["scene"] == 1 => json!({
                     "events":[{"key":"event","title":"Подход","summary":"Дина подошла к двери.","time":{},
-                        "evidence":[quote(2,"Дина подошла к двери.")]}],"relations":[]
+                        "evidence":[quote(2,"Дина подошла к двери.")]},
+                        {"key":"plan","title":"План осмотра","summary":"Осмотр образца намечен на потом.",
+                            "status":"planned","time":{},"evidence":[quote(4,"осмотреть его позже")]}],
+                    "relations":[]
                 }),
                 PromptStage::Chronology => json!({"events":[],"relations":[]}),
                 PromptStage::Review => json!({"decisions":[]}),
@@ -2185,7 +3040,7 @@ mod tests {
             .iter()
             .map(|record| record.title.as_str())
             .collect();
-        assert_eq!(titles, ["Подход", "Найдены слитки"]);
+        assert_eq!(titles, ["Подход", "План осмотра", "Найдены слитки"]);
     }
 
     #[test]
@@ -2279,6 +3134,108 @@ mod tests {
         assert!(messages["fact-1"].contains("степень достоверности"));
         assert!(messages["fact-2"].contains("нет проверяемой цитаты"));
         assert!(messages["fact-3"].contains("Проверьте атрибуцию"));
+    }
+
+    #[test]
+    fn indexed_review_requires_an_actual_target_quote_and_preserves_uncertainty() {
+        let passages = [
+            Passage { paragraph: 1, text: "Дина заперла ворота.", mode: "target" },
+            Passage { paragraph: 2, text: "Снаружи ждал проводник.", mode: "context" },
+            Passage { paragraph: 3, text: "Возможно, Дина забрала ключ.", mode: "target" },
+        ];
+        let quote = |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
+        let candidate = json!({"kind":"fact","status":"stated","value":"Заперла ворота","evidence":[
+            quote(2, passages[1].text), quote(1, passages[0].text), quote(1, "Цитата выдумана.")
+        ]});
+        let decision = |index| json!({"decision":"accept","evidence_index":index});
+        assert!(verified(&candidate, Some(&decision(2)), &passages));
+        for index in [0, 1, 3, 4] {
+            assert!(!verified(&candidate, Some(&decision(index)), &passages));
+        }
+        let doubtful = json!({"kind":"fact","status":"stated","value":"Забрала ключ","evidence":[
+            quote(3, "Дина забрала ключ")
+        ]});
+        assert!(!verified(&doubtful, Some(&decision(1)), &passages));
+    }
+
+    #[test]
+    fn rechecks_subject_repairs_together_and_blocks_an_unproven_owner() {
+        let body = concat!(
+            "Рассказчик сообщил: 165-й уровень. Теперь Зулуса не так просто одолеть.\n",
+            "Рассказчик запер ворота. У Зулуса есть ключ от склада."
+        );
+        let quote = |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
+        let fact = |field, value, evidence| json!({"field":field,"value":value,"status":"stated","evidence":[evidence]});
+        let mut reviews = 0;
+        let mut rechecks = 0;
+        let draft = analyze_with_options(
+            body, &PromptOverrides::default(), Some(8192), None, AnalysisLanguage::Russian,
+            AnalysisOptions { preset: AnalysisPreset::Detailed, fragment_kib: None },
+            |stage, _, input, _, _, _| match stage {
+                PromptStage::Catalog => Ok(json!({"cards":[
+                    {"title":"Рассказчик","kind":"character","aliases":[],"facts":[
+                        fact("Уровень", "165", quote(1, "165-й уровень")),
+                        fact("Репутация", "Неуязвим", quote(1, "не так просто одолеть")),
+                        fact("Роль", "Сообщил об уровне", quote(1, "Рассказчик сообщил")),
+                        fact("Местоположение", "У ворот", quote(2, "Рассказчик запер ворота"))
+                    ]},
+                    {"title":"Зулус","kind":"character","aliases":[],"facts":[
+                        fact("Действие", "Запер ворота", quote(2, "Рассказчик запер ворота")),
+                        fact("Предмет", "Ключ от склада", quote(2, "У Зулуса есть ключ от склада"))
+                    ]}
+                ]})),
+                PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
+                PromptStage::Review if input["focus"] == "check_revisions" => {
+                    rechecks += 1;
+                    let candidates = input["candidates"].as_array().unwrap();
+                    assert_eq!(candidates.len(), 2);
+                    assert_eq!(candidates[0]["subject_key"], "card-2");
+                    assert_eq!(candidates[0]["subject"], "Зулус");
+                    assert_eq!(candidates[0]["evidence"].as_array().unwrap().len(), 2);
+                    assert_eq!(candidates[1]["subject_key"], "card-1");
+                    Ok(json!({"decisions":[
+                        {"key":"fact-1","decision":"accept","evidence_index":2},
+                        {"key":"fact-5","decision":"accept","evidence_index":1}
+                    ]}))
+                }
+                PromptStage::Review => {
+                    reviews += 1;
+                    assert_eq!(input["review_subjects"]["card-2"]["title"], "Зулус");
+                    let decisions: Vec<_> = input["candidates"].as_array().unwrap().iter().filter_map(|item| {
+                        match item["key"].as_str()? {
+                            "fact-1" => {
+                                assert_eq!(item["subject_key"], "card-1");
+                                Some(json!({
+                                    "key":"fact-1","decision":"reject","wrong_subject":true,
+                                    "fact_revision":{"subject_key":"card-2","value":"165","status":"attributed","attributed_to":"Рассказчик"},
+                                    "evidence":[quote(1,"165-й уровень"),quote(1,"Теперь Зулуса не так просто одолеть")]
+                                }))
+                            }
+                            "fact-2" => Some(json!({"key":"fact-2","decision":"needs_review","wrong_subject":true,
+                                "fact_revision":{"subject_key":"card-2","value":"Неуязвим","status":"stated"},
+                                "evidence":[quote(1,"не так просто одолеть")]})),
+                            "fact-5" => Some(json!({
+                                "key":"fact-5","decision":"needs_review",
+                                "correction":"Рассказчик — запер ворота.",
+                                "evidence":[quote(2,"Рассказчик запер ворота")]
+                            })),
+                            _ => None,
+                        }
+                    }).collect();
+                    Ok(json!({"decisions":decisions}))
+                }
+            },
+        ).unwrap();
+        assert_eq!((reviews, rechecks), (2, 1));
+        assert_eq!(draft.packet.facts[0].record_key, "card-2");
+        assert_eq!(draft.packet.facts[0].claim.evidence.len(), 2);
+        assert_eq!(draft.packet.facts[4].record_key, "card-1");
+        assert!(draft.rejected.contains("fact-2"));
+        assert!(draft.selected(&HashSet::from(["card-1".into(), "fact-2".into()])).is_err());
+        let chosen = HashSet::from(["card-2".into(), "fact-1".into()]);
+        let selected = draft.selected(&chosen).unwrap();
+        assert_eq!(selected.records[0].title, "Зулус");
+        assert_eq!(selected.facts[0].record_key, selected.records[0].key);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::{
+    analysis_checkpoint::{self, AnalysisCheckpoint},
     connections::{self, AnalysisRequest},
     diagnostics::{Measurement, Operation, Outcome as DiagnosticOutcome},
     local_model::{self, JobControl, LocalProfile, CACHE_TYPES, RESERVE_CHOICES},
@@ -11,6 +12,7 @@ use crate::{
     AnalysisConfig, AnalysisFragments, AnalysisItem, App, ArchiveWindow, LocalAdvice, LocalConfig, MapGeneratorOption,
     MapRenderConfig,
 };
+use serde_json::json;
 use slint::{ComponentHandle, Model, TimerMode};
 use std::{
     cell::RefCell,
@@ -25,18 +27,15 @@ use writer_archive_core::{
     analysis::{
         chapters,
         pipeline::{AnalysisDraft, AnalysisPreset, AnalysisScope, MAX_INPUT_BYTES},
-        AnalysisLanguage, Excerpt,
+        AnalysisLanguage, Excerpt, ReviewedReference,
     },
+    analysis_history::SavedDraft,
     model::{RelativeOrder, World},
 };
 
 pub struct PendingAnalysis {
     project: String,
-    title: String,
-    body: String,
-    source_id: Option<String>,
-    draft: AnalysisDraft,
-    marked: HashSet<String>,
+    item: SavedDraft,
 }
 
 struct AnalysisInput {
@@ -512,7 +511,7 @@ impl App {
         job.control.set_paused(paused)?;
         window.set_analysis_paused(paused);
         window.set_local_status(if paused {
-            "Пауза после текущего запроса."
+            "Пауза после завершения отправленных запросов."
         } else {
             "Продолжаем анализ…"
         }.into());
@@ -540,15 +539,20 @@ impl App {
             window.set_analysis_source_index(index as i32 + 1);
         }
         self.refresh_analysis_chapters(window)?;
+        self.list_analysis_drafts(window, None)?;
         if window.get_page() != 5 && !window.get_analysis_running() {
             window.set_local_status("".into());
         }
         window.set_form(0);
         window.set_page(5);
+        if source_id.is_some() {
+            window.set_analysis_history(false);
+        }
         Ok(())
     }
 
     pub fn reset_analysis_form(&self, window: &ArchiveWindow) {
+        window.set_analysis_history(false);
         window.set_analysis_source_index(0);
         self.clear_analysis_chapters(window);
         window.set_analysis_title("".into());
@@ -644,9 +648,6 @@ impl App {
 
     pub fn start_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        if self.local_drafts.contains_key(&world.project.id) {
-            return Err("Сохраните текущий черновик или начните новый разбор.".into());
-        }
         let index = window.get_analysis_source_index();
         let (title, body, source_id) = if index > 0 {
             let source = world
@@ -711,10 +712,6 @@ impl App {
         english: bool,
         via_api: bool,
     ) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        if self.local_drafts.contains_key(&world.project.id) {
-            return Err("Сохраните текущий черновик или начните новый разбор.".into());
-        }
         let language = if english {
             AnalysisLanguage::English
         } else {
@@ -741,6 +738,7 @@ impl App {
         window.set_analysis_text(body.into());
         window.set_form(0);
         window.set_page(5);
+        window.set_analysis_history(false);
         Ok(())
     }
 
@@ -754,11 +752,8 @@ impl App {
             via_api,
         } = input;
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        if self.local_drafts.contains_key(&world.project.id) {
-            return Err("Сохраните текущий черновик или начните новый разбор.".into());
-        }
         if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
-            return Err("Вставьте текст или выберите источник объёмом до 8 МиБ.".into());
+            return Err("Вставьте текст или выберите источник объёмом до 32 МиБ.".into());
         }
         if title.chars().count() > 180 {
             return Err("В названии допустимо до 180 символов.".into());
@@ -802,13 +797,29 @@ impl App {
                 "Подготовка локального анализа…"
             },
             move |control, progress| {
-                let context = writer_archive_core::storage::Archive::new(folder)?.world(&project)?;
+                let context = writer_archive_core::storage::Archive::new(folder.clone())?.world(&project)?;
                 let context = if scope.previous_source.is_some() { context } else { period.filter_context(context) };
-                let draft = match api {
+                let backend = match &api {
+                    Some((url, model, max_tokens)) => json!({
+                        "url":url.as_str(), "model":model, "max_tokens":max_tokens,
+                    }),
+                    None => json!({
+                        "profile":profile,
+                        "server_file":analysis_checkpoint::file_identity(&profile.server),
+                        "model_file":analysis_checkpoint::file_identity(&profile.model),
+                    }),
+                };
+                let settings = json!({
+                    "source_id":source_id, "scope":scope.paragraphs, "previous_source":scope.previous_source,
+                    "backend":backend, "options":options, "language":format!("{language:?}"),
+                });
+                let checkpoint = AnalysisCheckpoint::open(&folder, &project, &body, &settings).ok();
+                let mut draft = match api {
                     Some((url, model, max_tokens)) => connections::analyze(
                         url,
                         &model,
                         AnalysisRequest {
+                            checkpoint: checkpoint.as_ref(),
                             body: &body,
                             prompts: &prompts,
                             world: Some(&context),
@@ -828,17 +839,26 @@ impl App {
                         language,
                         options,
                         &scope,
+                        checkpoint.as_ref(),
                         control,
                         progress,
                     )?,
                 };
+                if checkpoint.as_ref().is_none_or(AnalysisCheckpoint::failed) {
+                    draft.notes.push(analysis_checkpoint::UNAVAILABLE.into());
+                }
+                if let Some(checkpoint) = checkpoint.as_ref().filter(|checkpoint| checkpoint.replayed() > 0) {
+                    draft.notes.push(format!(
+                        "Восстановлено ответов модели из предыдущего запуска — {}.",
+                        checkpoint.replayed()
+                    ));
+                }
                 Ok(Outcome::Draft(Box::new(PendingAnalysis {
                     project,
-                    title,
-                    body,
-                    source_id,
-                    draft,
-                    marked: HashSet::new(),
+                    item: SavedDraft {
+                        id: uuid::Uuid::new_v4().to_string(), title, body, source_id, draft,
+                        excluded: HashSet::new(), saved: HashSet::new(), resolved: HashMap::new(),
+                    },
                 })))
             },
         )
@@ -864,70 +884,165 @@ impl App {
         )
     }
 
-    pub fn discard_analysis(&mut self, window: &ArchiveWindow) {
-        if let Some(world) = &self.world {
-            self.local_drafts.remove(&world.project.id);
-        }
-        self.show_analysis_draft(window);
-        window.set_local_status("Можно запустить новый разбор.".into());
+    pub fn list_analysis_drafts(&mut self, window: &ArchiveWindow, preferred: Option<&str>) -> Result<()> {
+        let project = &self.world.as_ref().ok_or("Откройте проект.")?.project.id;
+        let entries = self.archive.analysis_drafts(project)?;
+        let current = preferred.or_else(|| self.local_drafts.get(project).map(|draft| draft.item.id.as_str()));
+        let index = current.and_then(|id| entries.iter().position(|(key, _)| key == id)).unwrap_or(0);
+        self.analysis_draft_ids = entries.iter().map(|(id, _)| id.clone()).collect();
+        window.set_analysis_history_titles(view::strings(entries.into_iter().map(|(_, title)| title)));
+        self.select_analysis_draft(window, index as i32)
     }
 
-    pub fn mark_analysis_item(&mut self, window: &ArchiveWindow, index: i32, checked: bool) {
-        let rows = window.get_analysis_items();
-        if let Some(mut item) = rows.row_data(index as usize) {
-            if !item.selectable {
-                return;
-            }
-            if let Some(draft) = self
-                .world
-                .as_ref()
-                .and_then(|world| self.local_drafts.get_mut(&world.project.id))
-            {
-                if checked {
-                    draft.marked.insert(item.key.to_string());
-                } else {
-                    draft.marked.remove(item.key.as_str());
-                }
-            }
-            item.checked = checked;
-            rows.set_row_data(index as usize, item);
-            window.set_analysis_marked(rows.iter().filter(|entry| entry.checked).count() as i32);
+    pub fn select_analysis_draft(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        let project = self.world.as_ref().ok_or("Откройте проект.")?.project.id.clone();
+        let id = self.analysis_draft_ids.get(index as usize);
+        if self.local_drafts.get(&project).map(|draft| &draft.item.id) != id {
+            self.analysis_selection_anchor = None;
+            self.analysis_selection_undo.clear();
+            self.analysis_selection_redo.clear();
         }
+        let item = id.map(|id| self.archive.analysis_draft(&project, id)).transpose()?;
+        self.local_drafts.clear();
+        if let Some(item) = item {
+            self.local_drafts.insert(project.clone(), PendingAnalysis { project, item });
+        }
+        window.set_analysis_history_index(if id.is_some() { index } else { -1 });
+        self.show_analysis_draft(window);
+        Ok(())
+    }
+
+    pub fn discard_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
+        let project = &self.world.as_ref().ok_or("Откройте проект.")?.project.id;
+        if let Some(draft) = self.local_drafts.get(project) {
+            self.archive.delete_analysis_draft(project, &draft.item.id)?;
+        }
+        self.list_analysis_drafts(window, None)?;
+        window.set_local_status("Черновик анализа удалён.".into());
+        Ok(())
+    }
+
+    pub fn mark_analysis_item(&mut self, window: &ArchiveWindow, index: i32, checked: bool, mode: i32) -> Result<()> {
+        let project = &self.world.as_ref().ok_or("Откройте проект.")?.project.id;
+        let Some(pending) = self.local_drafts.get_mut(project) else { return Ok(()) };
+        let rows = window.get_analysis_items();
+        let index = index.max(0) as usize;
+        let anchor = if mode == 1 {
+            self.analysis_selection_anchor.unwrap_or(window.get_analysis_row_index().max(0) as usize)
+        } else { index };
+        let mut excluded = pending.item.excluded.clone();
+        for (row_index, row) in rows.iter().enumerate() {
+            if !row.selectable || (mode < 2 && !(anchor.min(index)..=anchor.max(index)).contains(&row_index)) {
+                continue;
+            }
+            let key = row.key.as_str();
+            let option = key.starts_with("choice-");
+            if checked && mode != 0 && (option || pending.item.draft.identity_choices.contains_key(key)) {
+                continue;
+            }
+            if checked {
+                if mode == 0 {
+                    for (card, options) in &pending.item.draft.identity_choices {
+                        let group: Vec<_> = (0..options.len())
+                            .map(|index| AnalysisDraft::choice_key(card, index)).collect();
+                        if key == card || group.iter().any(|option| key == option) {
+                            excluded.extend(group);
+                            excluded.insert(card.clone());
+                            break;
+                        }
+                    }
+                }
+                excluded.remove(key);
+            } else {
+                excluded.insert(key.into());
+            }
+        }
+        if excluded != pending.item.excluded {
+            self.archive.set_analysis_excluded(project, &pending.item.id, &excluded)?;
+            remember_selection(&mut self.analysis_selection_undo, std::mem::replace(&mut pending.item.excluded, excluded));
+            self.analysis_selection_redo.clear();
+        }
+        if mode == 0 {
+            self.analysis_selection_anchor = Some(index);
+        }
+        self.update_analysis_marks(window);
+        Ok(())
+    }
+
+    pub fn undo_analysis_marks(&mut self, window: &ArchiveWindow, redo: bool) -> Result<()> {
+        let Some((project, draft)) = self.world.as_ref().and_then(|world| self.local_drafts
+            .get_mut(&world.project.id).map(|draft| (&world.project.id, draft))) else { return Ok(()) };
+        let (from, to) = if redo {
+            (&mut self.analysis_selection_redo, &mut self.analysis_selection_undo)
+        } else {
+            (&mut self.analysis_selection_undo, &mut self.analysis_selection_redo)
+        };
+        if let Some(next) = from.last() {
+            self.archive.set_analysis_excluded(project, &draft.item.id, next)?;
+            remember_selection(to, std::mem::replace(&mut draft.item.excluded, from.pop().unwrap()));
+            self.update_analysis_marks(window);
+        }
+        Ok(())
+    }
+
+    fn update_analysis_marks(&self, window: &ArchiveWindow) {
+        let Some(draft) = self.world.as_ref().and_then(|world| self.local_drafts.get(&world.project.id)) else { return };
+        let rows = window.get_analysis_items();
+        let mut count = 0;
+        for (index, mut row) in rows.iter().enumerate() {
+            let checked = row.selectable && !draft.item.excluded.contains(row.key.as_str());
+            count += i32::from(checked);
+            if row.checked != checked {
+                row.checked = checked;
+                rows.set_row_data(index, row);
+            }
+        }
+        window.set_analysis_marked(count);
     }
 
     pub fn apply_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        let draft = self
-            .local_drafts
-            .get(&world.project.id)
-            .ok_or("Нет готового черновика.")?;
-        let keys: HashSet<_> = window
-            .get_analysis_items()
-            .iter()
-            .filter(|entry| entry.checked)
-            .map(|entry| entry.key.to_string())
-            .collect();
-        let reviewed = draft.draft.selected(&keys)?;
-        let applied = if let Some(source_id) = &draft.source_id {
-            self.archive.append_reviewed_analysis_to_source(
-                &world.project.id, source_id, draft.body.clone(), reviewed,
-            )?
-        } else {
-            self.archive.append_reviewed_analysis(
-                &world.project.id, draft.title.clone(), draft.body.clone(), reviewed,
-            )?
-        };
-        self.local_drafts.remove(&world.project.id);
+        let project = world.project.id.clone();
+        let item = &self.local_drafts.get(&project).ok_or("Нет готового черновика.")?.item;
+        let id = item.id.clone();
+        let selected_row = window.get_analysis_row_index();
+        let keys: HashSet<_> = window.get_analysis_items().iter()
+            .filter(|entry| entry.checked && entry.selectable).map(|entry| entry.key.to_string()).collect();
+        let by_id: HashMap<_, _> = world.records.iter().filter(|record| !record.archived)
+            .map(|record| (&record.id, record)).collect();
+        let resolved: Vec<_> = item.draft.packet.records.iter()
+            .filter_map(|record| Some((&record.key, record.evidence.first()?)))
+            .chain(item.draft.packet.references.iter().map(|reference| (&reference.key, &reference.evidence)))
+            .filter_map(|(key, evidence)| {
+                let record = by_id.get(item.resolved.get(key)?)?;
+                Some(ReviewedReference { key: key.clone(), record_id: record.id.clone(),
+                    kind: record.kind, title: record.title.clone(), evidence: evidence.clone() })
+            }).chain(item.draft.packet.references.iter().filter(|reference| by_id.contains_key(&reference.record_id)).cloned()).collect();
+        let count = keys.len();
+        let keys = item.draft.ready_keys(keys, &resolved);
+        if keys.is_empty() {
+            return Err("Для отмеченных предложений выберите связанные карточки или опорные события.".into());
+        }
+        let mut prepared = item.draft.clone();
+        prepared.refresh_titles(world);
+        let reviewed = prepared.selected_with_resolved(&keys, &resolved)?;
+        let applied = self.archive.apply_analysis_draft(&project, item, reviewed, &keys)?;
+        self.local_drafts.remove(&project);
         self.reload(window)?;
         self.refresh_analysis_sources(window);
-        self.reset_analysis_form(window);
-        window.set_local_status(
-            format!(
-                "Сохранено в проекте · карточек {} · сведений {} · связей {} · тегов {}.",
-                applied.records, applied.facts, applied.relations, applied.tags
-            )
-            .into(),
-        );
+        self.list_analysis_drafts(window, Some(&id))?;
+        if let Some(row) = window.get_analysis_items().row_data(selected_row as usize) {
+            window.set_analysis_row_index(selected_row);
+            window.set_analysis_detail(row.detail);
+        }
+        let message = crate::i18n::text(&format!(
+            "Сохранено в проекте · карточек {} · сведений {} · связей {} · тегов {}.",
+            applied.records, applied.facts, applied.relations, applied.tags
+        ));
+        let deferred = count - keys.len();
+        window.set_local_status(if deferred == 0 { message } else {
+            format!("{message} {}", crate::i18n::text(&format!("Ожидают выбора связанных карточек — {deferred}.")))
+        }.into());
         Ok(())
     }
 
@@ -1117,11 +1232,18 @@ impl App {
                 window.set_local_status("Модель GGUF загружена и проверена.".into());
             }
             Outcome::Draft(mut draft) => {
-                draft
-                    .draft
-                    .match_project(&self.archive.world(&draft.project)?);
-                self.local_drafts.insert(draft.project.clone(), *draft);
-                self.show_analysis_draft(window);
+                let world = self.archive.world(&draft.project)?;
+                draft.item.draft.match_project(&world);
+                draft.item.excluded = proposal_rows(&draft.item.draft, &world).into_iter()
+                    .filter(|item| item.key.starts_with("choice-")
+                        || draft.item.draft.identity_choices.contains_key(item.key.as_str()))
+                    .map(|item| item.key.to_string()).collect();
+                self.archive.create_analysis_draft(&draft.project, &draft.item)?;
+                let _ = AnalysisCheckpoint::clear(self.data_folder(), &draft.project);
+                if self.world.as_ref().is_some_and(|world| world.project.id == draft.project) {
+                    self.list_analysis_drafts(window, Some(&draft.item.id))?;
+                    window.set_analysis_history(true);
+                }
                 window.set_local_status(
                     "Черновик готов. Проверьте цитаты и отметьте нужные предложения.".into(),
                 );
@@ -1140,18 +1262,26 @@ impl App {
             || (Vec::new(), String::new()),
             |(world, draft)| {
                 (
-                    proposal_rows(&draft.draft, world)
+                    proposal_rows(&draft.item.draft, world)
                         .into_iter()
                         .map(|mut item| {
-                            item.checked = draft.marked.contains(item.key.as_str());
+                            let key = item.key.as_str();
+                            let saved = draft.item.saved.contains(key) || draft.item.resolved.contains_key(key);
+                            let alternative_resolved = key.strip_prefix("choice-")
+                                .and_then(|option| option.rsplit_once('-'))
+                                .is_some_and(|(key, _)| draft.item.resolved.contains_key(key));
+                            item.selectable &= !saved && !alternative_resolved;
+                            item.checked = item.selectable && !draft.item.excluded.contains(key);
+                            if saved {
+                                item.category = crate::i18n::text("Сохранено").into();
+                            }
                             item
                         })
                         .collect(),
                     draft
-                        .draft
+                        .item.draft
                         .notes
                         .iter()
-                        .take(100)
                         .cloned()
                         .collect::<Vec<_>>()
                         .join("\n\n"),
@@ -1168,6 +1298,11 @@ impl App {
         window.set_analysis_notes(notes.into());
         window.set_analysis_row_index(0);
     }
+}
+
+fn remember_selection(history: &mut Vec<HashSet<String>>, snapshot: HashSet<String>) {
+    if history.len() == 32 { history.remove(0); }
+    history.push(snapshot);
 }
 
 fn evidence(items: &[Excerpt]) -> String {
@@ -1242,12 +1377,9 @@ fn proposal_rows(draft: &AnalysisDraft, world: &World) -> Vec<AnalysisItem> {
             } else {
                 entry.kind.label()
             }),
-            format!(
-                "{}\n{}\n\n{}",
-                entry.summary,
-                fields.join("\n"),
-                evidence(&entry.evidence)
-            ),
+            [entry.summary.clone(), fields.join("\n"), evidence(&entry.evidence)]
+                .into_iter().filter(|part| !part.trim().is_empty())
+                .collect::<Vec<_>>().join("\n\n"),
         )
     });
     let references = draft.packet.references.iter().map(|entry| {

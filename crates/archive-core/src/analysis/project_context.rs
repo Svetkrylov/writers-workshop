@@ -46,9 +46,9 @@ impl<'a> ProjectContext<'a> {
         }
     }
 
-    pub fn select<'b>(
+    pub fn select<'b, 'text>(
         &'b self,
-        snippets: impl Iterator<Item = &'b str>,
+        snippets: impl Iterator<Item = &'text str>,
         limit: usize,
         anchor: Option<(&str, RangeInclusive<u32>)>,
     ) -> Vec<&'b ProjectCard<'a>> {
@@ -175,6 +175,11 @@ impl<'a> ProjectContext<'a> {
 
 pub(super) fn clip(value: &str, limit: usize) -> String {
     value.chars().take(limit).collect()
+}
+
+pub(super) fn mentions_name(text: &str, name: &str) -> bool {
+    let tokens = words(name);
+    !tokens.is_empty() && name_score(&tokens, &words(text)).is_some()
 }
 
 fn words(text: &str) -> Vec<String> {

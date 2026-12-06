@@ -8,16 +8,20 @@ pub struct Chapter {
 }
 
 pub fn find(body: &str) -> Vec<Chapter> {
-    let paragraphs: Vec<_> = body
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let mut headings: Vec<_> = paragraphs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| Some(((index + 1) as u32, number(line)?, *line)))
-        .collect();
+    let mut headings = Vec::new();
+    let mut epilogues = Vec::new();
+    let mut count = 0;
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        count += 1;
+        let heading = line.trim_matches(['#', '*', '_', ' ']);
+        if let Some(number) = number(heading) {
+            headings.push((count, number, heading));
+        } else if heading.eq_ignore_ascii_case("epilogue")
+            || (heading.len() == "эпилог".len() && heading.to_lowercase() == "эпилог")
+        {
+            epilogues.push(count);
+        }
+    }
 
     // Imported EPUBs can contain a contiguous list of headings followed by the book itself.
     let contents = headings
@@ -39,20 +43,17 @@ pub fn find(body: &str) -> Vec<Chapter> {
         .iter()
         .enumerate()
         .map(|(index, &(start, number, title))| {
-            let next = headings
-                .get(index + 1)
-                .map_or(paragraphs.len() as u32 + 1, |entry| entry.0);
-            let end = (start..next - 1)
-                .find(|&p| {
-                    let heading = paragraphs[p as usize]
-                        .trim_matches(['#', '*', '_', ' '])
-                        .to_lowercase();
-                    matches!(heading.as_str(), "эпилог" | "epilogue")
-                })
-                .unwrap_or(next - 1);
+            let next = headings.get(index + 1).map_or(count + 1, |entry| entry.0);
+            let first_epilogue = epilogues.partition_point(|&paragraph| paragraph <= start);
+            let end = epilogues
+                .get(first_epilogue)
+                .copied()
+                .unwrap_or(next)
+                .min(next)
+                - 1;
             Chapter {
                 number,
-                title: title.trim_matches(['#', '*', '_', ' ']).into(),
+                title: title.into(),
                 paragraphs: start..=end,
             }
         })
@@ -95,23 +96,26 @@ pub fn select(chapters: &[Chapter], input: &str) -> Result<Vec<RangeInclusive<u3
 }
 
 fn number(line: &str) -> Option<u32> {
-    let heading = line
-        .trim_matches(['#', '*', '_', ' '])
-        .to_lowercase()
-        .replace('ё', "е");
-    let rest = heading
-        .strip_prefix("глава ")
-        .or_else(|| heading.strip_prefix("chapter "))?
-        .trim_start();
+    let line = line.trim_matches(['#', '*', '_', ' ']);
+    let rest = if line.starts_with(['c', 'C']) {
+        let (prefix, rest) = line.split_at_checked("chapter ".len())?;
+        prefix.eq_ignore_ascii_case("chapter ").then_some(rest)?
+    } else if line.starts_with(['г', 'Г']) {
+        let (prefix, rest) = line.split_at_checked("глава ".len())?;
+        (prefix.to_lowercase() == "глава ").then_some(rest)?
+    } else {
+        return None;
+    }
+    .trim_start();
     let boundary = rest
         .find(['.', ':', '-', '—', '–', '·'])
         .unwrap_or(rest.len());
-    let label = rest[..boundary].trim();
+    let label = rest[..boundary].trim().to_lowercase().replace('ё', "е");
     label
         .parse::<u32>()
         .ok()
         .filter(|n| *n > 0)
-        .or_else(|| ordinal(label))
+        .or_else(|| ordinal(&label))
 }
 
 fn ordinal(label: &str) -> Option<u32> {

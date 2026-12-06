@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod analysis_checkpoint;
 mod card_media;
 mod catalog;
 mod connections;
@@ -27,6 +28,7 @@ mod model_workflow;
 #[cfg(all(test, windows))]
 mod onboarding_capture;
 mod settings;
+mod shortcuts;
 mod timeline;
 mod typography;
 mod view;
@@ -62,6 +64,12 @@ slint::include_modules!();
 
 const APP_ID: &str = "app.writerarchive.desktop";
 
+struct ArchiveChange {
+    project: String,
+    card: String,
+    archived: bool,
+}
+
 struct App {
     store: SettingsStore,
     preferences: Preferences,
@@ -87,6 +95,12 @@ struct App {
     local_storage: PathBuf,
     local_job: Option<model_workflow::LocalJob>,
     local_drafts: HashMap<String, model_workflow::PendingAnalysis>,
+    analysis_draft_ids: Vec<String>,
+    analysis_selection_anchor: Option<usize>,
+    analysis_selection_undo: Vec<std::collections::HashSet<String>>,
+    analysis_selection_redo: Vec<std::collections::HashSet<String>>,
+    archive_undo: Vec<ArchiveChange>,
+    archive_redo: Vec<ArchiveChange>,
     model_timer: slint::Timer,
     transfer_job: Option<export::Job>,
     writing: writing_workflow::WritingState,
@@ -138,6 +152,12 @@ impl App {
             local_storage: root.join("inference"),
             local_job: None,
             local_drafts: HashMap::new(),
+            analysis_draft_ids: Vec::new(),
+            analysis_selection_anchor: None,
+            analysis_selection_undo: Vec::new(),
+            analysis_selection_redo: Vec::new(),
+            archive_undo: Vec::new(),
+            archive_redo: Vec::new(),
             model_timer: slint::Timer::default(),
             transfer_job: None,
             writing: writing_workflow::WritingState::default(),
@@ -342,6 +362,7 @@ impl App {
     }
 
     fn setup_fields(&mut self, window: &ArchiveWindow) {
+        self.show_shortcuts(window);
         self.show_languages(window);
         let panel_widths = &self.preferences.panel_widths;
         let widths = PanelWidths::new(
@@ -351,6 +372,10 @@ impl App {
             panel_widths.writing_collapsed,
         );
         window.set_sidebar_preferred(widths.sidebar);
+        window.set_sidebar_collapsed(self.preferences.sidebar_collapsed);
+        let (left, right) = self.preferences.analysis_panel_split.unwrap_or((33, 29));
+        window.set_analysis_left(left.clamp(15, 70));
+        window.set_analysis_right(right.clamp(15, 70));
         window.set_catalog_preferred(widths.catalog);
         window.set_writing_list_preferred(widths.writing);
         window.set_writing_list_collapsed(widths.writing_collapsed);
@@ -1121,6 +1146,8 @@ impl App {
         self.persist(next)?;
         if let Some(next) = next_archive {
             self.archive = next;
+            self.archive_undo.clear();
+            self.archive_redo.clear();
             self.configure_projects(window, None)?;
         }
         if storage {
@@ -1891,10 +1918,30 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
             .iter()
             .find(|entry| entry.id == state.selection)
             .ok_or("Выберите запись.")?;
-        state
-            .archive
-            .set_archived(&world.project.id, &entry.id, !entry.archived)?;
+        let change = ArchiveChange {
+            project: world.project.id.clone(), card: entry.id.clone(), archived: entry.archived,
+        };
+        state.archive.set_archived(&change.project, &change.card, !change.archived)?;
+        state.archive_undo.push(change);
+        state.archive_redo.clear();
         state.reload(&ui)
+    });
+    bind!(window, app, on_undo_archive_change, |state, ui, redo| {
+        let Some(world) = &state.world else { return Ok(()) };
+        let (from, to) = if redo {
+            (&mut state.archive_redo, &mut state.archive_undo)
+        } else {
+            (&mut state.archive_undo, &mut state.archive_redo)
+        };
+        if let Some(index) = from.iter().rposition(|change| change.project == world.project.id) {
+            let change = &from[index];
+            state.archive.set_archived(&change.project, &change.card, change.archived)?;
+            let mut change = from.remove(index);
+            change.archived = !change.archived;
+            to.push(change);
+            state.reload(&ui)?;
+        }
+        Ok(())
     });
     bind!(window, app, on_import_source, |state, ui| {
         if let Some(path) = rfd::FileDialog::new()
@@ -2011,7 +2058,30 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
             ui.get_writing_list_preferred(),
             ui.get_writing_list_collapsed(),
         );
+        next.sidebar_collapsed = ui.get_sidebar_collapsed();
+        next.analysis_panel_split = Some((ui.get_analysis_left(), ui.get_analysis_right()));
         state.persist(next)
+    });
+    bind!(window, app, on_edit_shortcut, |_state, ui, index, binding| {
+        let rows = ui.get_shortcut_rows();
+        if let Some(mut row) = rows.row_data(index as usize) {
+            row.binding = binding;
+            rows.set_row_data(index as usize, row);
+        }
+        Ok(())
+    });
+    bind!(window, app, on_save_shortcuts, |state, ui, reset| {
+        state.save_shortcuts(&ui, reset)
+    });
+    window.on_shortcut_action({
+        let app = Rc::clone(&app);
+        move |event| {
+            app.borrow().shortcut_action(&event.text, event.modifiers.control || event.modifiers.meta,
+                event.modifiers.shift, event.modifiers.alt)
+        }
+    });
+    bind!(window, app, on_undo_analysis_marks, |state, ui, redo| {
+        state.undo_analysis_marks(&ui, redo)
     });
     bind!(window, app, on_browse_folder, |state, ui, export| {
         let mut dialog = rfd::FileDialog::new();
@@ -2119,18 +2189,19 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
         state.pause_analysis(&ui, paused)
     });
     bind!(window, app, on_discard_analysis, |state, ui| {
-        state.discard_analysis(&ui);
-        Ok(())
+        state.discard_analysis(&ui)
     });
     bind!(
         window,
         app,
         on_mark_analysis_item,
-        |state, ui, index, checked| {
-            state.mark_analysis_item(&ui, index, checked);
-            Ok(())
+        |state, ui, index, checked, mode| {
+            state.mark_analysis_item(&ui, index, checked, mode)
         }
     );
+    bind!(window, app, on_select_analysis_draft, |state, ui, index| {
+        state.select_analysis_draft(&ui, index)
+    });
     bind!(window, app, on_apply_analysis, |state, ui| {
         state.apply_analysis(&ui)
     });

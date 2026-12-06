@@ -11,7 +11,8 @@ import { Palette } from "std-widgets.slint";
 import { AboutDialog, AboutNotice } from "about.slint";
 export { AboutNotice }
 import { ActionButton, Caption, HeaderButton, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
-import { ColourField, SettingsView } from "settings.slint";
+import { ColourField, SettingsView, ShortcutRow } from "settings.slint";
+export { ShortcutRow }
 import { WelcomeWizard } from "onboarding.slint";
 import { CardTags, CatalogManager, TagChoice } from "catalog.slint";
 import { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode, GraphView } from "graph.slint";
@@ -23,6 +24,7 @@ import { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest } from "manus
 export { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest }
 import { AnalysisItem, AnalysisView, LocalAdvice, LocalConfig } from "local_model.slint";
 import { AnalysisConfig, AnalysisFragments, AnalysisHelp, AnalysisSettings } from "analysis_settings.slint";
+import { RemovalDialog } from "removal_dialog.slint";
 export { Style, ColourField, TagChoice, AnalysisItem, LocalAdvice, LocalConfig }
 export { AnalysisConfig, AnalysisFragments }
 export { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode }
@@ -85,6 +87,7 @@ export component ArchiveWindow inherits Window {
     in property <string> diagnostics-preview;
     in property <string> diagnostics-status;
     in-out property <int> sidebar-preferred: 220;
+    in-out property <bool> sidebar-collapsed;
     in-out property <int> catalog-preferred: 210;
     in-out property <int> writing-list-preferred: 228;
     in-out property <bool> writing-list-collapsed;
@@ -96,7 +99,14 @@ export component ArchiveWindow inherits Window {
     private property <int> writing-colour-end;
     private property <length> content-padding: min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
     private property <length> sidebar-max: clamp(root.width - 620px, 220px, 440px);
-    private property <length> sidebar-width: clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max);
+    private property <float> sidebar-reveal: root.sidebar-collapsed ? 0 : 1;
+    animate sidebar-reveal { duration: 180ms; easing: ease-in-out; }
+    private property <length> sidebar-width: 48px
+        + root.sidebar-reveal * (clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max) - 48px);
+    function toggle-sidebar() {
+        root.sidebar-collapsed = !root.sidebar-collapsed;
+        root.save-panel-widths();
+    }
     private property <length> workspace-width: root.width - root.sidebar-width - 2 * root.content-padding;
     private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
     private property <length> catalog-max: clamp(root.width - root.sidebar-width - 2 * root.content-padding
@@ -387,6 +397,11 @@ export component ArchiveWindow inherits Window {
     in-out property <string> analysis-title;
     in-out property <string> analysis-text;
     in property <bool> analysis-has-draft;
+    in-out property <bool> analysis-history;
+    in property <[string]> analysis-history-titles;
+    in-out property <int> analysis-history-index: -1;
+    in-out property <int> analysis-left: 33;
+    in-out property <int> analysis-right: 29;
     in property <[AnalysisItem]> analysis-items;
     in-out property <string> analysis-detail;
     in property <string> analysis-notes;
@@ -463,10 +478,80 @@ export component ArchiveWindow inherits Window {
     callback refresh-analysis-chapters();
     callback pause-analysis(bool);
     callback discard-analysis();
-    callback mark-analysis-item(int, bool);
+    callback mark-analysis-item(int, bool, int);
+    callback select-analysis-draft(int);
     callback apply-analysis();
+    in property <[ShortcutRow]> shortcut-rows;
+    callback edit-shortcut(int, string);
+    callback save-shortcuts(bool);
+    callback shortcut-action(KeyEvent) -> string;
+    callback undo-analysis-marks(bool);
+    callback undo-archive-change(bool);
+    private property <int> find-request;
+    function key-action(event: KeyEvent) -> string {
+        return root.shortcut-action(event);
+    }
 
-    if !root.onboarding-open : HorizontalLayout {
+    function save-current() -> bool {
+        if root.form > 0 && root.form < 5 { root.save-draft(); return true; }
+        if root.form != 0 { return false; }
+        if root.page == 6 { root.save-writing(); return true; }
+        if root.page == 5 && root.analysis-history && root.analysis-marked > 0 {
+            root.apply-analysis(); return true;
+        }
+        if root.page == 7 && root.map-pin-edit.record != "" { root.save-map-pin(); return true; }
+        if root.page == 4 {
+            if root.settings-tab == 17 { root.save-shortcuts(false); }
+            else if root.settings-tab <= 2 { root.save-appearance(); }
+            else if root.settings-tab == 3 || root.settings-tab == 10 { root.save-storage(root.settings-tab == 10); }
+            else if root.settings-tab == 4 || root.settings-tab == 5 { root.save-connection(root.settings-tab == 5); }
+            else if root.settings-tab == 6 { root.save-prompts(); }
+            else if root.settings-tab == 7 { root.save-local-profile(); }
+            else if root.settings-tab == 8 { root.save-writing-options(); }
+            else if root.settings-tab == 11 { root.save-writing-prompt(); }
+            else if root.settings-tab == 16 { root.save-map-zoom(); }
+            else { return false; }
+            return true;
+        }
+        return false;
+    }
+
+    if !root.onboarding-open : FocusScope {
+        width: parent.width; height: parent.height;
+        capture-key-pressed(event) => {
+            if event.repeat { return reject; }
+            let action = root.key-action(event);
+            if action == "save" && root.save-current() { return accept; }
+            if action == "sidebar" { root.toggle-sidebar(); return accept; }
+            if action == "new" && root.form == 0 {
+                if !root.has-project { root.begin-edit(1); }
+                else if root.page == 6 { root.new-writing(false); }
+                else { root.begin-edit(2); }
+                return accept;
+            }
+            if action == "export" && root.form == 0 && root.has-project && !root.project-transfer-busy {
+                root.export-project(); return accept;
+            }
+            if action == "find" && root.form == 0 && root.has-project {
+                if root.page != 6 { root.page = 0; }
+                root.find-request += 1; return accept;
+            }
+            return reject;
+        }
+        key-pressed(event) => {
+            let action = root.key-action(event);
+            if root.page == 5 && root.form == 0 && root.analysis-history && root.analysis-has-draft {
+                if action == "select" { root.mark-analysis-item(0, true, 2); return accept; }
+                if action == "undo" || action == "redo" {
+                    root.undo-analysis-marks(action == "redo"); return accept;
+                }
+            }
+            if root.form == 0 && root.page <= 2 && (action == "undo" || action == "redo") {
+                root.undo-archive-change(action == "redo"); return accept;
+            }
+            return reject;
+        }
+    HorizontalLayout {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -474,9 +559,11 @@ export component ArchiveWindow inherits Window {
         Rectangle {
             width: root.sidebar-width;
             background: Style.sidebar;
-            VerticalLayout {
+            clip: true;
+            if !root.sidebar-collapsed : VerticalLayout {
                 padding: 14px;
                 spacing: 9px;
+                padding-top: 48px;
                 HorizontalLayout {
                     spacing: 6px;
                     Image { source: @image-url("../../packaging/windows/branding/02-drafting-bench.svg"); width: 26px; height: 26px; }
@@ -527,6 +614,22 @@ export component ArchiveWindow inherits Window {
                     icon-image: @image-url("icons/settings.svg"); text: I18n.tr("Настройки");
                     selected: root.page == 4 && root.form == 0;
                     clicked => { root.form = 0; root.page = 4; }
+                }
+            }
+            ActionButton {
+                x: parent.width - 39px;
+                y: 7px;
+                width: 30px; height: 30px; compact: true;
+                accessible-label: I18n.tr(root.sidebar-collapsed ? "Развернуть боковое меню" : "Свернуть боковое меню");
+                clicked => { root.toggle-sidebar(); }
+                Image {
+                    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                    width: abs(2 * root.sidebar-reveal - 1) * 15px;
+                    height: 15px;
+                    source: root.sidebar-reveal >= 0.5 ? @image-url("icons/chevron-left.svg")
+                        : @image-url("icons/chevron-right.svg");
+                    image-fit: fill;
+                    colorize: Style.accent;
                 }
             }
         }
@@ -645,6 +748,9 @@ export component ArchiveWindow inherits Window {
                 spacing: Style.spacing * 1px;
                 Text { text: I18n.tr("Настройки"); color: Style.ink; font-family: Style.reading-font; font-size: 31px; font-weight: 660; }
                 SettingsView {
+                    shortcut-rows: root.shortcut-rows;
+                    edit-shortcut(index, binding) => { root.edit-shortcut(index, binding); }
+                    save-shortcuts(reset) => { root.save-shortcuts(reset); }
                     vertical-stretch: 1;
                     tab <=> root.settings-tab;
                     interface-languages: root.interface-languages;
@@ -748,6 +854,8 @@ export component ArchiveWindow inherits Window {
                 }
             }
             if root.form == 0 && root.page == 6 && root.has-project : WritingView {
+                find-request: root.find-request;
+                shortcut(event) => { return root.key-action(event); }
                 vertical-stretch: 1;
                 width: root.workspace-width;
                 list-preferred <=> root.writing-list-preferred;
@@ -909,6 +1017,11 @@ export component ArchiveWindow inherits Window {
                 fragment: root.analysis-fragment;
                 busy: root.local-busy;
                 has-draft: root.analysis-has-draft;
+                history <=> root.analysis-history;
+                draft-titles: root.analysis-history-titles;
+                draft-index <=> root.analysis-history-index;
+                left-share <=> root.analysis-left;
+                right-share <=> root.analysis-right;
                 items: root.analysis-items;
                 detail <=> root.analysis-detail;
                 notes: root.analysis-notes;
@@ -921,9 +1034,11 @@ export component ArchiveWindow inherits Window {
                 source-changed => { root.refresh-analysis-chapters(); }
                 pause-job(paused) => { root.pause-analysis(paused); }
                 cancel-job => { root.cancel-local-job(); }
-                toggle-item(index, checked) => { root.mark-analysis-item(index, checked); }
+                toggle-item(index, checked, mode) => { root.mark-analysis-item(index, checked, mode); }
                 apply => { root.apply-analysis(); }
-                discard => { root.discard-analysis(); }
+                choose-draft(index) => { root.select-analysis-draft(index); }
+                save-layout => { root.save-panel-widths(); }
+                discard => { remove-analysis.show(); }
             }
             if root.form == 0 && root.page != 4 && !root.has-project : VerticalLayout {
                 alignment: center;
@@ -969,6 +1084,7 @@ export component ArchiveWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         SearchField {
+                            focus-request: root.find-request;
                             placeholder-text: I18n.tr("Название, псевдоним, описание или тег");
                             text <=> root.query;
                             edited => { root.refresh-view(); }
@@ -1260,8 +1376,9 @@ export component ArchiveWindow inherits Window {
             if root.status != "" : Caption { text: I18n.tr(root.status); }
         }
     }
+    }
 
-    if !root.onboarding-open : PanelDivider {
+    if !root.onboarding-open && !root.sidebar-collapsed : PanelDivider {
         x: root.sidebar-width - self.width / 2;
         width: 10px;
         height: parent.height;
@@ -1271,6 +1388,14 @@ export component ArchiveWindow inherits Window {
         maximum: root.sidebar-max;
         resize(next) => { root.sidebar-preferred = round(next / 1px); }
         commit => { root.save-panel-widths(); }
+    }
+
+    remove-analysis := RemovalDialog {
+        x: max(0px, (root.width - self.width) / 2);
+        y: max(0px, (root.height - self.height) / 2);
+        title: I18n.tr("Удалить черновик анализа?");
+        detail: I18n.tr("Черновик и его заметки будут удалены. Уже сохранённые карточки останутся в проекте.");
+        confirm => { root.discard-analysis(); }
     }
 
     if root.palette-popup-index >= 0 && root.palette-popup-index < root.colours.length : ColourDialog {

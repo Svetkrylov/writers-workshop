@@ -3,7 +3,7 @@ import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
 import { ComboBox } from "controls.slint";
 import { I18n } from "i18n.slint";
 import { Slider } from "std-widgets.slint";
-import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+import { ActionButton, Caption, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
 
 export struct LocalConfig {
     server: string, model: string, gpu: bool, context-tokens: int, cache-index: int, reserve-index: int,
@@ -213,6 +213,13 @@ export component AnalysisView inherits VerticalLayout {
     in property <string> fragment;
     in property <bool> busy;
     in property <bool> has-draft;
+    in-out property <bool> history;
+    in property <[string]> draft-titles;
+    in-out property <int> draft-index;
+    in-out property <int> left-share;
+    in-out property <int> right-share;
+    callback choose-draft(int);
+    callback save-layout();
     in property <[AnalysisItem]> items;
     in-out property <string> detail;
     in property <string> notes;
@@ -225,7 +232,7 @@ export component AnalysisView inherits VerticalLayout {
     callback source-changed();
     callback pause-job(bool);
     callback cancel-job();
-    callback toggle-item(int, bool);
+    callback toggle-item(int, bool, int);
     callback apply();
     callback discard();
     spacing: Style.spacing * 1px;
@@ -233,11 +240,11 @@ export component AnalysisView inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         SectionTitle {
-            text: root.has-draft ? I18n.tr("Проверка черновика") : root.via-api ? I18n.tr("Анализ через API") : I18n.tr("Локальный анализ");
+            text: root.history ? I18n.tr("Проверка черновика") : root.via-api ? I18n.tr("Анализ через API") : I18n.tr("Локальный анализ");
             vertical-alignment: center;
         }
         Rectangle { horizontal-stretch: 1; }
-        if !root.has-draft : ActionButton {
+        if !root.history : ActionButton {
             icon-image: @image-url("icons/settings.svg");
             text: I18n.tr("Настройки");
             enabled: !root.busy;
@@ -250,13 +257,19 @@ export component AnalysisView inherits VerticalLayout {
             clicked => { root.help(); }
         }
     }
-    if !root.has-draft : Caption {
+    HorizontalLayout {
+        spacing: 6px;
+        ActionButton { text: I18n.tr("Новый анализ"); selected: !root.history; clicked => { root.history = false; } }
+        ActionButton { text: I18n.tr("Черновики анализа"); selected: root.history; clicked => { root.history = true; } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if !root.history : Caption {
         text: (root.via-api ? (root.api-model == "" ? I18n.tr("Внешний API") : root.api-model)
             : (root.model-name == "" ? I18n.tr("Локальная модель") : root.model-name))
             + " · " + I18n.tr(root.preset == 0 ? "Быстрый" : root.preset == 2 ? "Подробный" : "Сбалансированный")
             + " · " + (root.fragment == "" ? I18n.tr("Авто") : root.fragment + " " + I18n.tr("КиБ"));
     }
-    if !root.has-draft : VerticalLayout {
+    if !root.history : VerticalLayout {
         vertical-stretch: root.source-index <= 0 ? 1 : 0;
         spacing: 8px;
         fields-scroll := ScrollView {
@@ -353,16 +366,31 @@ export component AnalysisView inherits VerticalLayout {
             Rectangle { horizontal-stretch: 1; }
         }
     }
-    if root.has-draft : VerticalLayout {
+    if root.history && !root.has-draft : Caption { text: I18n.tr("Черновиков анализа пока нет."); }
+    if root.history && root.has-draft : HorizontalLayout {
         spacing: 8px;
-        if root.items.length == 0 : Caption { text: I18n.tr("Проверяемых предложений пока нет."); }
-        if root.items.length > 0 : HorizontalLayout {
-            spacing: 8px;
-            vertical-stretch: 1;
+        picker := ComboBox {
+            model: root.draft-titles;
+            current-index <=> root.draft-index;
+            selected => { root.choose-draft(picker.current-index); }
+        }
+        ActionButton { text: I18n.tr("Отметить все"); clicked => { root.toggle-item(0, true, 2); } }
+        ActionButton { text: I18n.tr("Снять все отметки"); clicked => { root.toggle-item(0, false, 2); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if root.history && root.has-draft : HorizontalLayout {
+        vertical-stretch: 1;
+        min-height: 100px;
+        property <length> usable: max(1px, self.width - 20px);
+        property <length> pane-min: min(154px, self.usable / 3);
+        property <length> left: clamp(self.usable * root.left-share / 100, self.pane-min, self.usable - 2 * self.pane-min);
+        property <length> right: clamp(self.usable * root.right-share / 100, self.pane-min, self.usable - self.left - self.pane-min);
+        VerticalLayout {
+            width: parent.left;
+            spacing: 5px;
+            Caption { text: I18n.tr("Предложения анализа"); }
             Surface {
-                min-width: 220px;
-                preferred-width: 330px;
-                horizontal-stretch: 1;
+                vertical-stretch: 1;
                 ScrollView {
                     horizontal-scrollbar-policy: always-off;
                     content-width: self.visible-width;
@@ -371,45 +399,80 @@ export component AnalysisView inherits VerticalLayout {
                         spacing: 5px;
                         for item[index] in root.items : HorizontalLayout {
                             spacing: 6px;
-                            height: Style.button-size * 1px;
                             CheckBox {
+                                width: 28px;
                                 text: "";
                                 accessible-label: I18n.tr("Отметить ") + item.title;
                                 checked: item.checked;
                                 enabled: item.selectable;
-                                toggled => { root.toggle-item(index, self.checked); }
+                                toggled => { root.toggle-item(index, self.checked, self.range-toggle ? 1 : 0); }
                             }
                             ActionButton {
                                 text: item.title + " · " + I18n.tr(item.category);
+                                wrap-label: false;
+                                min-width: 0px;
                                 selected: root.row-index == index;
                                 horizontal-stretch: 1;
+                                modified-click(shift, control) => {
+                                    if item.selectable && (shift || control) {
+                                        root.toggle-item(index, !item.checked, shift ? 1 : 0);
+                                    }
+                                }
                                 clicked => { root.row-index = index; root.detail = item.detail; }
                             }
                         }
-                        Rectangle { vertical-stretch: 1; }
                     }
                 }
             }
+        }
+        PanelDivider {
+            width: 10px;
+            label: I18n.tr("Ширина списка предложений");
+            value: parent.left;
+            minimum: parent.pane-min;
+            maximum: parent.usable - parent.right - parent.pane-min;
+            resize(next) => { root.left-share = round(100 * next / parent.usable); }
+            commit => { root.save-layout(); }
+        }
+        VerticalLayout {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            spacing: 5px;
+            Caption { text: I18n.tr("Карточка и цитаты"); }
             TextEdit {
                 text: I18n.tr(root.detail); read-only: true; wrap: word-wrap;
-                font-size: Style.text-size * 1px; min-width: 220px; horizontal-stretch: 2;
+                font-size: Style.text-size * 1px; min-width: 0px; vertical-stretch: 1;
             }
         }
-        if root.notes != "" : VerticalLayout {
+        PanelDivider {
+            width: 10px;
+            label: I18n.tr("Ширина заметок к проверке");
+            value: parent.usable - parent.right;
+            minimum: parent.left + parent.pane-min;
+            maximum: parent.usable - parent.pane-min;
+            resize(next) => { root.right-share = round(100 * (parent.usable - next) / parent.usable); }
+            commit => { root.save-layout(); }
+        }
+        VerticalLayout {
+            width: parent.right;
             spacing: 5px;
             Caption { text: I18n.tr("Заметки к проверке"); }
-            TextEdit { text: I18n.tr(root.notes); read-only: true; wrap: word-wrap; height: 94px; }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            ActionButton { text: I18n.tr("Начать новый разбор"); enabled: !root.busy; clicked => { root.discard(); } }
-            ActionButton {
-                text: I18n.tr("Сохранить отмеченные (") + root.marked + ")";
-                primary: true; enabled: !root.busy && root.marked > 0; clicked => { root.apply(); }
+            TextEdit {
+                text: I18n.tr(root.notes); read-only: true; wrap: word-wrap; min-width: 0px;
+                placeholder-text: I18n.tr("Заметок к проверке нет.");
+                font-size: Style.text-size * 1px; vertical-stretch: 1;
             }
-            Rectangle { horizontal-stretch: 1; }
         }
     }
+    if root.history && root.has-draft : HorizontalLayout {
+        spacing: 8px;
+        ActionButton {
+            text: I18n.tr("Сохранить отмеченные (") + root.marked + ")";
+            primary: true; enabled: root.marked > 0; clicked => { root.apply(); }
+        }
+        ActionButton { text: I18n.tr("Удалить черновик…"); clicked => { root.discard(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
     Caption { text: I18n.tr(root.status); visible: root.status != ""; }
-    if !root.has-draft && root.source-index > 0 : Rectangle { vertical-stretch: 1; }
+    if !root.history && root.source-index > 0 : Rectangle { vertical-stretch: 1; }
 }

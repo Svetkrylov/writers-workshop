@@ -1,5 +1,21 @@
 # Changelog / История изменений
 
+## 0.3.14 — 2026-12-06
+
+### Русский
+
+- **Черновики анализа.** Разборы остаются доступны после перезапуска. Можно отметить предложения по одному или диапазоном, сохранить выбранное и позже вернуться к остальным. Черновики входят в экспорт проекта.
+- **Восстановление анализа.** При повторном запуске того же разбора приложение использует сохранённые ответы на совпадающие запросы. Для источников заголовки глав и ссылки на исходные абзацы сохраняются при анализе текста до 32 МиБ.
+- **Качество разбора.** Улучшена сверка цитат, предположений и принадлежности фактов. В быстром пресете параллельные запросы сохраняют порядок хронологии.
+- **Интерфейс.** Добавлены настраиваемые горячие клавиши, сочетания для отметки предложений и сворачиваемое боковое меню.
+
+### English
+
+- **Analysis drafts.** Drafts remain available after restart. Mark suggestions individually or by range, save the selected items, and return to the rest later. Project exports include drafts.
+- **Analysis recovery.** Rerunning the same analysis reuses saved responses to matching requests. Analysis retains chapter selection and references to original paragraphs for sources up to 32 MiB.
+- **Analysis quality.** Improved checks for quotations, tentative claims, and fact attribution. The Quick preset preserves timeline order when requests run in parallel.
+- **Interface.** Added configurable keyboard shortcuts, keyboard modifiers for marking suggestions, and a collapsible sidebar.
+
 ## 0.3.13 — 2026-12-04
 
 ### Русский

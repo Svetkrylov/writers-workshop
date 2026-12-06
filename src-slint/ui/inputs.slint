@@ -244,6 +244,7 @@ export component CheckBox inherits Rectangle {
     private property <length> box-size: root.compact ? 18px : 22px;
     private property <length> label-gap: root.text == "" ? 0px : root.compact ? 5px : 7px;
     callback toggled();
+    out property <bool> range-toggle: touch.shift-down;
 
     min-height: max(root.compact ? root.box-size : 24px, title.preferred-height + 6px);
     preferred-width: title.preferred-width + root.box-size + root.label-gap;
@@ -310,7 +311,15 @@ export component CheckBox inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
-        clicked => { if root.focus-on-click { keys.focus(); } root.toggle(); }
+        property <bool> shift-down;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { self.shift-down = event.modifiers.shift; }
+        }
+        clicked => {
+            if root.focus-on-click { keys.focus(); }
+            root.toggle();
+            self.shift-down = false;
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 [Русский](README.md)
 
-A desktop workspace for writers. Draft manuscripts, keep notes, and organize the world of your story in a single project. Follow events on a timeline, explore character relationships, and pin locations on a map. Projects are stored on your computer.
+A desktop workspace for writing and source-based research. Draft a manuscript, build a catalog, and cross-reference events, relationships, and places in one project. The app is available in English and Russian.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/v1.19.0/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
 
@@ -15,27 +15,20 @@ A desktop workspace for writers. Draft manuscripts, keep notes, and organize the
 3. Launch the app and choose an interface language. English and Russian are built in.
 4. Open **The Northern Crown** or start a new project. The sample includes a manuscript, cards with source references, a timeline, a relationship graph, and maps with markers.
 
-## Work on a project
+## Features
 
-- **Manuscripts and notes.** Write and format text, find and replace phrases, and create cards from selected passages. Export manuscripts as DOCX, Markdown, TXT, EPUB, or FB2.
-- **Catalog.** Keep track of characters, locations, organizations, and other world details. Create custom card types, subcategories, and tags, then add facts, quotations, and images.
-- **Timeline, relationships, and maps.** Record dates and relative event order, explore relationships in a graph, and link cards to map markers.
-- **Sources.** Import TXT, Markdown, DOCX, EPUB, and FB2 for reading and analysis.
-- **Project transfer.** Export a `.writerproj` archive. On the other computer, open **New project** and click **Import project…**.
+- **Manuscripts and notes.** Write and format text, find and replace phrases, and turn a selected passage into a catalog card. Export manuscripts as DOCX, Markdown, TXT, EPUB, or FB2.
+- **Sources and catalog.** Import TXT, Markdown, DOCX, EPUB, and FB2. Keep cards for people, places, organizations, and other subjects. Create custom types, subcategories, and tags, then add facts, quotations, and images. Paragraph references take you back to the original passage when you check a fact.
+- **Timeline and relationship graph.** Record events with dates or in relative order, connect them to participants, and explore relationships between cards in a graph. Follow a story arc or reconstruct a sequence of events.
+- **Maps.** Add map images or diagrams, place markers, and link them to cards. Scroll to zoom and drag to pan. Set your preferred zoom range in Settings.
+- **Text analysis.** The optional analysis tool suggests cards, facts, events, and relationships with quotations you can check. Analyze an entire source, individual chapters, or chapter ranges. A second pass can use existing catalog records. Save selected suggestions in batches and return to the rest under **Analysis drafts**. Use a local GGUF model via `llama-server` or connect an OpenAI-compatible API. When you select an external API, the app sends the selected text and relevant project information to that server. API keys and passwords are stored in the operating system's credential store.
+- **Project transfer and management.** Export a `.writerproj` archive and open it on another computer through **New project → Import project…**. Customize keyboard shortcuts and remove projects from the list in Settings. Databases for removed projects stay in the storage folder under `.deleted-projects`.
 
-## Offline work and text analysis
+## Who it's for
 
-Remove a project from the list under **Settings → Storage → Database**. Its database stays in the `.deleted-projects` folder inside storage. Use the mouse wheel to zoom maps and drag to pan. Set the zoom range under **Settings → Maps → Map viewer**.
-
-Editing, browsing, searching, and saving projects work offline. To analyze text, connect an existing `llama-server` and a GGUF model or download compatible files under **Settings → Language models → Local model**. Open **Analysis**, select a source or paste an excerpt, then check the proposed records, facts, and relationships against their quotations before saving.
-
-In **Analysis**, open **Settings** to choose the engine, language, preset, and fragment size. The exclamation-mark button opens help. Sizes range from 1 to 12 KiB of UTF-8 text, or up to 24 KiB for **Quick** with an external API. Leave a field blank for Auto. The local engine also accounts for the available context. **Quick** extracts records and a timeline in two requests per fragment. **Balanced** and **Detailed** check for missed scene endings and review suggestions in batches of up to eight and four, respectively. To save suggested tags and inferred participation links, choose a preset with model review. The app checks quotations in every preset.
-
-For sources with chapter headings, you can analyze an individual chapter, a range, or a list such as `1, 3–5`. **Reanalyze with project records** compares quotations from the selected chapters with saved records, facts, and relationships. Refinements appear in the draft, and saved suggestions cite paragraphs in the original source. **Pause** stops new requests after the current one, and **Resume** continues in the same session.
-
-When you run analysis through an OpenAI-compatible API, the app sends the selected text and relevant project information to your configured server. API keys and passwords are stored in the operating system's credential store.
-
-Under **Settings → Language models → External API**, you can set the generation limit per analysis request. Auto uses 8,192 tokens for loopback addresses and 3,072 for remote servers. For fragments over 12 KiB, the remote limit rises to 6,144 tokens.
+- **Writers.** Keep character profiles and worldbuilding notes alongside your draft. Check when a character learned a key fact, where they were in a chapter, and how their relationships have changed.
+- **Investigative journalists.** Organize interview transcripts and text documents, track people and organizations, and reconstruct the order of events. When preparing a story, trace a claim back to the quoted paragraph in its source.
+- **Screenwriters.** Compare scene order with the story timeline and track where characters and storylines intersect. Collect location notes alongside the script.
 
 ## Build from source
 
@@ -52,11 +45,11 @@ cargo test --locked --manifest-path crates/archive-core/Cargo.toml
 cargo test --locked --manifest-path src-slint/Cargo.toml
 ```
 
-[Architecture and data formats](SPEC.md) · [Interface translations](src-slint/i18n/README.md)
+[Architecture and data formats](SPEC.md) · [Interface translations](src-slint/i18n/README.md) · [Changelog](CHANGELOG.md)
 
 ## Support the project
 
-If Writer's Workshop helps you with your writing, you can support its development. [Support the project on Boosty](https://boosty.to/key_of_stars)
+If Writer's Workshop helps you with your work, you can support its development. [Support the project on Boosty](https://boosty.to/key_of_stars)
 
 ## License
 

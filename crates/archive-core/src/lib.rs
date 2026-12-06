@@ -1,4 +1,5 @@
 pub mod analysis;
+pub mod analysis_history;
 pub mod ebooks;
 pub mod fonts;
 pub mod maps;

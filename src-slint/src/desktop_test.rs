@@ -7,6 +7,91 @@ use std::{io::BufWriter, time::Duration};
 
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
+fn reviews_drafts_and_uses_configurable_shortcuts_in_native_window() -> Result<()> {
+    use writer_archive_core::{
+        analysis::{pipeline::analyze, PromptOverrides, PromptStage},
+        analysis_history::SavedDraft,
+    };
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("appdata");
+    let config = temp.path().join("config");
+    let archive = Archive::new(data.join("projects"))?;
+    let project = archive.create("Проверка".into(), "".into(), false)?;
+    let body = "Mira is a cartographer.";
+    let mut draft = analyze(body, &PromptOverrides::default(), 8192, None, |stage, _, _, _, _, _| {
+        Ok(match stage {
+            PromptStage::Catalog => serde_json::json!({"cards":[{"kind":"character","title":"Mira",
+                "aliases":[],"facts":[{"field":"Role","value":"cartographer","status":"stated","evidence":[
+                    {"source_id":"source","paragraph":1,"quote":body}]}]}],"review_notes":[]}),
+            PromptStage::Chronology => serde_json::json!({"events":[],"relations":[],"review_notes":[]}),
+            PromptStage::Review => serde_json::json!({"decisions":[],"unresolved":[]}),
+        })
+    })?;
+    draft.notes.push("Проверенные заметки".into());
+    archive.create_analysis_draft(&project.id, &SavedDraft {
+        id: "draft".into(), title: "Глава".into(), body: body.into(), source_id: None, draft,
+        excluded: Default::default(), saved: Default::default(), resolved: Default::default(),
+    })?;
+    let (window, _) = open_window(data.clone(), &config)?;
+    window.set_onboarding_open(false);
+    window.invoke_open_analysis("".into());
+    window.set_analysis_history(true);
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some((|| -> Result<()> {
+                assert!(window.get_analysis_marked() >= 2);
+                snapshot(&window, "analysis-history.png")?;
+                let old = window.get_analysis_left();
+                drag(&window, &[(550.0, 325.0), (600.0, 325.0)]);
+                assert!(window.get_analysis_left() > old);
+                let old_right = window.get_analysis_right();
+                drag(&window, &[(906.0, 325.0), (861.0, 325.0)]);
+                assert!(window.get_analysis_right() > old_right);
+                window.invoke_mark_analysis_item(0, false, 2);
+                assert_eq!(window.get_analysis_marked(), 0);
+                window.invoke_undo_analysis_marks(false);
+                assert!(window.get_analysis_marked() >= 2);
+                window.invoke_edit_shortcut(0, "Ctrl+L".into());
+                window.invoke_save_shortcuts(false);
+                drag(&window, &[(345.0, 168.0)]);
+                let press = |key| {
+                    for text in [Key::Control.into(), slint::SharedString::from(key)] {
+                        window.window().dispatch_event(WindowEvent::KeyPressed { text });
+                    }
+                    for text in [slint::SharedString::from(key), Key::Control.into()] {
+                        window.window().dispatch_event(WindowEvent::KeyReleased { text });
+                    }
+                };
+                press("s");
+                assert!(archive.world(&project.id)?.records.is_empty());
+                press("l");
+                assert_eq!(archive.world(&project.id)?.records.len(), 1);
+                assert!(window.get_analysis_has_draft());
+                assert!(window.get_analysis_notes().contains("Проверенные заметки"));
+                drag(&window, &[(195.0, 21.0)]);
+                assert!(window.get_sidebar_collapsed());
+                let (reopened, _) = open_window(data, &config)?;
+                reopened.invoke_open_analysis("".into());
+                assert!(reopened.get_sidebar_collapsed());
+                assert_eq!(reopened.get_analysis_history_titles().row_count(), 1);
+                assert_eq!(reopened.get_analysis_marked(), 0);
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
 fn project_management_in_native_window() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("appdata");

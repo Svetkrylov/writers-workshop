@@ -1,9 +1,9 @@
-use crate::storage::{invalid, Archive, Result, MAX_SOURCE_BYTES};
+use crate::storage::{invalid, Archive, Result};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const MAX_DOCUMENT_BYTES: usize = MAX_SOURCE_BYTES;
+pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,7 +104,7 @@ impl DocumentContent {
             return Err(invalid("Выберите язык текста в редакторе."));
         }
         self.body = self.body.replace("\r\n", "\n").replace('\r', "\n");
-        if self.body.len() > MAX_SOURCE_BYTES || self.body.contains('\0') {
+        if self.body.len() > MAX_DOCUMENT_BYTES || self.body.contains('\0') {
             return Err(invalid(
                 "Документ должен занимать до 8 МиБ текста без нулевых символов.",
             ));
