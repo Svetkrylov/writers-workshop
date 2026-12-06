@@ -474,5 +474,7 @@ export component AnalysisView inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
     Caption { text: I18n.tr(root.status); visible: root.status != ""; }
-    if !root.history && root.source-index > 0 : Rectangle { vertical-stretch: 1; }
+    if (root.history && !root.has-draft) || (!root.history && root.source-index > 0) : Rectangle {
+        vertical-stretch: 1;
+    }
 }

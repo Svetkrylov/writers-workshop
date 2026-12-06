@@ -74,6 +74,12 @@ fn reviews_drafts_and_uses_configurable_shortcuts_in_native_window() -> Result<(
                 assert_eq!(archive.world(&project.id)?.records.len(), 1);
                 assert!(window.get_analysis_has_draft());
                 assert!(window.get_analysis_notes().contains("Проверенные заметки"));
+                window.set_analysis_has_draft(false);
+                snapshot(&window, "analysis-history-empty.png")?;
+                drag(&window, &[(290.0, 205.0)]);
+                assert!(window.get_analysis_history(), "empty space is outside the tab");
+                drag(&window, &[(290.0, 78.0)]);
+                assert!(!window.get_analysis_history(), "the compact tab is still clickable");
                 drag(&window, &[(195.0, 21.0)]);
                 assert!(window.get_sidebar_collapsed());
                 let (reopened, _) = open_window(data, &config)?;
