@@ -1,7 +1,7 @@
 #define AppName "Writer's Workshop"
 #define AppExe "Writer's Workshop.exe"
 #define AppAuthor "Светозар Крылов"
-#define Version "0.3.15"
+#define Version "0.3.16"
 #define ProjectExtension ".writerproj"
 #define ProjectProgId "WriterWorkshop.Project"
 #define MainIcon "branding\workshop.ico"

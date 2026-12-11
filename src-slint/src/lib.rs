@@ -254,6 +254,8 @@ impl App {
     fn apply_palette(&self, window: &ArchiveWindow) {
         self.apply_palette_style(window);
         window.set_dark(self.appearance.dark);
+        #[cfg(target_os = "android")]
+        let _ = android::set_dark_system_bars(self.appearance.dark);
         window.set_colours(view::rows(
             PALETTE_NAMES
                 .iter()

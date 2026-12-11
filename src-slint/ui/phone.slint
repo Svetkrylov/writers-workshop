@@ -1,0 +1,228 @@
+import { ComboBox } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export component PhoneHeader inherits Rectangle {
+    in property <[string]> projects;
+    in property <int> project-index;
+    in property <bool> can-go-back;
+    callback open-project(int);
+    callback go-back();
+    height: 60px + Style.touch-extra * 1px;
+    background: Style.paper;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 10px;
+        if root.can-go-back : ActionButton {
+            width: 44px;
+            icon-image: @image-url("icons/chevron-left.svg");
+            accessible-label: I18n.tr("Назад");
+            cross-axis-self-alignment: center;
+            clicked => { root.go-back(); }
+        }
+        if !root.can-go-back : Image {
+            source: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
+            width: 32px;
+            height: 32px;
+            cross-axis-self-alignment: center;
+        }
+        if root.projects.length == 0 : Text {
+            text: "Writer's Workshop";
+            font-family: Style.reading-font;
+            font-size: 23px;
+            font-weight: 650;
+            color: Style.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.projects.length > 0 : ComboBox {
+            model: root.projects;
+            current-index: root.project-index;
+            min-width: 0px;
+            horizontal-stretch: 1;
+            cross-axis-self-alignment: center;
+            accessible-label: I18n.tr("Локальные проекты");
+            selected => { root.open-project(self.current-index); }
+        }
+    }
+
+    Rectangle { y: parent.height - 1px; width: parent.width; height: 1px; background: Style.border; }
+}
+
+component PhoneTab inherits Rectangle {
+    in property <string> label;
+    in property <image> glyph;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked();
+    min-width: 0px;
+    horizontal-stretch: 1;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    Rectangle {
+        width: min(parent.width - 6px, 66px);
+        height: 29px;
+        x: (parent.width - self.width) / 2;
+        y: 4px;
+        border-radius: min(Style.rounding + 6, 16) * 1px;
+        background: root.active || tap.pressed ? Style.accent.with-alpha(0.16) : transparent;
+        Image {
+            width: 19px;
+            height: 19px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            source: root.glyph;
+            colorize: root.active ? Style.accent : Style.muted;
+        }
+    }
+
+    Text {
+        y: 34px;
+        width: parent.width;
+        height: parent.height - self.y;
+        text: root.label;
+        color: root.active ? Style.ink : Style.muted;
+        font-size: max(10, Style.text-size - 2) * 1px;
+        font-weight: root.active ? 700 : 550;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    tap := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+export component PhoneNavigation inherits Rectangle {
+    in property <int> page;
+    in property <bool> menu-open;
+    callback select(int);
+    callback toggle-menu();
+    height: 61px + Style.touch-extra * 1px;
+    background: Style.paper;
+
+    Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Style.border; }
+    HorizontalLayout {
+        padding: 5px;
+        spacing: 2px;
+        PhoneTab {
+            label: I18n.tr("Рукописи");
+            glyph: @image-url("icons/writing.svg");
+            active: !root.menu-open && root.page == 6;
+            clicked => { root.select(6); }
+        }
+        PhoneTab {
+            label: I18n.tr("Каталог");
+            glyph: @image-url("icons/catalog.svg");
+            active: !root.menu-open && root.page == 0;
+            clicked => { root.select(0); }
+        }
+        PhoneTab {
+            label: I18n.tr("Хронология");
+            glyph: @image-url("icons/timeline.svg");
+            active: !root.menu-open && root.page == 1;
+            clicked => { root.select(1); }
+        }
+        PhoneTab {
+            label: I18n.tr("Ещё");
+            glyph: @image-url("icons/more.svg");
+            active: root.menu-open || root.page == 2 || root.page == 3 || root.page == 4 || root.page == 5 || root.page == 7;
+            clicked => { root.toggle-menu(); }
+        }
+    }
+}
+
+export component PhoneMenu inherits Rectangle {
+    in property <bool> has-project;
+    in property <bool> transfer-busy;
+    callback select(int);
+    callback new-project();
+    callback import-project();
+    callback export-project();
+    callback open-palette();
+    callback about();
+    background: Style.background;
+    clip: true;
+    TouchArea { }
+
+    ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 12px;
+            alignment: start;
+            Text { text: I18n.tr("Мастерская"); font-family: Style.reading-font; font-size: 30px; font-weight: 670; color: Style.ink; }
+            if root.has-project : Surface {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    ActionButton { max-width: 10000px; text: I18n.tr("Карта"); icon-image: @image-url("icons/map.svg"); clicked => { root.select(7); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("Связи"); icon-image: @image-url("icons/graph.svg"); clicked => { root.select(2); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("Источники"); icon-image: @image-url("icons/source.svg"); clicked => { root.select(3); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("Анализ"); icon-image: @image-url("icons/analyze.svg"); clicked => { root.select(5); } }
+                }
+            }
+            SectionTitle { text: I18n.tr("Локальные проекты"); }
+            Surface {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    ActionButton { max-width: 10000px; text: I18n.tr("Новый проект"); icon-image: @image-url("icons/plus.svg"); clicked => { root.new-project(); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("Импорт проекта…"); enabled: !root.transfer-busy; clicked => { root.import-project(); } }
+                    if root.has-project : ActionButton {
+                        max-width: 10000px; text: I18n.tr("Экспорт"); icon: "↗";
+                        enabled: !root.transfer-busy;
+                        clicked => { root.export-project(); }
+                    }
+                }
+            }
+            SectionTitle { text: I18n.tr("Настройки"); }
+            Surface {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    ActionButton { max-width: 10000px; text: I18n.tr("Палитра"); icon-image: @image-url("icons/palette.svg"); clicked => { root.open-palette(); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("Все настройки"); icon-image: @image-url("icons/settings.svg"); clicked => { root.select(4); } }
+                    ActionButton { max-width: 10000px; text: I18n.tr("О программе"); clicked => { root.about(); } }
+                }
+            }
+        }
+    }
+}
+
+export component PhoneEmptyProject inherits Surface {
+    in property <bool> transfer-busy;
+    callback create();
+    callback import-project();
+    callback sample();
+    background: Style.paper;
+
+    VerticalLayout {
+        alignment: center;
+        padding: 20px;
+        spacing: 12px;
+        Image {
+            source: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
+            width: 62px; height: 62px;
+            cross-axis-self-alignment: start;
+        }
+        Text {
+            text: I18n.tr("Создайте первый проект");
+            color: Style.ink;
+            font-family: Style.reading-font;
+            font-size: 29px;
+            font-weight: 680;
+            wrap: word-wrap;
+        }
+        Caption { text: I18n.tr("Храните события, персонажей и связи в локальном проекте."); wrap: word-wrap; }
+        ActionButton { max-width: 10000px; icon-image: @image-url("icons/plus.svg"); text: I18n.tr("Создать проект"); primary: true; clicked => { root.create(); } }
+        ActionButton { max-width: 10000px; text: I18n.tr("Импорт проекта…"); enabled: !root.transfer-busy; clicked => { root.import-project(); } }
+        ActionButton { max-width: 10000px; text: I18n.tr("Открыть пример"); clicked => { root.sample(); } }
+    }
+}

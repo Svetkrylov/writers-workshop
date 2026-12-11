@@ -1,5 +1,10 @@
 export global Style {
     in property <bool> mobile-build;
+    in property <length> safe-left;
+    in property <length> safe-top;
+    in property <length> safe-right;
+    in property <length> safe-bottom;
+    in property <bool> keyboard-open;
     in-out property <int> layout-mode;
     in-out property <bool> phone-layout;
     in-out property <bool> large-touch;
@@ -66,6 +71,29 @@ export component CardPicture inherits Rectangle {
     }
 }
 
+component ButtonGlyph inherits Rectangle {
+    in property <image> picture;
+    in property <string> symbol;
+    in property <color> ink;
+    clip: true;
+    if root.picture.width > 0 : Image {
+        source: root.picture;
+        width: parent.width;
+        height: parent.height;
+        image-fit: contain;
+        colorize: root.ink;
+    }
+    if root.picture.width == 0 : Text {
+        text: root.symbol;
+        width: parent.width;
+        height: parent.height;
+        font-size: min(parent.width, parent.height) * 0.94;
+        color: root.ink;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
 export component ActionButton inherits Rectangle {
     in property <string> text;
     in property <string> icon;
@@ -88,18 +116,22 @@ export component ActionButton inherits Rectangle {
     callback modified-click(bool, bool);
 
     private property <length> side-padding: min(Style.spacing, root.compact ? 7 : 10) * 1px;
-    private property <length> glyph-size: root.compact ? Style.compact-icon-size : Style.icon-size * 1px;
+    private property <length> requested-glyph: root.compact ? Style.compact-icon-size : Style.icon-size * 1px;
+    private property <length> glyph-size: root.requested-glyph;
+    private property <color> glyph-ink: !root.enabled ? Style.muted : root.primary ? Style.accent-ink : Style.accent;
+    private property <bool> icon-only: root.has-icon && root.text == "" && !root.disclosure && root.picture.width == 0;
     private property <length> item-gap: root.compact ? 4px : 6px;
     private property <length> arrow-size: root.compact ? 11px : 14px;
     min-height: max(root.compact ? Style.compact-control-height : Style.button-size * 1px,
-        label.preferred-height + (root.compact ? 6px : 8px), root.picture.width > 0 ? 42px : 0px)
-        + Style.touch-extra * 1px;
+        label.preferred-height + (root.compact ? 6px : 8px), root.picture.width > 0 ? 42px : 0px,
+        Style.phone-layout && !root.compact ? 44px : 0px) + Style.touch-extra * 1px;
     max-width: 360px;
     preferred-width: label.preferred-width + 2 * root.side-padding
-        + (root.has-icon ? root.glyph-size + root.item-gap : 0px)
+        + (root.has-icon ? root.requested-glyph + (root.icon-only ? 0px : root.item-gap) : 0px)
         + (root.disclosure ? root.arrow-size + root.item-gap : 0px)
         + (root.picture.width > 0 ? 44px : 0px);
     private property <bool> has-icon: root.icon != "" || root.icon-image.width > 0;
+    clip: true;
     border-radius: Style.rounding * 1px;
     border-width: 1px;
     border-color: focus.has-focus || root.selected ? Style.accent : Style.border;
@@ -111,27 +143,30 @@ export component ActionButton inherits Rectangle {
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
 
+    if root.icon-only : ButtonGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: max(0px, min(root.glyph-size, parent.width - 8px, parent.height - 8px));
+        height: self.width;
+        picture: root.icon-image;
+        symbol: root.icon;
+        ink: root.glyph-ink;
+    }
     HorizontalLayout {
+        visible: !root.icon-only;
         padding-left: root.side-padding;
         padding-right: root.side-padding;
         spacing: root.item-gap;
         if root.picture.width > 0 && Style.card-picture-position == 1 : CardPicture {
             picture: root.picture; tile-size: 34px; cross-axis-self-alignment: center;
         }
-        if root.icon-image.width > 0 : Image {
+        if root.has-icon && !root.icon-only : ButtonGlyph {
             width: root.glyph-size;
-            height: root.glyph-size;
+            height: self.width;
             cross-axis-self-alignment: center;
-            source: root.icon-image;
-            colorize: root.primary ? Style.accent-ink : Style.accent;
-        }
-        if root.icon-image.width == 0 && root.icon != "" : Text {
-            min-width: root.glyph-size;
-            text: root.icon;
-            font-size: root.glyph-size;
-            color: !root.enabled ? Style.muted : root.primary ? Style.accent-ink : Style.accent;
-            vertical-alignment: center;
-            horizontal-alignment: center;
+            picture: root.icon-image;
+            symbol: root.icon;
+            ink: root.glyph-ink;
         }
         label := Text {
             text: root.text;

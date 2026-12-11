@@ -1,7 +1,7 @@
 {
-  "code": "en",
-  "name": "English",
-  "messages": {
+    "code": "en",
+    "name": "English",
+    "messages": {
     "Допустимые файлы": "Supported files",
     "Выбор папки": "Choose folder",
     "На Android проекты хранятся во внутренней папке приложения. Импорт и экспорт доступны через системный выбор файла.": "On Android, projects are stored in the app's internal folder. Import and export use the system document picker.",
@@ -1459,6 +1459,21 @@
     "Эти проверки выполняются на устройстве и не отправляют картотеку в API.": "These checks run on your device and do not send the catalog to an API.",
     "Параллельные слоты": "Parallel slots",
     "1 — последовательно": "1 — sequential",
-    "Независимые запросы к локальной модели. Общий контекст делится между слотами: рекомендуется 2 для быстрого и 4 для остальных пресетов. При нехватке контекста число слотов уменьшается.": "Independent requests to the local model. The total context is shared between slots: 2 is recommended for Quick and 4 for the other presets. The number of slots is reduced when context is insufficient."
+    "Независимые запросы к локальной модели. Общий контекст делится между слотами: рекомендуется 2 для быстрого и 4 для остальных пресетов. При нехватке контекста число слотов уменьшается.": "Independent requests to the local model. The total context is shared between slots: 2 is recommended for Quick and 4 for the other presets. The number of slots is reduced when context is insufficient.",
+    "Действия с картой": "Map actions",
+    "Ещё": "More",
+    "Инструменты": "Tools",
+    "Мастерская": "Workshop",
+    "Все настройки": "All settings",
+    "Поиск по каталогу": "Search the catalog",
+    "Создайте первый проект": "Create your first project",
+    "Список текстов": "Document list",
+    "Добавить": "Add",
+    "По этим фильтрам записей нет.": "No entries match these filters.",
+    "Увеличить масштаб": "Zoom in",
+    "Уменьшить масштаб": "Zoom out",
+    "Во весь экран": "Full screen",
+    "Выйти из полноэкранного режима": "Exit full screen",
+    "Параметры хронологии": "Timeline options"
   }
 }

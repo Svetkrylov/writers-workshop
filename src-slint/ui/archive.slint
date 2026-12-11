@@ -1,3 +1,4 @@
+import { PhoneEmptyProject, PhoneHeader, PhoneMenu, PhoneNavigation } from "phone.slint";
 import { Item } from "item.slint";
 import { HorizontalTimeline, TimelineCard, TimelineMoment } from "timeline.slint";
 import { ScrollView } from "scroll.slint";
@@ -50,8 +51,8 @@ export struct Draft {
 export component ArchiveWindow inherits Window {
     title: "Writer's Workshop";
     icon: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
-    min-width: Style.mobile-build ? 360px : 880px;
-    min-height: 640px;
+    min-width: Style.mobile-build ? 280px : 880px;
+    min-height: Style.mobile-build ? 240px : 640px;
     preferred-width: 1300px;
     preferred-height: 830px;
     background: Style.background;
@@ -62,12 +63,20 @@ export component ArchiveWindow inherits Window {
     update-layout => {
         Style.phone-layout = Style.mobile-build
             && (Style.layout-mode == 1 || (Style.layout-mode == 0 && root.width < 720px));
+        if !Style.phone-layout {
+            root.phone-menu-open = false;
+            if root.settings-tab < 0 { root.settings-tab = 0; }
+        }
     }
 
     in-out property <bool> dark;
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     in-out property <int> page;
     changed page => {
+        if Style.phone-layout && root.page == 4 && root.previous-page != 4 {
+            root.phone-return-page = root.previous-page;
+        }
+        root.previous-page = root.page;
         if Style.phone-layout { root.sidebar-collapsed = true; }
         if root.page == 1 || root.page == 2 { root.refresh-view(); }
         if root.page != 2 { root.graph-card = {}; }
@@ -114,17 +123,57 @@ export component ArchiveWindow inherits Window {
     private property <color> writing-colour-draft;
     private property <int> writing-colour-start;
     private property <int> writing-colour-end;
-    private property <length> content-padding: Style.phone-layout ? 12px : min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
+    private property <bool> phone-menu-open;
+    private property <int> phone-return-page;
+    private property <int> previous-page;
+    private property <bool> phone-can-go-back: root.phone-menu-open || root.form != 0
+        || (root.page == 0 && root.catalog-detail-open)
+        || (root.page == 3 && root.reader-source-key != "")
+        || root.page == 4;
+    function open-phone-page(page: int) {
+        root.phone-menu-open = false;
+        root.form = 0;
+        if page == 4 {
+            root.settings-tab = Style.phone-layout ? -1 : 0;
+        }
+        if !root.has-project && page != 4 { root.page = page; return; }
+        if page == 6 { root.open-writing(); }
+        else if page == 7 { root.open-maps(); }
+        else if page == 5 { root.open-analysis(""); }
+        else {
+            if page == 0 { root.catalog-detail-open = false; }
+            root.page = page;
+            root.refresh-view();
+        }
+    }
+    function phone-back() {
+        if root.phone-menu-open { root.phone-menu-open = false; }
+        else if root.form != 0 { root.form = 0; root.status = ""; }
+        else if root.page == 0 && root.catalog-detail-open { root.catalog-detail-open = false; }
+        else if root.page == 3 && root.reader-source-key != "" { root.close-reader(); }
+        else if root.page == 4 {
+            if root.settings-tab >= 0 { root.settings-tab = -1; }
+            else { root.page = root.phone-return-page; }
+        }
+    }
+    private property <bool> graph-fullscreen;
+    private property <bool> phone-timeline-options;
+    private property <bool> phone-writing: Style.phone-layout && root.page == 6 && root.form == 0 && root.has-project;
+    private property <bool> phone-writing-input: root.phone-writing && Style.keyboard-open;
+    private property <bool> phone-graph: Style.phone-layout && root.page == 2 && root.form == 0 && root.has-project;
+    private property <length> content-padding: Style.phone-layout ? (root.phone-graph ? 0px : 10px) : min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
+    private property <length> horizontal-content-padding: root.phone-writing ? 0px : root.content-padding;
     private property <length> sidebar-max: Style.phone-layout ? 220px : clamp(root.width - 620px, 220px, 440px);
     private property <float> sidebar-reveal: root.sidebar-collapsed ? 0 : 1;
     animate sidebar-reveal { duration: 180ms; easing: ease-in-out; }
-    private property <length> sidebar-width: 48px
+    private property <length> sidebar-width: Style.phone-layout ? 0px : 48px
         + root.sidebar-reveal * (clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max) - 48px);
     function toggle-sidebar() {
+        if Style.phone-layout { root.phone-menu-open = !root.phone-menu-open; return; }
         root.sidebar-collapsed = !root.sidebar-collapsed;
         root.save-panel-widths();
     }
-    private property <length> workspace-width: max(0px, root.width - root.sidebar-width - 2 * root.content-padding);
+    private property <length> workspace-width: max(0px, root.width - Style.safe-left - Style.safe-right - root.sidebar-width - 2 * root.horizontal-content-padding);
     private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
     private property <length> catalog-max: max(210px, root.width - root.sidebar-width - 2 * root.content-padding
         - root.catalog-divider-width - 290px);
@@ -161,6 +210,7 @@ export component ArchiveWindow inherits Window {
     out property <[int]> source-visible: ListSearch.filter(root.source-titles, root.source-query);
     in property <Item> selected;
     private property <bool> catalog-detail-open;
+    private property <bool> phone-catalog-filters;
     changed selected => {
         if Style.phone-layout && root.selected.key != "" {
             root.catalog-detail-open = true;
@@ -569,6 +619,15 @@ export component ArchiveWindow inherits Window {
         width: parent.width; height: parent.height;
         capture-key-pressed(event) => {
             if event.repeat { return reject; }
+            if root.phone-graph && root.graph-fullscreen && event.text == Key.Escape {
+                root.graph-fullscreen = false;
+                return accept;
+            }
+            if Style.phone-layout && root.phone-can-go-back
+                && (event.text == Key.Escape || (event.text == Key.Back && root.page == 4)) {
+                root.phone-back();
+                return accept;
+            }
             let action = root.key-action(event);
             if action == "save" && root.save-current() { return accept; }
             if action == "sidebar" { root.toggle-sidebar(); return accept; }
@@ -600,12 +659,34 @@ export component ArchiveWindow inherits Window {
             }
             return reject;
         }
+    VerticalLayout {
+        padding-left: Style.safe-left;
+        padding-top: Style.safe-top;
+        padding-right: Style.safe-right;
+        padding-bottom: Style.safe-bottom;
+        if Style.phone-layout && !root.phone-writing-input && !(root.phone-graph && root.graph-fullscreen) : PhoneHeader {
+            projects: root.projects;
+            project-index: root.project-index;
+            can-go-back: root.phone-can-go-back;
+            open-project(index) => {
+                root.phone-menu-open = false;
+                root.open-project(index);
+                root.catalog-detail-open = false;
+            }
+            go-back => { root.phone-back(); }
+        }
+        Rectangle {
+        vertical-stretch: 1;
+        min-height: 0px;
+        min-width: 0px;
+        clip: Style.phone-layout;
     HorizontalLayout {
         x: 0px;
         y: 0px;
         width: parent.width;
         height: parent.height;
-        Rectangle {
+        visible: !Style.phone-layout || !root.phone-menu-open;
+        if !Style.phone-layout : Rectangle {
             width: root.sidebar-width;
             background: Style.sidebar;
             clip: true;
@@ -687,6 +768,8 @@ export component ArchiveWindow inherits Window {
             min-width: 0px;
             horizontal-stretch: 1;
             padding: root.content-padding;
+            padding-left: root.horizontal-content-padding;
+            padding-right: root.horizontal-content-padding;
             spacing: Style.spacing * 1px;
             if root.form != 0 && root.form != 5 : ScrollView {
                 vertical-stretch: 1;
@@ -795,7 +878,7 @@ export component ArchiveWindow inherits Window {
             }
             if root.form == 0 && root.page == 4 : VerticalLayout {
                 spacing: Style.spacing * 1px;
-                Text { text: I18n.tr("Настройки"); color: Style.ink; font-family: Style.reading-font; font-size: 31px; font-weight: 660; }
+                Text { text: I18n.tr("Настройки"); color: Style.ink; font-family: Style.reading-font; font-size: Style.phone-layout ? 27px : 31px; font-weight: 660; }
                 SettingsView {
                     shortcut-rows: root.shortcut-rows;
                     edit-shortcut(index, binding) => { root.edit-shortcut(index, binding); }
@@ -1066,7 +1149,7 @@ export component ArchiveWindow inherits Window {
                 save-render => { root.save-generated-map(); }
                 discard-render => { root.discard-generated-map(); }
                 cancel-job => { root.cancel-local-job(); }
-                configure => { root.settings-tab = root.local-model-name == "" ? 7 : 5; root.page = 4; }
+                configure => { root.settings-tab = Style.mobile-build || root.local-model-name != "" ? 5 : 7; root.page = 4; }
             }
             if root.form == 0 && root.page == 5 && root.has-project : AnalysisView {
                 vertical-stretch: 1;
@@ -1116,7 +1199,14 @@ export component ArchiveWindow inherits Window {
                 save-layout => { root.save-panel-widths(); }
                 discard => { remove-analysis.show(); }
             }
-            if root.form == 0 && root.page != 4 && !root.has-project : VerticalLayout {
+            if root.form == 0 && root.page != 4 && !root.has-project && Style.phone-layout : PhoneEmptyProject {
+                vertical-stretch: 1;
+                transfer-busy: root.project-transfer-busy;
+                create => { root.begin-edit(1); }
+                import-project => { root.import-project(); }
+                sample => { root.create-sample(); }
+            }
+            if root.form == 0 && root.page != 4 && !root.has-project && !Style.phone-layout : VerticalLayout {
                 alignment: center;
                 spacing: 12px;
                 Text { text: "Writer's Workshop"; color: Style.ink; font-family: Style.reading-font; font-size: 38px; font-weight: 680; }
@@ -1131,7 +1221,24 @@ export component ArchiveWindow inherits Window {
 
             if root.form == 0 && root.page < 4 && root.has-project : VerticalLayout {
                 spacing: Style.spacing * 1px;
-                HorizontalLayout {
+                if Style.phone-layout && root.page != 2 && !(root.page == 0 && root.catalog-detail-open)
+                    && !(root.page == 3 && root.reader-source-key != "") : HorizontalLayout {
+                    spacing: 7px;
+                    Text {
+                        text: root.page == 0 ? I18n.tr("Каталог мира") : root.page == 1 ? I18n.tr("Хронология")
+                            : root.page == 2 ? I18n.tr("Карта связей") : I18n.tr("Источники");
+                        color: Style.ink; font-family: Style.reading-font; font-size: 24px; font-weight: 680;
+                        horizontal-stretch: 1; vertical-alignment: center; overflow: elide;
+                    }
+                    if root.page == 0 || root.page == 1 : ActionButton {
+                        icon: "＋"; text: root.page == 1 ? I18n.tr("Событие") : I18n.tr("Запись");
+                        primary: true; clicked => { root.begin-edit(2); }
+                    }
+                    if root.page == 3 : ActionButton {
+                        icon: "＋"; text: I18n.tr("Источник"); primary: true; clicked => { root.import-source(); }
+                    }
+                }
+                if !Style.phone-layout : HorizontalLayout {
                     spacing: 8px;
                     VerticalLayout {
                         spacing: 3px;
@@ -1157,7 +1264,35 @@ export component ArchiveWindow inherits Window {
 
                 if root.page == 0 : VerticalLayout {
                     spacing: Style.spacing * 1px;
-                    HorizontalLayout {
+                    if !Style.phone-layout || !root.catalog-detail-open : VerticalLayout {
+                    spacing: 6px;
+                    if Style.phone-layout : HorizontalLayout {
+                        spacing: 6px;
+                        SearchField {
+                            min-width: 100px;
+                            focus-request: root.find-request;
+                            placeholder-text: I18n.tr("Поиск по каталогу");
+                            text <=> root.query;
+                            edited => { root.refresh-view(); }
+                            horizontal-stretch: 1;
+                        }
+                        CheckBox { text: I18n.tr("Архив"); checked <=> root.show-archive; toggled => { root.refresh-view(); } }
+                        ActionButton {
+                            width: 44px;
+                            icon-image: @image-url("icons/filter.svg");
+                            accessible-label: I18n.tr("Фильтры");
+                            selected: root.phone-catalog-filters || root.catalog-kind-index > 0
+                                || root.catalog-subcategory-index > 0 || root.catalog-tag-index > 0;
+                            clicked => { root.phone-catalog-filters = !root.phone-catalog-filters; }
+                        }
+                        ActionButton {
+                            width: 44px;
+                            icon-image: @image-url("icons/settings.svg");
+                            accessible-label: I18n.tr("Создать типы, подкатегории и теги");
+                            clicked => { root.begin-edit(5); }
+                        }
+                    }
+                    if !Style.phone-layout : HorizontalLayout {
                         spacing: 8px;
                         SearchField {
                             focus-request: root.find-request;
@@ -1170,7 +1305,29 @@ export component ArchiveWindow inherits Window {
                         ActionButton { text: I18n.tr("Создать типы, подкатегории и теги"); clicked => { root.begin-edit(5); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    HorizontalLayout {
+                    if Style.phone-layout && root.phone-catalog-filters : VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ComboBox {
+                                model: root.catalog-kinds;
+                                current-index <=> root.catalog-kind-index;
+                                selected => { root.select-filter(0, self.current-index); }
+                            }
+                            ComboBox {
+                                model: root.catalog-subcategories;
+                                current-index <=> root.catalog-subcategory-index;
+                                selected => { root.select-filter(1, self.current-index); }
+                            }
+                        }
+                        ComboBox {
+                            model: root.catalog-tags;
+                            entry-ink: Style.tag-ink;
+                            current-index <=> root.catalog-tag-index;
+                            selected => { root.select-filter(2, self.current-index); }
+                        }
+                    }
+                    if !Style.phone-layout : HorizontalLayout {
                         spacing: 8px;
                         kind-filter := ComboBox {
                             model: root.catalog-kinds;
@@ -1188,9 +1345,11 @@ export component ArchiveWindow inherits Window {
                             current-index <=> root.catalog-tag-index;
                             selected => { root.select-filter(2, tag-filter.current-index); }
                         }
-                        Rectangle { horizontal-stretch: 1; }
+                        if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                    }
                     }
                     HorizontalLayout {
+                        vertical-stretch: 1;
                         if !Style.phone-layout || !root.catalog-detail-open : ScrollView {
                             width: root.catalog-width;
                             horizontal-scrollbar-policy: always-off;
@@ -1198,6 +1357,10 @@ export component ArchiveWindow inherits Window {
                             VerticalLayout {
                                 alignment: start;
                                 spacing: 6px;
+                                if Style.phone-layout && root.records.length == 0 : Caption {
+                                    text: I18n.tr("По этим фильтрам записей нет.");
+                                    wrap: word-wrap;
+                                }
                                 for item in root.records : ActionButton {
                                     text: item.title + " · " + item.category;
                                     picture: item.picture;
@@ -1227,10 +1390,6 @@ export component ArchiveWindow inherits Window {
                                     alignment: start;
                                     padding: Style.spacing * 1px;
                                     spacing: 8px;
-                                    if Style.phone-layout : ActionButton {
-                                        text: I18n.tr("Назад к записям");
-                                        clicked => { root.catalog-detail-open = false; }
-                                    }
                                     Caption { text: root.selected.category; }
                                     SectionTitle { text: root.selected.title == "" ? I18n.tr("Выберите запись") : root.selected.title; }
                                     if root.selected-pictures.length > 0 : PictureGallery {
@@ -1264,7 +1423,31 @@ export component ArchiveWindow inherits Window {
 
                 if root.page == 1 : VerticalLayout {
                     spacing: 8px;
-                    HorizontalLayout {
+                    if Style.phone-layout : HorizontalLayout {
+                        spacing: 6px;
+                        ComboBox {
+                            model: [I18n.tr("Лента времени"), I18n.tr("Горизонтальная"), I18n.tr("Список")];
+                            current-index: root.timeline-list ? 2 : root.timeline-horizontal ? 1 : 0;
+                            horizontal-stretch: 1;
+                            selected => {
+                                root.timeline-list = self.current-index == 2;
+                                root.timeline-horizontal = self.current-index == 1;
+                                root.save-timeline-view();
+                            }
+                        }
+                        ActionButton {
+                            width: 44px;
+                            icon-image: @image-url("icons/filter.svg");
+                            accessible-label: I18n.tr("Параметры хронологии");
+                            selected: root.phone-timeline-options || root.timeline-scoped;
+                            clicked => { root.phone-timeline-options = !root.phone-timeline-options; }
+                        }
+                    }
+                    if Style.phone-layout && root.phone-timeline-options : CheckBox {
+                        text: I18n.tr("Порядок по главам"); checked <=> root.narrative;
+                        toggled => { root.refresh-view(); }
+                    }
+                    if !Style.phone-layout : HorizontalLayout {
                         spacing: 8px;
                         ActionButton { text: I18n.tr("Лента времени"); selected: !root.timeline-list && !root.timeline-horizontal; clicked => { root.timeline-list = false; root.timeline-horizontal = false; root.save-timeline-view(); } }
                         ActionButton { text: I18n.tr("Горизонтальная"); selected: root.timeline-horizontal; clicked => { root.timeline-list = false; root.timeline-horizontal = true; root.save-timeline-view(); } }
@@ -1272,7 +1455,7 @@ export component ArchiveWindow inherits Window {
                         CheckBox { text: I18n.tr("Порядок по главам"); checked <=> root.narrative; toggled => { root.refresh-view(); } }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    HorizontalLayout {
+                    if !Style.phone-layout || root.phone-timeline-options : HorizontalLayout {
                         spacing: 8px;
                         VerticalLayout {
                             horizontal-stretch: 1; max-width: 360px;
@@ -1292,7 +1475,7 @@ export component ArchiveWindow inherits Window {
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
-                    if root.timeline-scoped : Caption { text: I18n.tr("Выбранный период ограничивает события и датированные связи в контексте анализа и промптов карт. Текст источников и описания карточек не обрезаются."); }
+                    if root.timeline-scoped && (!Style.phone-layout || root.phone-timeline-options) : Caption { text: I18n.tr("Выбранный период ограничивает события и датированные связи в контексте анализа и промптов карт. Текст источников и описания карточек не обрезаются."); }
                     if root.timeline-horizontal : HorizontalTimeline {
                         vertical-stretch: 1;
                         moments: root.timeline-moments;
@@ -1323,7 +1506,8 @@ export component ArchiveWindow inherits Window {
                                 if !root.timeline-list : HorizontalLayout {
                                     spacing: 8px;
                                     Rectangle {
-                                        width: clamp(Style.text-size * 8px, 98px, 160px);
+                                        width: Style.phone-layout ? clamp(Style.text-size * 6px, 78px, 115px)
+                                            : clamp(Style.text-size * 8px, 98px, 160px);
                                         Caption {
                                             x: 0px; y: 17px;
                                             width: parent.width;
@@ -1346,7 +1530,7 @@ export component ArchiveWindow inherits Window {
                                             open(key) => { root.select-record(key); root.page = 0; }
                                         }
                                     }
-                                    Rectangle { horizontal-stretch: 1; }
+                                    if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
                                 }
                             }
                         }
@@ -1354,6 +1538,8 @@ export component ArchiveWindow inherits Window {
                 }
 
                 if root.page == 2 : GraphView {
+                    vertical-stretch: 1;
+                    fullscreen <=> root.graph-fullscreen;
                     board: root.graph-board;
                     display <=> root.graph-display;
                     palette: root.graph-palette;
@@ -1399,7 +1585,7 @@ export component ArchiveWindow inherits Window {
                     if !Style.phone-layout || root.reader-source-key == "" : VerticalLayout {
                         min-width: 132px;
                         preferred-width: 208px;
-                        horizontal-stretch: 0;
+                        horizontal-stretch: Style.phone-layout ? 1 : 0;
                         spacing: 6px;
                         if root.sources.length >= 20 : SearchField {
                             text <=> root.source-query;
@@ -1435,13 +1621,10 @@ export component ArchiveWindow inherits Window {
                         horizontal-stretch: 2;
                         property <int> revision: root.reader-revision;
                         changed revision => { source-scroll.content-y = 0px; }
-                        if Style.phone-layout : ActionButton {
-                            text: I18n.tr("Назад к источникам");
-                            clicked => { root.close-reader(); }
-                        }
+                        if Style.phone-layout : SectionTitle { text: root.reader-title; }
                         HorizontalLayout {
                             spacing: 8px;
-                            SectionTitle { text: root.reader-title == "" ? I18n.tr("Выберите источник") : root.reader-title; horizontal-stretch: 1; }
+                            if !Style.phone-layout : SectionTitle { text: root.reader-title == "" ? I18n.tr("Выберите источник") : root.reader-title; horizontal-stretch: 1; }
                             if root.reader-source-key != "" : ActionButton {
                                 text: I18n.tr("Анализировать источник");
                                 clicked => { root.open-analysis(root.reader-source-key); }
@@ -1480,12 +1663,32 @@ export component ArchiveWindow inherits Window {
                     }
                 }
             }
-            if root.status != "" : Caption { text: I18n.tr(root.status); }
+            if root.status != "" : Caption { text: I18n.tr(root.status); wrap: Style.phone-layout ? word-wrap : no-wrap; }
+        }
+    }
+        if Style.phone-layout && root.phone-menu-open : PhoneMenu {
+            width: parent.width;
+            height: parent.height;
+            has-project: root.has-project;
+            transfer-busy: root.project-transfer-busy;
+            select(page) => { root.open-phone-page(page); }
+            new-project => { root.phone-menu-open = false; root.begin-edit(1); }
+            import-project => { root.phone-menu-open = false; root.import-project(); }
+            export-project => { root.phone-menu-open = false; root.export-project(); }
+            open-palette => { root.open-phone-page(4); root.settings-tab = 1; }
+            about => { about-popup.show(); }
+        }
+        }
+        if Style.phone-layout && !root.phone-writing-input && !(root.phone-graph && root.graph-fullscreen) : PhoneNavigation {
+            page: root.form == 0 ? root.page : -1;
+            menu-open: root.phone-menu-open;
+            select(page) => { root.open-phone-page(page); }
+            toggle-menu => { root.phone-menu-open = !root.phone-menu-open; }
         }
     }
     }
 
-    if !root.onboarding-open && !root.sidebar-collapsed : PanelDivider {
+    if !root.onboarding-open && !Style.phone-layout && !root.sidebar-collapsed : PanelDivider {
         x: root.sidebar-width - self.width / 2;
         width: 10px;
         height: parent.height;
@@ -1595,16 +1798,20 @@ export component ArchiveWindow inherits Window {
     }
 
     about-popup := AboutDialog {
-        x: (root.width - self.width) / 2;
-        y: (root.height - self.height) / 2;
+        width: min(580px, max(0px, root.width - Style.safe-left - Style.safe-right - 24px));
+        height: min(480px, max(0px, root.height - Style.safe-top - Style.safe-bottom - 24px));
+        x: Style.safe-left + (root.width - Style.safe-left - Style.safe-right - self.width) / 2;
+        y: Style.safe-top + (root.height - Style.safe-top - Style.safe-bottom - self.height) / 2;
         app-version: root.app-version;
         author: root.app-author;
         notices: root.about-notices;
     }
 
     if root.onboarding-open : WelcomeWizard {
-        width: parent.width;
-        height: parent.height;
+        x: Style.safe-left;
+        y: Style.safe-top;
+        width: max(0px, parent.width - Style.safe-left - Style.safe-right);
+        height: max(0px, parent.height - Style.safe-top - Style.safe-bottom);
         start-step: root.onboarding-start;
         languages: root.interface-languages;
         language-index: root.interface-language-index;

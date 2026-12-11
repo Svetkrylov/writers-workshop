@@ -28,6 +28,8 @@ component Metric inherits HorizontalLayout {
         horizontal-alignment: Style.alignment;
         vertical-alignment: center;
         horizontal-stretch: 1;
+        wrap: Style.phone-layout ? word-wrap : no-wrap;
+        min-width: 0px;
     }
     number := SpinBox {
         width: 108px;
@@ -86,7 +88,27 @@ component SettingsGroup inherits VerticalLayout {
     }
 }
 
-export component SettingsView inherits VerticalLayout {
+component PhoneSettingsGroup inherits VerticalLayout {
+    in property <string> heading;
+    in property <[SettingLink]> links;
+    callback select(int);
+    spacing: 6px;
+    SectionTitle { text: root.heading; }
+    Surface {
+        VerticalLayout {
+            padding: 6px;
+            spacing: 4px;
+            for entry in root.links : ActionButton {
+                text: entry.label;
+                max-width: 10000px;
+                disclosure: true;
+                clicked => { root.select(entry.page); }
+            }
+        }
+    }
+}
+
+export component SettingsView inherits FocusScope {
     in property <[ShortcutRow]> shortcut-rows;
     callback edit-shortcut(int, string);
     callback save-shortcuts(bool);
@@ -108,6 +130,8 @@ export component SettingsView inherits VerticalLayout {
         confirm => { root.remove-project(root.removal-index); }
     }
     in-out property <int> tab;
+    init => { if Style.phone-layout { root.focus(); } }
+    changed tab => { if Style.phone-layout { root.focus(); } }
     in property <[string]> interface-languages;
     in property <int> interface-language-index;
     callback select-language(int);
@@ -225,37 +249,44 @@ export component SettingsView inherits VerticalLayout {
     callback local-help(int);
     callback save-android-preferences();
 
-    private property <[int]> phone-pages: [0, 1, 2, 15, 17, 20, 3, 10, 4, 16, 5, 18, 6, 8, 11, 13, 14, 19];
-    function page-index(page: int) -> int {
-        if page <= 2 { return page; }
-        if page == 15 { return 3; }
-        if page == 17 { return 4; }
-        if page == 20 { return 5; }
-        if page == 3 { return 6; }
-        if page == 10 { return 7; }
-        if page == 4 { return 8; }
-        if page == 16 { return 9; }
-        if page == 5 { return 10; }
-        if page == 18 { return 11; }
-        if page == 6 { return 12; }
-        if page == 8 { return 13; }
-        if page == 11 { return 14; }
-        if page == 13 { return 15; }
-        if page == 14 { return 16; }
-        return 17;
+    // Keep this viewport mounted while a settings page covers it, so Back returns to the same scroll position.
+    if Style.phone-layout : ScrollView {
+        width: parent.width;
+        height: parent.height;
+        visible: root.tab < 0;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding-bottom: 10px;
+            spacing: 14px;
+            PhoneSettingsGroup { heading: I18n.tr("Оформление"); links: [
+                { page: 1, label: I18n.tr("Палитра") }, { page: 0, label: I18n.tr("Интерфейс") },
+                { page: 2, label: I18n.tr("Шрифты") }, { page: 15, label: I18n.tr("Язык") },
+                { page: 17, label: I18n.tr("Горячие клавиши") }, { page: 20, label: "Android" },
+            ]; select(page) => { root.tab = page; } }
+            PhoneSettingsGroup { heading: I18n.tr("Хранилище"); links: [
+                { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") },
+                { page: 4, label: I18n.tr("Синхронизация") },
+            ]; select(page) => { root.tab = page; } }
+            PhoneSettingsGroup { heading: I18n.tr("Рукописи"); links: [
+                { page: 8, label: I18n.tr("Редактор") }, { page: 11, label: I18n.tr("Промпты правки") },
+            ]; select(page) => { root.tab = page; } }
+            PhoneSettingsGroup { heading: I18n.tr("Карты"); links: [
+                { page: 16, label: I18n.tr("Просмотр карт") },
+            ]; select(page) => { root.tab = page; } }
+            PhoneSettingsGroup { heading: I18n.tr("Анализ"); links: [
+                { page: 5, label: I18n.tr("Внешний API") }, { page: 18, label: I18n.tr("Конвейеры и проверка") },
+                { page: 6, label: I18n.tr("Промпты анализа") },
+            ]; select(page) => { root.tab = page; } }
+            PhoneSettingsGroup { heading: I18n.tr("Справка"); links: [
+                { page: 13, label: I18n.tr("Руководство пользователя") }, { page: 14, label: I18n.tr("Диагностика") },
+                { page: 19, label: I18n.tr("Обновления") },
+            ]; select(page) => { root.tab = page; } }
+        }
     }
-    if Style.phone-layout : ComboBox {
-        preferred-width: 320px;
-        model: ["Оформление · Интерфейс", "Оформление · Палитра", "Оформление · Шрифты",
-            "Оформление · Язык", "Оформление · Горячие клавиши", "Оформление · Android",
-            "Хранилище · База данных", "Хранилище · Экспорт", "Хранилище · Синхронизация",
-            "Карты · Просмотр", "Внешний API", "Анализ · Конвейеры и проверка", "Анализ · Промпты",
-            "Рукописи · Редактор", "Рукописи · Промпты правки", "Справка · Руководство", "Справка · Диагностика", "Справка · Обновления"];
-        current-index: root.page-index(root.tab);
-        selected => { root.tab = root.phone-pages[self.current-index]; }
-    }
-    content := HorizontalLayout {
-        vertical-stretch: 1;
+    if !Style.phone-layout || root.tab >= 0 : HorizontalLayout {
+        width: parent.width;
+        height: parent.height;
         spacing: Style.spacing * 1px;
         if !Style.phone-layout : Surface {
         width: 1.3 * clamp(Style.text-size * 11px, 152px, 192px);
@@ -451,6 +482,24 @@ export component SettingsView inherits VerticalLayout {
     if root.tab == 1 : VerticalLayout {
         max-width: 640px;
         spacing: 8px;
+        if Style.phone-layout : Surface {
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                SectionTitle { text: I18n.tr("Палитра"); }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for tone in [Style.background, Style.paper, Style.sidebar, Style.ink, Style.accent, Style.border] : Rectangle {
+                        height: 30px;
+                        horizontal-stretch: 1;
+                        background: tone;
+                        border-width: 1px;
+                        border-color: Style.border;
+                        border-radius: 6px;
+                    }
+                }
+            }
+        }
         HorizontalLayout {
             spacing: 8px;
             ActionButton { text: I18n.tr("Светлая"); selected: !root.dark; clicked => { root.change-scheme(false); } }
@@ -625,7 +674,13 @@ export component SettingsView inherits VerticalLayout {
         LineEdit { text <=> root.webdav-user; }
         Caption { text: I18n.tr("Пароль приложения"); }
         LineEdit { text <=> root.webdav-secret; input-type: password; placeholder-text: I18n.tr("Пустое поле использует сохранённый пароль"); }
-        HorizontalLayout {
+        if Style.phone-layout : VerticalLayout {
+            spacing: 8px;
+            ActionButton { max-width: 10000px; text: I18n.tr("Проверить связь"); enabled: !root.network-busy; clicked => { root.test-connection(false, false); } }
+            ActionButton { max-width: 10000px; text: I18n.tr("Сохранить подключение"); primary: true; enabled: !root.network-busy; clicked => { root.save-connection(false); } }
+            ActionButton { max-width: 10000px; text: I18n.tr("Удалить сохранённый пароль"); enabled: !root.network-busy; clicked => { root.forget-connection-secret(false); } }
+        }
+        if !Style.phone-layout : HorizontalLayout {
             spacing: 8px;
             ActionButton { text: I18n.tr("Проверить связь"); enabled: !root.network-busy; clicked => { root.test-connection(false, false); } }
             ActionButton { text: I18n.tr("Сохранить подключение"); primary: true; enabled: !root.network-busy; clicked => { root.save-connection(false); } }

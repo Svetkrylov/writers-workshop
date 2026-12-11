@@ -1,6 +1,7 @@
 import { AboutSlint } from "std-widgets.slint";
 import { I18n } from "i18n.slint";
 import { TextEdit } from "inputs.slint";
+import { ScrollView } from "scroll.slint";
 import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
 
 export struct AboutNotice {
@@ -13,6 +14,8 @@ export component AboutDialog inherits PopupWindow {
     in property <string> author;
     in property <[AboutNotice]> notices;
     private property <bool> show-notices;
+    private property <bool> choose-notice;
+    private property <bool> narrow: root.width < 420px;
     private property <int> notice-index;
 
     width: 580px;
@@ -22,7 +25,7 @@ export component AboutDialog inherits PopupWindow {
 
     Surface {
         VerticalLayout {
-            padding: 18px;
+            padding: root.narrow ? 12px : 18px;
             spacing: 10px;
 
             SectionTitle {
@@ -30,28 +33,60 @@ export component AboutDialog inherits PopupWindow {
                 horizontal-alignment: center;
             }
 
-            if !root.show-notices : VerticalLayout {
+            if !root.show-notices : ScrollView {
                 vertical-stretch: 1;
-                alignment: center;
-                spacing: 8px;
-                SectionTitle {
-                    text: I18n.tr("Мастерская Писателя");
-                    font-size: (Style.text-size + 10) * 1px;
-                    horizontal-alignment: center;
+                horizontal-scrollbar-policy: always-off;
+                vertical-scrollbar-policy: root.height < 375px ? as-needed : always-off;
+                content-width: self.visible-width;
+                content-height: max(self.visible-height, summary.preferred-height);
+                summary := VerticalLayout {
+                    width: parent.width;
+                    height: max(parent.height, self.preferred-height);
+                    alignment: center;
+                    spacing: 8px;
+                    SectionTitle {
+                        text: I18n.tr("Мастерская Писателя");
+                        font-size: (Style.text-size + 10) * 1px;
+                        horizontal-alignment: center;
+                    }
+                    Caption { text: I18n.tr("Версия приложения") + " " + root.app-version; horizontal-alignment: center; }
+                    Caption { text: "© 2026 " + I18n.tr(root.author); horizontal-alignment: center; }
+                    Caption { text: "Apache License 2.0"; horizontal-alignment: center; }
+                    AboutSlint { height: 112px; }
                 }
-                Caption { text: I18n.tr("Версия приложения") + " " + root.app-version; horizontal-alignment: center; }
-                Caption { text: "© 2026 " + I18n.tr(root.author); horizontal-alignment: center; }
-                Caption { text: "Apache License 2.0"; horizontal-alignment: center; }
-                AboutSlint { height: 112px; }
             }
 
             if root.show-notices : VerticalLayout {
                 spacing: 8px;
                 vertical-stretch: 1;
+                if root.narrow : ActionButton {
+                    text: root.notices.length > 0 ? root.notices[root.notice-index].title : "";
+                    enabled: root.notices.length > 1;
+                    disclosure: true;
+                    expanded: root.choose-notice;
+                    max-width: 10000px;
+                    clicked => { root.choose-notice = !root.choose-notice; }
+                }
+                if root.narrow && root.choose-notice : ScrollView {
+                    height: min(110px, root.height * 0.30);
+                    horizontal-scrollbar-policy: always-off;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: start;
+                        for notice[index] in root.notices : ActionButton {
+                            text: notice.title;
+                            compact: true;
+                            max-width: 10000px;
+                            selected: root.notice-index == index;
+                            clicked => { root.notice-index = index; root.choose-notice = false; document.scroll-to-start(); }
+                        }
+                    }
+                }
                 HorizontalLayout {
                     spacing: 10px;
                     vertical-stretch: 1;
-                    VerticalLayout {
+                    if !root.narrow : VerticalLayout {
                         width: 155px;
                         alignment: start;
                         spacing: 5px;
@@ -79,7 +114,7 @@ export component AboutDialog inherits PopupWindow {
                 ActionButton {
                     text: I18n.tr(root.show-notices ? "Назад" : "Лицензии и уведомления");
                     text-alignment: center;
-                    clicked => { root.show-notices = !root.show-notices; }
+                    clicked => { root.show-notices = !root.show-notices; root.choose-notice = false; }
                 }
                 close-button := ActionButton {
                     text: I18n.tr("Закрыть");

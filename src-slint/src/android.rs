@@ -1,11 +1,11 @@
 #![cfg(target_os = "android")]
 
-use crate::{settings::Result, App, ArchiveWindow};
+use crate::{settings::Result, App, ArchiveWindow, Style};
 use jni::{
-    objects::{JObject, JString, JValue},
+    objects::{JFloatArray, JObject, JString, JValue},
     EnvUnowned, JavaVM,
 };
-use slint::android::android_activity::AndroidApp;
+use slint::{android::android_activity::AndroidApp, ComponentHandle};
 use std::{
     path::{Path, PathBuf},
     sync::{mpsc, RwLock},
@@ -209,8 +209,44 @@ pub fn delete_secret(name: &str) -> Result<()> {
     })
 }
 
+pub fn set_dark_system_bars(dark: bool) -> Result<()> {
+    with_activity(|env, activity| {
+        env.call_method(
+            activity,
+            jni::jni_str!("setDarkSystemBars"),
+            jni::jni_sig!("(Z)V"),
+            &[JValue::Bool(dark.into())],
+        )?;
+        Ok(())
+    })
+}
+
+fn sync_window_insets(window: &ArchiveWindow) {
+    let insets = with_activity(|env, activity| {
+        let value = env.call_method(
+            activity,
+            jni::jni_str!("windowInsets"),
+            jni::jni_sig!("()[F"),
+            &[],
+        )?.l()?;
+        let array = JFloatArray::cast_local(env, value)?;
+        let mut insets = [0.0; 5];
+        array.get_region(env, 0, &mut insets)?;
+        Ok(insets)
+    });
+    if let Ok([left, top, right, bottom, keyboard]) = insets {
+        let style = window.global::<Style>();
+        style.set_safe_left(left);
+        style.set_safe_top(top);
+        style.set_safe_right(right);
+        style.set_safe_bottom(bottom);
+        style.set_keyboard_open(keyboard > 0.0);
+    }
+}
+
 impl App {
     pub(crate) fn poll_android_files(&mut self, window: &ArchiveWindow) {
+        sync_window_insets(window);
         loop {
             let event = match self.android_file_events.try_recv() {
                 Ok(event) => event,

@@ -301,7 +301,7 @@ component GraphVertex inherits Rectangle {
     }
 }
 
-export component GraphView inherits VerticalLayout {
+export component GraphView inherits Rectangle {
     in property <GraphBoard> board;
     in-out property <GraphDisplay> display;
     in property <[GraphColour]> palette;
@@ -322,6 +322,10 @@ export component GraphView inherits VerticalLayout {
     private property <int> pin-index;
     private property <string> focus-key: root.board.root;
     private property <bool> fit-board;
+    private property <bool> phone-opening-view: true;
+    private property <bool> phone-tools;
+    private property <bool> panel-open: root.options-open || root.filters-open || (Style.phone-layout && root.phone-tools);
+    in-out property <bool> fullscreen;
     private property <bool> camera-moved;
     private property <int> layout-index: root.display.directional ? (root.display.incoming-on-right ? 1 : 0) : 2;
     private property <length> view-width: plot.visible-width;
@@ -331,10 +335,14 @@ export component GraphView inherits VerticalLayout {
         x: root.board.focus-x, y: root.board.focus-y,
     };
     private property <float> minimum-scale: max(0.01, root.display.min-zoom / 100.0);
-    private property <float> scale: root.fit-board
-        ? clamp(min((plot.width - 18px) / max(1px, root.board.width * 1px),
-            (plot.height - 18px) / max(1px, root.board.height * 1px)), root.minimum-scale, 1.0)
-        : max(root.minimum-scale, root.display.zoom / 100.0);
+    private property <float> fit-scale: clamp(min(
+        (plot.width - 18px) / max(1px, root.board.width * 1px),
+        (plot.height - 18px) / max(1px, root.board.height * 1px)), root.minimum-scale, 1.0);
+    private property <float> saved-scale: max(root.minimum-scale, root.display.zoom / 100.0);
+    private property <float> scale: root.fit-board ? root.fit-scale
+        : Style.phone-layout && root.phone-opening-view
+            ? min(root.saved-scale, max(root.fit-scale, 0.65))
+            : root.saved-scale;
     private property <int> colour-index;
     private property <int> settings-section;
     private property <string> stored-card-colour: root.board.custom-colour;
@@ -422,10 +430,31 @@ export component GraphView inherits VerticalLayout {
         let graph-y = (y - plot.content-y - scene.y) / old-scale;
         root.camera-moved = true;
         root.fit-board = false;
+        root.phone-opening-view = false;
         root.display.zoom = next;
         root.pan-to(x - graph-x * root.scale - scene.x, y - graph-y * root.scale - scene.y);
         zoom-save.running = false;
         zoom-save.running = true;
+    }
+
+    function change-editing() {
+        root.editing = !root.editing;
+        root.link-from = "";
+        root.linking = false;
+        if root.editing {
+            root.fit-board = false;
+            if !root.display.cards { root.display.cards = true; root.display-changed(); }
+        }
+    }
+
+    function toggle-fit() {
+        if Style.phone-layout && root.phone-opening-view {
+            root.display.zoom = round(root.scale * 100);
+            root.phone-opening-view = false;
+        }
+        root.fit-board = !root.fit-board;
+        root.camera-moved = false;
+        root.center-view();
     }
 
     function activate-card(key: string) {
@@ -443,7 +472,8 @@ export component GraphView inherits VerticalLayout {
         }
     }
 
-    spacing: 7px;
+    min-width: 0px;
+    min-height: 120px;
     init => { root.palette-hex = root.stored-palette-hex; root.card-colour = root.stored-card-colour; root.center-view(); }
     changed focus-key => { root.camera-moved = false; root.center-view(); root.card-colour = root.stored-card-colour; }
     changed layout-index => { root.camera-moved = false; root.center-view(); }
@@ -454,118 +484,437 @@ export component GraphView inherits VerticalLayout {
     changed colour-index => { root.palette-hex = root.stored-palette-hex; }
     changed stored-palette-hex => { root.palette-hex = root.stored-palette-hex; }
 
-    if Style.phone-layout : VerticalLayout {
-        spacing: 7px;
-        HorizontalLayout {
-            spacing: 7px;
-            ComboBox {
-                min-width: 90px; horizontal-stretch: 2;
-                model: root.roots; current-index <=> root.root-index;
-                accessible-label: I18n.tr("Центральная карточка");
-                selected => { root.select-root(self.current-index); }
-            }
-            ComboBox {
-                min-width: 90px; horizontal-stretch: 2;
-                model: root.moments; current-index <=> root.moment-index;
-                accessible-label: I18n.tr("Срез по событию");
-                selected => { root.select-moment(); }
-            }
-            ComboBox {
-                min-width: 92px; horizontal-stretch: 1;
-                model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
-                current-index: root.display.cards ? 1 : 0;
-                accessible-label: I18n.tr("Формат графа");
-                selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
-            }
-        }
-        HorizontalLayout {
-            spacing: 7px;
-            ActionButton {
-                text: I18n.tr("Оформление"); disclosure: true; expanded: root.options-open;
-                clicked => {
-                    root.options-open = !root.options-open;
-                    if root.options-open { root.filters-open = false; }
-                }
+    VerticalLayout {
+        spacing: Style.phone-layout ? 3px : 7px;
+        toolbar := VerticalLayout {
+        if Style.phone-layout : HorizontalLayout {
+            padding-left: 8px; padding-right: 8px;
+            spacing: 5px;
+            Text {
+                text: I18n.tr("Карта связей");
+                font-family: Style.reading-font; font-size: 18px; font-weight: 680;
+                color: Style.ink; vertical-alignment: center; overflow: elide;
+                min-width: 0px; horizontal-stretch: 1;
             }
             ActionButton {
-                text: I18n.tr("Фильтры"); icon-image: @image-url("icons/filter.svg");
+                width: 44px; icon-image: @image-url("icons/filter.svg");
                 accessible-label: I18n.tr("Фильтры графа");
                 selected: root.filters-open || root.filters.active;
-                disclosure: true; expanded: root.filters-open;
                 clicked => {
                     root.filters-open = !root.filters-open;
-                    if root.filters-open { root.options-open = false; }
+                    root.options-open = false;
+                    root.phone-tools = false;
                 }
+            }
+            ActionButton {
+                width: 44px; icon-image: @image-url("icons/palette.svg");
+                accessible-label: I18n.tr("Оформление");
+                selected: root.options-open;
+                clicked => {
+                    root.options-open = !root.options-open;
+                    root.filters-open = false;
+                    root.phone-tools = false;
+                }
+            }
+            ActionButton {
+                width: 44px; icon-image: @image-url("icons/settings.svg");
+                accessible-label: I18n.tr("Инструменты");
+                selected: root.phone-tools || root.editing;
+                clicked => {
+                    root.phone-tools = !root.phone-tools;
+                    root.filters-open = false;
+                    root.options-open = false;
+                }
+            }
+            ActionButton {
+                width: 44px; icon-image: @image-url("icons/fullscreen.svg");
+                accessible-label: root.fullscreen ? I18n.tr("Выйти из полноэкранного режима") : I18n.tr("Во весь экран");
+                selected: root.fullscreen;
+                clicked => { root.fullscreen = !root.fullscreen; }
+            }
+        }
+            if !Style.phone-layout : HorizontalLayout {
+                spacing: 7px;
+                ComboBox {
+                    min-width: 100px; horizontal-stretch: 2;
+                    model: root.roots; current-index <=> root.root-index;
+                    accessible-label: I18n.tr("Центральная карточка");
+                    selected => { root.select-root(self.current-index); }
+                }
+                ComboBox {
+                    min-width: 100px; horizontal-stretch: 2;
+                    model: root.moments; current-index <=> root.moment-index;
+                    accessible-label: I18n.tr("Срез по событию");
+                    selected => { root.select-moment(); }
+                }
+                ComboBox {
+                    min-width: 104px; horizontal-stretch: 1;
+                    model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
+                    current-index: root.display.cards ? 1 : 0;
+                    accessible-label: I18n.tr("Формат графа");
+                    selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
+                }
+                ActionButton {
+                    text: I18n.tr("Оформление"); disclosure: true; expanded: root.options-open;
+                    clicked => {
+                        root.options-open = !root.options-open;
+                        if root.options-open { root.filters-open = false; }
+                    }
+                }
+                ActionButton {
+                    text: I18n.tr("Фильтры"); icon-image: @image-url("icons/filter.svg");
+                    accessible-label: I18n.tr("Фильтры графа");
+                    selected: root.filters-open || root.filters.active;
+                    disclosure: true; expanded: root.filters-open;
+                    clicked => {
+                        root.filters-open = !root.filters-open;
+                        if root.filters-open { root.options-open = false; }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        if !Style.phone-layout && root.panel-open : Rectangle { height: panel-content.preferred-height; }
+        if !Style.phone-layout : HorizontalLayout {
+            spacing: 6px;
+            Caption {
+                text: root.filters.active && root.board.edges.length == 0 ? I18n.tr("Связей по выбранным фильтрам нет.")
+                    : root.board.root == "" ? I18n.tr("Добавьте карточки и связи в каталоге.")
+                    : I18n.tr(root.board.status) + I18n.tr(" · глубина ") + root.display.depth;
+                vertical-alignment: center; horizontal-stretch: 1;
+            }
+            ActionButton {
+                text: I18n.tr("Редактировать граф");
+                selected: root.editing;
+                clicked => { root.change-editing(); }
+            }
+            if root.board.root != "" : ActionButton { text: I18n.tr("Открыть карточку в фокусе"); clicked => { root.open-card(root.board.root); } }
+        }
+        if !Style.phone-layout && root.editing : VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton { icon: "＋"; text: I18n.tr("Новая карточка"); clicked => { root.new-card(); } }
+                ActionButton {
+                    text: I18n.tr("Соединить карточки"); enabled: root.board.nodes.length >= 2; selected: root.linking;
+                    clicked => { root.link-from = ""; root.linking = !root.linking; }
+                }
+                ActionButton { text: I18n.tr("Сбросить размещение"); clicked => { root.reset-positions(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ComboBox { model: root.roots; current-index <=> root.pin-index; accessible-label: I18n.tr("Карточка для добавления на граф"); }
+                ActionButton { text: I18n.tr("Добавить на граф"); enabled: root.roots.length > 0; clicked => { root.pin-card(root.pin-index); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.linking : Caption {
+                text: root.link-from == "" ? I18n.tr("Выберите начальную карточку.") : I18n.tr("Выберите карточку, с которой нужно создать связь.");
+            }
+        }
+
+        graph-space := Rectangle {
+            vertical-stretch: 1;
+            min-height: 0px;
+            clip: true;
+            plot := ScrollView {
+                scrollbar-on-left: true;
+                width: parent.width;
+                height: parent.height;
+                vertical-scrollbar-policy: !Style.phone-layout && root.board.height * root.scale * 1px > self.height - 15px ? as-needed : always-off;
+                horizontal-scrollbar-policy: !Style.phone-layout && root.board.width * root.scale * 1px > self.width - 15px ? as-needed : always-off;
+                content-width: root.board.width * root.scale * 1px + 2 * self.visible-width;
+                content-height: root.board.height * root.scale * 1px + 2 * self.visible-height;
+                scrolled => { root.camera-moved = true; }
+                canvas := Rectangle {
+                    width: plot.content-width; height: plot.content-height;
+                    background: root.board.background;
+                    TouchArea {
+                        x: -plot.content-x;
+                        y: -plot.content-y;
+                        width: plot.visible-width;
+                        height: plot.visible-height;
+                        enabled: root.board.nodes.length > 0;
+                        mouse-cursor: self.pressed ? grabbing : grab;
+                        property <length> start-x;
+                        property <length> start-y;
+
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                self.start-x = plot.content-x;
+                                self.start-y = plot.content-y;
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.camera-moved = true;
+                                let next-x = self.start-x + self.mouse-x - self.pressed-x;
+                                let next-y = self.start-y + self.mouse-y - self.pressed-y;
+                                root.pan-to(next-x, next-y);
+                            }
+                        }
+                        scroll-event(event) => {
+                            if root.display.wheel-zoom && event.delta-y != 0px {
+                                root.zoom-at(self.mouse-x, self.mouse-y, event.delta-y);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    if root.display.grid : grid := Rectangle {
+                        x: -plot.content-x; y: -plot.content-y;
+                        width: plot.visible-width; height: plot.visible-height;
+                        clip: true;
+                        property <length> pitch: 26px * root.scale * (root.scale < 0.4 ? 5 : 1);
+                        property <length> world-x: scene.x + plot.content-x;
+                        property <length> world-y: scene.y + plot.content-y;
+                        property <length> first-x: world-x - floor(world-x / pitch) * pitch;
+                        property <length> first-y: world-y - floor(world-y / pitch) * pitch;
+                        for line[i] in ceil(grid.width / grid.pitch) : Rectangle {
+                            x: grid.first-x + i * grid.pitch; y: 0px; width: 1px; height: parent.height;
+                            background: root.board.grid.with-alpha(0.75);
+                        }
+                        for line[i] in ceil(grid.height / grid.pitch) : Rectangle {
+                            x: 0px; y: grid.first-y + i * grid.pitch; width: parent.width; height: 1px;
+                            background: root.board.grid.with-alpha(0.75);
+                        }
+                    }
+                    scene := Rectangle {
+                        x: plot.visible-width - root.board.left * root.scale * 1px;
+                        y: plot.visible-height - root.board.top * root.scale * 1px;
+                        width: canvas.width; height: canvas.height;
+                        for band in root.board.bands : area := Rectangle {
+                            x: band.x * root.scale * 1px; y: band.y * root.scale * 1px;
+                            width: band.width * root.scale * 1px; height: band.height * root.scale * 1px;
+                            visible: root.in-viewport(band.x, band.y, band.width, band.height);
+                            border-width: 1px; border-radius: 8px; border-color: root.board.edge.with-alpha(0.23);
+                            background: root.board.surface.with-alpha(0.20);
+                            Caption {
+                                x: clamp(-scene.x - plot.content-x - area.x + 7px, 7px, max(7px, area.width - self.width - 7px));
+                                y: clamp(-scene.y - plot.content-y - area.y + 3px, 2px, max(2px, area.height - self.height));
+                                width: min(96px, area.width - 14px); height: 15px;
+                                text: I18n.tr("Шаг") + " " + band.steps; font-size: 11px;
+                                color: root.board.ink.with-alpha(0.75); horizontal-alignment: left; overflow: elide;
+                            }
+                        }
+                        for connection[index] in root.board.edges : Rectangle {
+                            width: parent.width; height: parent.height;
+                            if root.edge-index != index && root.in-viewport(connection.x, connection.y, connection.width, connection.height) : GraphWire {
+                                connection: connection; scale: root.scale;
+                                ink: connection.uncertain ? root.board.uncertain : root.board.edge;
+                                weight: 1.5px * clamp(root.scale * 2, 0.45, 1.0);
+                            }
+                        }
+                        if root.active-edge.key != "" && root.in-viewport(root.active-edge.x, root.active-edge.y,
+                            root.active-edge.width, root.active-edge.height) : GraphWire {
+                            connection: root.active-edge; scale: root.scale; ink: root.board.focused-edge;
+                            weight: max(1.3px, 3.2px * clamp(root.scale * 2, 0.45, 1.0));
+                        }
+                        for connection[index] in root.board.edges : Rectangle {
+                            x: connection.label-x * root.scale * 1px - self.width / 2;
+                            y: connection.label-y * root.scale * 1px - self.height / 2;
+                            width: connection.label-width * root.scale * 1px;
+                            height: connection.label-height * root.scale * 1px;
+                            visible: root.display.labels && root.scale >= 0.35 && root.in-viewport(connection.label-x - connection.label-width / 2,
+                                connection.label-y - connection.label-height / 2, connection.label-width, connection.label-height);
+                            clip: true;
+                            border-radius: 5px * root.scale;
+                            border-width: root.edge-index == index ? 1px : 0px;
+                            border-color: root.board.focused-edge;
+                            background: root.board.surface;
+                            accessible-role: button;
+                            accessible-label: connection.heading;
+                            accessible-action-default => { root.edge-index = index; }
+                            name := Text {
+                                x: 5px * root.scale; width: parent.width - 10px * root.scale;
+                                text: (connection.uncertain ? "? " : "") + connection.label;
+                                color: root.board.ink; font-size: 11px * root.scale;
+                                vertical-alignment: center; horizontal-alignment: center; wrap: word-wrap; overflow: elide;
+                            }
+                            TouchArea { mouse-cursor: pointer; clicked => { root.edge-index = index; } }
+                        }
+                        for node in root.board.nodes : GraphVertex {
+                            node: node; board: root.board; cards: root.display.cards; scale: root.scale;
+                            visible: root.in-viewport(node.x, node.y, node.width, node.height);
+                            view-x: scene.x + plot.content-x; view-y: scene.y + plot.content-y;
+                            draggable: root.editing && !root.linking;
+                            inspectable: !root.linking;
+                            link-origin: node.key == root.link-from;
+                            activate(key) => { root.activate-card(key); }
+                            inspect(key) => { root.open-card(key); }
+                            move-card(key, x, y, commit) => { root.position-card(key, x, y, commit); }
+                        }
+                    }
+                }
+            }
+
+            if Style.phone-layout && root.board.root != "" : HorizontalLayout {
+                width: 148px;
+                height: 44px + Style.touch-extra * 1px;
+                x: parent.width - self.width - 10px;
+                y: parent.height - self.height - 10px;
+                spacing: 5px;
+                ActionButton {
+                    width: 44px; icon-image: @image-url("icons/minus.svg");
+                    accessible-label: I18n.tr("Уменьшить масштаб");
+                    clicked => { root.zoom-at(plot.visible-width / 2, plot.visible-height / 2, -1px); }
+                }
+                ActionButton {
+                    width: 44px; icon-image: @image-url("icons/plus.svg");
+                    accessible-label: I18n.tr("Увеличить масштаб");
+                    clicked => { root.zoom-at(plot.visible-width / 2, plot.visible-height / 2, 1px); }
+                }
+                ActionButton {
+                    width: 50px; icon-image: @image-url("icons/fit.svg"); selected: root.fit-board;
+                    accessible-label: I18n.tr("Вписать");
+                    clicked => { root.toggle-fit(); }
+                }
+            }
+            if Style.phone-layout && (root.linking || root.board.root == "") : Surface {
+                x: 10px; y: 10px;
+                width: min(280px, parent.width - 20px);
+                VerticalLayout {
+                    padding: 8px; spacing: 5px;
+                    Caption {
+                        text: root.board.root == "" ? I18n.tr("Добавьте карточки и связи в каталоге.")
+                            : root.link-from == "" ? I18n.tr("Выберите начальную карточку.")
+                            : I18n.tr("Выберите карточку, с которой нужно создать связь.");
+                        wrap: word-wrap;
+                    }
+                    if root.linking : ActionButton {
+                        text: I18n.tr("Отмена");
+                        clicked => { root.linking = false; root.link-from = ""; }
+                    }
+                }
+            }
+        }
+        if !Style.phone-layout && root.board.edges.length > 0 : HorizontalLayout {
+            spacing: 7px;
+            ComboBox {
+                model: root.board.edge-names; current-index <=> root.edge-index; horizontal-stretch: 1;
+                accessible-label: I18n.tr("Связь на схеме");
+            }
+            if root.active-edge.source-paragraph > 0 : ActionButton {
+                text: I18n.tr("Открыть §") + root.active-edge.source-paragraph;
+                clicked => { root.open-source(root.active-edge.source-key, root.active-edge.source-paragraph); }
             }
             Rectangle { horizontal-stretch: 1; }
         }
+        if !Style.phone-layout && root.active-edge.period != "" : Caption { text: I18n.tr(root.active-edge.period); }
+        if !Style.phone-layout && root.board.edges.length == 0 && root.board.root != "" : Caption { text: I18n.tr("В выбранном срезе и глубине нет связей."); }
     }
-    if !Style.phone-layout : HorizontalLayout {
-        spacing: 7px;
-        ComboBox {
-            min-width: 100px; horizontal-stretch: 2;
-            model: root.roots; current-index <=> root.root-index;
-            accessible-label: I18n.tr("Центральная карточка");
-            selected => { root.select-root(self.current-index); }
-        }
-        ComboBox {
-            min-width: 100px; horizontal-stretch: 2;
-            model: root.moments; current-index <=> root.moment-index;
-            accessible-label: I18n.tr("Срез по событию");
-            selected => { root.select-moment(); }
-        }
-        ComboBox {
-            min-width: 104px; horizontal-stretch: 1;
-            model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
-            current-index: root.display.cards ? 1 : 0;
-            accessible-label: I18n.tr("Формат графа");
-            selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
-        }
-        ActionButton {
-            text: I18n.tr("Оформление"); disclosure: true; expanded: root.options-open;
-            clicked => {
-                root.options-open = !root.options-open;
-                if root.options-open { root.filters-open = false; }
-            }
-        }
-        ActionButton {
-            text: I18n.tr("Фильтры"); icon-image: @image-url("icons/filter.svg");
-            accessible-label: I18n.tr("Фильтры графа");
-            selected: root.filters-open || root.filters.active;
-            disclosure: true; expanded: root.filters-open;
-            clicked => {
-                root.filters-open = !root.filters-open;
-                if root.filters-open { root.options-open = false; }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    if root.filters-open : HorizontalLayout {
-        Surface {
-            max-width: 910px;
-            horizontal-stretch: 1;
-            VerticalLayout {
-                padding: 10px; spacing: 7px;
+
+    panel := Rectangle {
+        visible: root.panel-open;
+        x: Style.phone-layout ? 7px : 0px;
+        y: toolbar.y + toolbar.height + (Style.phone-layout ? 5px : 7px);
+        width: max(0px, root.width - 2 * self.x);
+        height: !root.panel-open ? 0px : Style.phone-layout
+            ? min(panel-content.preferred-height + 6px, graph-space.height * 0.60)
+            : panel-content.preferred-height;
+        clip: true;
+        background: Style.phone-layout ? Style.paper : transparent;
+        border-width: Style.phone-layout ? 1px : 0px;
+        border-color: Style.border;
+        border-radius: Style.phone-layout ? Style.rounding * 1px : 0px;
+        ScrollView {
+            horizontal-scrollbar-policy: Style.phone-layout ? as-needed : always-off;
+            vertical-scrollbar-policy: Style.phone-layout ? as-needed : always-off;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, panel-content.preferred-height);
+            panel-content := VerticalLayout {
+                width: parent.width;
+                height: self.preferred-height;
+                alignment: start;
+            if Style.phone-layout && root.phone-tools : VerticalLayout {
+                padding: 8px;
+                spacing: 8px;
+                Caption {
+                    text: root.board.root == "" ? I18n.tr("Добавьте карточки и связи в каталоге.")
+                        : I18n.tr(root.board.status) + I18n.tr(" · глубина ") + root.display.depth;
+                    wrap: word-wrap;
+                }
+                Caption { text: I18n.tr("Центральная карточка"); }
+                ComboBox {
+                    model: root.roots; current-index <=> root.root-index;
+                    accessible-label: I18n.tr("Центральная карточка");
+                    selected => { root.select-root(self.current-index); }
+                }
+                Caption { text: I18n.tr("Срез по событию"); }
+                ComboBox {
+                    model: root.moments; current-index <=> root.moment-index;
+                    accessible-label: I18n.tr("Срез по событию");
+                    selected => { root.select-moment(); }
+                }
                 HorizontalLayout {
-                    spacing: 7px;
-                    GraphTagPicker {
-                        tags: root.filter-tags; count: root.filters.tag-count; require-all: root.filters.require-all-tags;
-                        toggle(name, checked) => {
-                            if filter-delay.running { root.apply-filters(); }
-                            root.toggle-tag(name, checked);
-                        }
-                        match-all(checked) => { root.filters.require-all-tags = checked; root.apply-filters(); }
-                    }
+                    spacing: 6px;
                     ComboBox {
-                        compact: true; min-width: 115px; max-width: 225px;
-                        model: [I18n.tr("Все типы"), I18n.tr("Персонаж"), I18n.tr("Организация"),
-                            I18n.tr("Страна"), I18n.tr("Место"), I18n.tr("Событие"), I18n.tr("Лор")];
-                        current-index: root.filters.kind-index;
-                        accessible-label: I18n.tr("Тип карточки в графе");
-                        selected => { root.filters.kind-index = self.current-index; root.apply-filters(); }
+                        model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
+                        current-index: root.display.cards ? 1 : 0;
+                        accessible-label: I18n.tr("Формат графа");
+                        selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Редактировать граф");
+                        selected: root.editing;
+                        clicked => { root.change-editing(); }
+                    }
+                }
+                if root.board.root != "" : ActionButton {
+                    text: I18n.tr("Открыть карточку в фокусе");
+                    clicked => { root.open-card(root.board.root); }
+                }
+                if root.editing : HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton { icon-image: @image-url("icons/plus.svg"); text: I18n.tr("Новая карточка"); clicked => { root.new-card(); } }
+                    ActionButton {
+                        text: I18n.tr("Соединить карточки"); enabled: root.board.nodes.length >= 2; selected: root.linking;
+                        clicked => { root.link-from = ""; root.linking = !root.linking; root.phone-tools = false; }
+                    }
+                }
+                if root.editing : HorizontalLayout {
+                    spacing: 6px;
+                    ComboBox { model: root.roots; current-index <=> root.pin-index; accessible-label: I18n.tr("Карточка для добавления на граф"); }
+                    ActionButton { text: I18n.tr("Добавить на граф"); enabled: root.roots.length > 0; clicked => { root.pin-card(root.pin-index); } }
+                }
+                if root.editing : ActionButton { text: I18n.tr("Сбросить размещение"); clicked => { root.reset-positions(); } }
+                if root.board.edges.length > 0 : VerticalLayout {
+                    spacing: 5px;
+                    Caption { text: I18n.tr("Связь на схеме"); }
+                    ComboBox {
+                        model: root.board.edge-names; current-index <=> root.edge-index;
+                        accessible-label: I18n.tr("Связь на схеме");
+                    }
+                    if root.active-edge.period != "" : Caption { text: I18n.tr(root.active-edge.period); wrap: word-wrap; }
+                    if root.active-edge.source-paragraph > 0 : ActionButton {
+                        text: I18n.tr("Открыть §") + root.active-edge.source-paragraph;
+                        clicked => { root.open-source(root.active-edge.source-key, root.active-edge.source-paragraph); }
+                    }
+                }
+            }
+                if Style.phone-layout && root.filters-open : VerticalLayout {
+                    padding: 8px;
+                    spacing: 7px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        GraphTagPicker {
+                            tags: root.filter-tags; count: root.filters.tag-count; require-all: root.filters.require-all-tags;
+                            toggle(name, checked) => {
+                                if filter-delay.running { root.apply-filters(); }
+                                root.toggle-tag(name, checked);
+                            }
+                            match-all(checked) => { root.filters.require-all-tags = checked; root.apply-filters(); }
+                        }
+                        ComboBox {
+                            min-width: 90px;
+                            model: [I18n.tr("Все типы"), I18n.tr("Персонаж"), I18n.tr("Организация"),
+                                I18n.tr("Страна"), I18n.tr("Место"), I18n.tr("Событие"), I18n.tr("Лор")];
+                            current-index: root.filters.kind-index;
+                            accessible-label: I18n.tr("Тип карточки в графе");
+                            selected => { root.filters.kind-index = self.current-index; root.apply-filters(); }
+                        }
                     }
                     SearchField {
-                        compact: true; min-width: 145px;
                         placeholder-text: I18n.tr("Надпись на связи");
                         accessible-label: self.placeholder-text;
                         text <=> root.filters.relation-label;
@@ -575,156 +924,235 @@ export component GraphView inherits VerticalLayout {
                         }
                         accepted => { root.apply-filters(); }
                     }
-                }
-                HorizontalLayout {
-                    spacing: 7px;
-                    Caption { text: I18n.tr("Период графа"); vertical-alignment: center; }
-                    ComboBox {
-                        compact: true; max-width: 225px;
-                        model: [I18n.tr("Весь период"), I18n.tr("По событиям"), I18n.tr("По главам")];
-                        current-index: root.filters.period-mode;
-                        accessible-label: I18n.tr("Отсечение графа");
-                        selected => {
-                            root.filters.period-mode = self.current-index;
-                            root.filters.start-index = 0;
-                            root.filters.end-index = 0;
-                            root.apply-filters();
-                        }
-                    }
-                    ActionButton {
-                        compact: true; text: I18n.tr("Сбросить фильтры");
-                        enabled: root.filters.active || root.filters.period-mode != 0 || root.filters.relation-label != "";
-                        clicked => { filter-delay.running = false; root.reset-filters(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.filters.period-mode != 0 : HorizontalLayout {
-                    spacing: 7px;
-                    for lower in [true, false] : VerticalLayout {
-                        spacing: 3px;
-                        Caption { text: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона"); }
+                    HorizontalLayout {
+                        spacing: 6px;
                         ComboBox {
-                            compact: true; min-width: 120px;
-                            model: root.filter-bounds;
-                            current-index: lower ? root.filters.start-index : root.filters.end-index;
-                            accessible-label: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона");
+                            model: [I18n.tr("Весь период"), I18n.tr("По событиям"), I18n.tr("По главам")];
+                            current-index: root.filters.period-mode;
+                            accessible-label: I18n.tr("Отсечение графа");
                             selected => {
-                                if lower {
-                                    root.filters.start-index = self.current-index;
-                                    if root.filters.end-index > 0 && root.filters.end-index < self.current-index {
-                                        root.filters.end-index = 0;
-                                    }
-                                } else {
-                                    root.filters.end-index = self.current-index;
-                                    if self.current-index > 0 && root.filters.start-index > self.current-index {
-                                        root.filters.start-index = 0;
-                                    }
-                                }
+                                root.filters.period-mode = self.current-index;
+                                root.filters.start-index = 0;
+                                root.filters.end-index = 0;
                                 root.apply-filters();
                             }
                         }
-                    }
-                }
-                if root.filters.period-mode != 0 : CheckBox {
-                    compact: true;
-                    text: I18n.tr("Включать связи без дат");
-                    checked: root.filters.include-undated;
-                    toggled => { root.filters.include-undated = self.checked; root.apply-filters(); }
-                }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    if root.options-open : HorizontalLayout {
-        Surface {
-            max-width: 760px;
-            horizontal-stretch: 2;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 8px;
-                HorizontalLayout {
-                    spacing: 4px;
-                    RibbonTab { text: I18n.tr("Вид графа"); selected: root.settings-section == 0; clicked => { root.settings-section = 0; } }
-                    RibbonTab { text: I18n.tr("Цвета графа"); selected: root.settings-section == 1; clicked => { root.settings-section = 1; } }
-                    RibbonTab { text: I18n.tr("Размеры и интервалы"); selected: root.settings-section == 2; clicked => { root.settings-section = 2; } }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.settings-section == 0 : HorizontalLayout {
-                    spacing: 6px;
-                    Caption { text: I18n.tr("Глубина, рёбер"); vertical-alignment: center; }
-                    SpinBox {
-                        minimum: 0; maximum: 8; value: root.display.depth;
-                        accessible-label: I18n.tr("Глубина от фокуса в рёбрах");
-                        edited(value) => { root.display.depth = value; root.display-changed(); }
-                    }
-                    Caption { text: I18n.tr("Масштаб, %"); vertical-alignment: center; }
-                    SpinBox {
-                        minimum: root.display.min-zoom; maximum: root.display.max-zoom; step-size: 10; value: root.display.zoom;
-                        accessible-label: I18n.tr("Масштаб графа");
-                        edited(value) => { root.fit-board = false; root.display.zoom = value; root.display-changed(); root.center-view(); }
-                    }
-                    ActionButton {
-                        text: I18n.tr("Вписать"); selected: root.fit-board;
-                        clicked => { root.fit-board = !root.fit-board; root.camera-moved = false; root.center-view(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.settings-section == 0 : HorizontalLayout {
-                    spacing: 12px;
-                    CheckBox { text: I18n.tr("Сетка"); checked <=> root.display.grid; toggled => { root.display-changed(); } }
-                    CheckBox { text: I18n.tr("Подписи связей"); checked <=> root.display.labels; toggled => { root.display-changed(); } }
-                    CheckBox { text: I18n.tr("Масштабировать колесом"); checked <=> root.display.wheel-zoom; toggled => { root.display-changed(); } }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.settings-section == 0 : HorizontalLayout {
-                    spacing: 8px;
-                    Caption { text: I18n.tr("Раскладка графа"); vertical-alignment: center; }
-                    ComboBox {
-                        model: [
-                            I18n.tr("Входящие слева, исходящие справа"),
-                            I18n.tr("Входящие справа, исходящие слева"),
-                            I18n.tr("По глубине"),
-                        ];
-                        current-index: root.layout-index;
-                        accessible-label: I18n.tr("Раскладка графа");
-                        selected => {
-                            root.display.directional = self.current-index != 2;
-                            if root.display.directional { root.display.incoming-on-right = self.current-index == 1; }
-                            root.display-changed();
+                        ActionButton {
+                            text: I18n.tr("Сбросить фильтры");
+                            enabled: root.filters.active || root.filters.period-mode != 0 || root.filters.relation-label != "";
+                            clicked => { filter-delay.running = false; root.reset-filters(); }
                         }
                     }
-                    Rectangle { horizontal-stretch: 1; }
-                }
-                if root.settings-section == 1 : HorizontalLayout {
-                    spacing: 6px;
-                    ComboBox { model: root.palette-names; current-index <=> root.colour-index; horizontal-stretch: 1; }
-                    ColourInput {
-                        label: I18n.tr("Цвет элемента графа");
-                        swatch: root.palette.length > root.colour-index ? root.palette[root.colour-index].colour : transparent;
-                        hex <=> root.palette-hex;
-                        choose => { root.choose-colour(root.colour-index, self.swatch, root.palette-names[root.colour-index]); }
-                    }
-                    ActionButton { text: I18n.tr("Применить"); clicked => { root.set-colour(root.colour-index, root.palette-hex); } }
-                    ActionButton { text: I18n.tr("Сбросить палитру"); clicked => { root.reset-palette(); root.palette-hex = root.stored-palette-hex; } }
-                }
-                if root.settings-section == 1 : HorizontalLayout {
-                    spacing: 6px;
-                    Caption { text: I18n.tr("Цвет карточки в фокусе"); vertical-alignment: center; horizontal-stretch: 1; }
-                    ColourInput {
-                        label: I18n.tr("Цвет выбранной карточки");
-                        enabled: root.board.root != "";
-                        swatch: root.board.focused-tint;
-                        hex <=> root.card-colour;
-                        choose => { root.choose-colour(-1, self.swatch, self.label); }
-                    }
-                    ActionButton { text: I18n.tr("Применить"); enabled: root.board.root != "" && root.card-colour != ""; clicked => { root.set-card-colour(root.card-colour); } }
-                    ActionButton { text: I18n.tr("По типу"); enabled: root.board.root != ""; clicked => { root.set-card-colour(""); root.card-colour = ""; } }
-                }
-                if root.settings-section == 2 : VerticalLayout {
-                    spacing: 6px;
-                    HorizontalLayout {
+                    if root.filters.period-mode != 0 : HorizontalLayout {
                         spacing: 7px;
-                        Caption { text: I18n.tr("Карточки одного шага"); vertical-alignment: center; }
+                        for lower in [true, false] : VerticalLayout {
+                            spacing: 3px;
+                            Caption { text: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона"); }
+                            ComboBox {
+                                model: root.filter-bounds;
+                                current-index: lower ? root.filters.start-index : root.filters.end-index;
+                                accessible-label: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона");
+                                selected => {
+                                    if lower {
+                                        root.filters.start-index = self.current-index;
+                                        if root.filters.end-index > 0 && root.filters.end-index < self.current-index {
+                                            root.filters.end-index = 0;
+                                        }
+                                    } else {
+                                        root.filters.end-index = self.current-index;
+                                        if self.current-index > 0 && root.filters.start-index > self.current-index {
+                                            root.filters.start-index = 0;
+                                        }
+                                    }
+                                    root.apply-filters();
+                                }
+                            }
+                        }
+                    }
+                    if root.filters.period-mode != 0 : CheckBox {
+                        text: I18n.tr("Включать связи без дат");
+                        checked: root.filters.include-undated;
+                        toggled => { root.filters.include-undated = self.checked; root.apply-filters(); }
+                    }
+                }
+                if !Style.phone-layout && root.filters-open : HorizontalLayout {
+                    Surface {
+                        max-width: 910px;
+                        horizontal-stretch: 1;
+                        VerticalLayout {
+                            padding: 10px; spacing: 7px;
+                            HorizontalLayout {
+                                spacing: 7px;
+                                GraphTagPicker {
+                                    tags: root.filter-tags; count: root.filters.tag-count; require-all: root.filters.require-all-tags;
+                                    toggle(name, checked) => {
+                                        if filter-delay.running { root.apply-filters(); }
+                                        root.toggle-tag(name, checked);
+                                    }
+                                    match-all(checked) => { root.filters.require-all-tags = checked; root.apply-filters(); }
+                                }
+                                ComboBox {
+                                    compact: true; min-width: 115px; max-width: 225px;
+                                    model: [I18n.tr("Все типы"), I18n.tr("Персонаж"), I18n.tr("Организация"),
+                                        I18n.tr("Страна"), I18n.tr("Место"), I18n.tr("Событие"), I18n.tr("Лор")];
+                                    current-index: root.filters.kind-index;
+                                    accessible-label: I18n.tr("Тип карточки в графе");
+                                    selected => { root.filters.kind-index = self.current-index; root.apply-filters(); }
+                                }
+                                SearchField {
+                                    compact: true; min-width: Style.phone-layout ? 80px : 145px;
+                                    placeholder-text: I18n.tr("Надпись на связи");
+                                    accessible-label: self.placeholder-text;
+                                    text <=> root.filters.relation-label;
+                                    edited => {
+                                        filter-delay.running = false;
+                                        filter-delay.running = true;
+                                    }
+                                    accepted => { root.apply-filters(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 7px;
+                                Caption { text: I18n.tr("Период графа"); vertical-alignment: center; }
+                                ComboBox {
+                                    compact: true; max-width: 225px;
+                                    model: [I18n.tr("Весь период"), I18n.tr("По событиям"), I18n.tr("По главам")];
+                                    current-index: root.filters.period-mode;
+                                    accessible-label: I18n.tr("Отсечение графа");
+                                    selected => {
+                                        root.filters.period-mode = self.current-index;
+                                        root.filters.start-index = 0;
+                                        root.filters.end-index = 0;
+                                        root.apply-filters();
+                                    }
+                                }
+                                ActionButton {
+                                    compact: true; text: I18n.tr("Сбросить фильтры");
+                                    enabled: root.filters.active || root.filters.period-mode != 0 || root.filters.relation-label != "";
+                                    clicked => { filter-delay.running = false; root.reset-filters(); }
+                                }
+                                if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.filters.period-mode != 0 : HorizontalLayout {
+                                spacing: 7px;
+                                for lower in [true, false] : VerticalLayout {
+                                    spacing: 3px;
+                                    Caption { text: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона"); }
+                                    ComboBox {
+                                        compact: true; min-width: 120px;
+                                        model: root.filter-bounds;
+                                        current-index: lower ? root.filters.start-index : root.filters.end-index;
+                                        accessible-label: lower ? I18n.tr("Начало диапазона") : I18n.tr("Конец диапазона");
+                                        selected => {
+                                            if lower {
+                                                root.filters.start-index = self.current-index;
+                                                if root.filters.end-index > 0 && root.filters.end-index < self.current-index {
+                                                    root.filters.end-index = 0;
+                                                }
+                                            } else {
+                                                root.filters.end-index = self.current-index;
+                                                if self.current-index > 0 && root.filters.start-index > self.current-index {
+                                                    root.filters.start-index = 0;
+                                                }
+                                            }
+                                            root.apply-filters();
+                                        }
+                                    }
+                                }
+                            }
+                            if root.filters.period-mode != 0 : CheckBox {
+                                compact: true;
+                                text: I18n.tr("Включать связи без дат");
+                                checked: root.filters.include-undated;
+                                toggled => { root.filters.include-undated = self.checked; root.apply-filters(); }
+                            }
+                        }
+                    }
+                    if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                }
+                if Style.phone-layout && root.options-open : VerticalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    ComboBox {
+                        model: [I18n.tr("Вид графа"), I18n.tr("Цвета графа"), I18n.tr("Размеры и интервалы")];
+                        current-index: root.settings-section;
+                        selected => { root.settings-section = self.current-index; }
+                    }
+                    if root.settings-section == 0 : VerticalLayout {
+                        spacing: 7px;
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Глубина, рёбер"); }
+                                SpinBox {
+                                    minimum: 0; maximum: 8; value: root.display.depth;
+                                    accessible-label: I18n.tr("Глубина от фокуса в рёбрах");
+                                    edited(value) => { root.display.depth = value; root.display-changed(); }
+                                }
+                            }
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Масштаб, %"); }
+                                SpinBox {
+                                    minimum: root.display.min-zoom; maximum: root.display.max-zoom; step-size: 10;
+                                    value: root.phone-opening-view ? min(root.display.zoom, 65) : root.display.zoom;
+                                    accessible-label: I18n.tr("Масштаб графа");
+                                    edited(value) => {
+                                        root.fit-board = false;
+                                        root.phone-opening-view = false;
+                                        root.display.zoom = value;
+                                        root.display-changed();
+                                        root.center-view();
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            CheckBox { text: I18n.tr("Сетка"); checked <=> root.display.grid; toggled => { root.display-changed(); } }
+                            CheckBox { text: I18n.tr("Подписи связей"); checked <=> root.display.labels; toggled => { root.display-changed(); } }
+                        }
+                        CheckBox { text: I18n.tr("Масштабировать колесом"); checked <=> root.display.wheel-zoom; toggled => { root.display-changed(); } }
+                        Caption { text: I18n.tr("Раскладка графа"); }
+                        ComboBox {
+                            model: [I18n.tr("Входящие слева, исходящие справа"), I18n.tr("Входящие справа, исходящие слева"), I18n.tr("По глубине")];
+                            current-index: root.layout-index;
+                            accessible-label: I18n.tr("Раскладка графа");
+                            selected => {
+                                root.display.directional = self.current-index != 2;
+                                if root.display.directional { root.display.incoming-on-right = self.current-index == 1; }
+                                root.display-changed();
+                            }
+                        }
+                    }
+                    if root.settings-section == 1 : VerticalLayout {
+                        spacing: 7px;
+                        ComboBox { model: root.palette-names; current-index <=> root.colour-index; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ColourInput {
+                                label: I18n.tr("Цвет элемента графа");
+                                swatch: root.palette.length > root.colour-index ? root.palette[root.colour-index].colour : transparent;
+                                hex <=> root.palette-hex;
+                                choose => { root.choose-colour(root.colour-index, self.swatch, root.palette-names[root.colour-index]); }
+                            }
+                            ActionButton { text: I18n.tr("Применить"); clicked => { root.set-colour(root.colour-index, root.palette-hex); } }
+                        }
+                        ActionButton { text: I18n.tr("Сбросить палитру"); clicked => { root.reset-palette(); root.palette-hex = root.stored-palette-hex; } }
+                        Caption { text: I18n.tr("Цвет карточки в фокусе"); }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ColourInput {
+                                label: I18n.tr("Цвет выбранной карточки"); enabled: root.board.root != "";
+                                swatch: root.board.focused-tint; hex <=> root.card-colour;
+                                choose => { root.choose-colour(-1, self.swatch, self.label); }
+                            }
+                            ActionButton { text: I18n.tr("Применить"); enabled: root.board.root != "" && root.card-colour != ""; clicked => { root.set-card-colour(root.card-colour); } }
+                        }
+                        ActionButton { text: I18n.tr("По типу"); enabled: root.board.root != ""; clicked => { root.set-card-colour(""); root.card-colour = ""; } }
+                    }
+                    if root.settings-section == 2 : VerticalLayout {
+                        spacing: 7px;
+                        Caption { text: I18n.tr("Карточки одного шага"); }
                         ComboBox {
                             model: [I18n.tr("Колонны"), I18n.tr("Компактная сетка"), I18n.tr("Шахматный порядок"), I18n.tr("Свободные группы")];
                             current-index: root.display.layer-layout;
@@ -736,223 +1164,161 @@ export component GraphView inherits VerticalLayout {
                                 root.center-view();
                             }
                         }
-                        Rectangle { horizontal-stretch: 1; }
-                    }
-                    CheckBox { text: I18n.tr("Адаптивные интервалы для подписей"); checked <=> root.display.adaptive-spacing; toggled => { root.display-changed(); } }
-                    HorizontalLayout {
-                        spacing: 6px;
-                        VerticalLayout {
-                            Caption { text: I18n.tr("Горизонтальный интервал"); }
-                            SpinBox { minimum: 40; maximum: 540; step-size: 12; value: root.display.horizontal-gap; edited(value) => { root.display.horizontal-gap = value; root.display-changed(); } }
+                        CheckBox { text: I18n.tr("Адаптивные интервалы для подписей"); checked <=> root.display.adaptive-spacing; toggled => { root.display-changed(); } }
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Горизонтальный интервал"); wrap: word-wrap; }
+                                SpinBox { minimum: 40; maximum: 540; step-size: 12; value: root.display.horizontal-gap; edited(value) => { root.display.horizontal-gap = value; root.display-changed(); } }
+                            }
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Вертикальный интервал"); wrap: word-wrap; }
+                                SpinBox { minimum: 12; maximum: 340; step-size: 12; value: root.display.vertical-gap; edited(value) => { root.display.vertical-gap = value; root.display-changed(); } }
+                            }
                         }
-                        VerticalLayout {
-                            Caption { text: I18n.tr("Вертикальный интервал"); }
-                            SpinBox { minimum: 12; maximum: 340; step-size: 12; value: root.display.vertical-gap; edited(value) => { root.display.vertical-gap = value; root.display-changed(); } }
+                        HorizontalLayout {
+                            spacing: 7px;
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Ширина карточки"); wrap: word-wrap; }
+                                SpinBox { minimum: 160; maximum: 460; step-size: 10; value: root.display.card-width; edited(value) => { root.display.card-width = value; root.display-changed(); } }
+                            }
+                            VerticalLayout {
+                                Caption { text: I18n.tr("Высота карточки"); wrap: word-wrap; }
+                                SpinBox { minimum: 90; maximum: 280; step-size: 10; value: root.display.card-height; edited(value) => { root.display.card-height = value; root.display-changed(); } }
+                            }
                         }
+                    }
+                }
+                if !Style.phone-layout && root.options-open : HorizontalLayout {
+                    Surface {
+                        max-width: 760px;
+                        horizontal-stretch: 2;
                         VerticalLayout {
-                            Caption { text: I18n.tr("Ширина карточки"); }
-                            SpinBox { minimum: 160; maximum: 460; step-size: 10; value: root.display.card-width; edited(value) => { root.display.card-width = value; root.display-changed(); } }
+                            padding: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                RibbonTab { text: I18n.tr("Вид графа"); selected: root.settings-section == 0; clicked => { root.settings-section = 0; } }
+                                RibbonTab { text: I18n.tr("Цвета графа"); selected: root.settings-section == 1; clicked => { root.settings-section = 1; } }
+                                RibbonTab { text: I18n.tr("Размеры и интервалы"); selected: root.settings-section == 2; clicked => { root.settings-section = 2; } }
+                                if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.settings-section == 0 : HorizontalLayout {
+                                spacing: 6px;
+                                Caption { text: I18n.tr("Глубина, рёбер"); vertical-alignment: center; }
+                                SpinBox {
+                                    minimum: 0; maximum: 8; value: root.display.depth;
+                                    accessible-label: I18n.tr("Глубина от фокуса в рёбрах");
+                                    edited(value) => { root.display.depth = value; root.display-changed(); }
+                                }
+                                Caption { text: I18n.tr("Масштаб, %"); vertical-alignment: center; }
+                                SpinBox {
+                                    minimum: root.display.min-zoom; maximum: root.display.max-zoom; step-size: 10; value: root.display.zoom;
+                                    accessible-label: I18n.tr("Масштаб графа");
+                                    edited(value) => { root.fit-board = false; root.display.zoom = value; root.display-changed(); root.center-view(); }
+                                }
+                                ActionButton {
+                                    text: I18n.tr("Вписать"); selected: root.fit-board;
+                                    clicked => { root.toggle-fit(); }
+                                }
+                                if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.settings-section == 0 : HorizontalLayout {
+                                spacing: 12px;
+                                CheckBox { text: I18n.tr("Сетка"); checked <=> root.display.grid; toggled => { root.display-changed(); } }
+                                CheckBox { text: I18n.tr("Подписи связей"); checked <=> root.display.labels; toggled => { root.display-changed(); } }
+                                CheckBox { text: I18n.tr("Масштабировать колесом"); checked <=> root.display.wheel-zoom; toggled => { root.display-changed(); } }
+                                if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.settings-section == 0 : HorizontalLayout {
+                                spacing: 8px;
+                                Caption { text: I18n.tr("Раскладка графа"); vertical-alignment: center; }
+                                ComboBox {
+                                    model: [
+                                        I18n.tr("Входящие слева, исходящие справа"),
+                                        I18n.tr("Входящие справа, исходящие слева"),
+                                        I18n.tr("По глубине"),
+                                    ];
+                                    current-index: root.layout-index;
+                                    accessible-label: I18n.tr("Раскладка графа");
+                                    selected => {
+                                        root.display.directional = self.current-index != 2;
+                                        if root.display.directional { root.display.incoming-on-right = self.current-index == 1; }
+                                        root.display-changed();
+                                    }
+                                }
+                                if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.settings-section == 1 : HorizontalLayout {
+                                spacing: 6px;
+                                ComboBox { model: root.palette-names; current-index <=> root.colour-index; horizontal-stretch: 1; }
+                                ColourInput {
+                                    label: I18n.tr("Цвет элемента графа");
+                                    swatch: root.palette.length > root.colour-index ? root.palette[root.colour-index].colour : transparent;
+                                    hex <=> root.palette-hex;
+                                    choose => { root.choose-colour(root.colour-index, self.swatch, root.palette-names[root.colour-index]); }
+                                }
+                                ActionButton { text: I18n.tr("Применить"); clicked => { root.set-colour(root.colour-index, root.palette-hex); } }
+                                ActionButton { text: I18n.tr("Сбросить палитру"); clicked => { root.reset-palette(); root.palette-hex = root.stored-palette-hex; } }
+                            }
+                            if root.settings-section == 1 : HorizontalLayout {
+                                spacing: 6px;
+                                Caption { text: I18n.tr("Цвет карточки в фокусе"); vertical-alignment: center; horizontal-stretch: 1; }
+                                ColourInput {
+                                    label: I18n.tr("Цвет выбранной карточки");
+                                    enabled: root.board.root != "";
+                                    swatch: root.board.focused-tint;
+                                    hex <=> root.card-colour;
+                                    choose => { root.choose-colour(-1, self.swatch, self.label); }
+                                }
+                                ActionButton { text: I18n.tr("Применить"); enabled: root.board.root != "" && root.card-colour != ""; clicked => { root.set-card-colour(root.card-colour); } }
+                                ActionButton { text: I18n.tr("По типу"); enabled: root.board.root != ""; clicked => { root.set-card-colour(""); root.card-colour = ""; } }
+                            }
+                            if root.settings-section == 2 : VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 7px;
+                                    Caption { text: I18n.tr("Карточки одного шага"); vertical-alignment: center; }
+                                    ComboBox {
+                                        model: [I18n.tr("Колонны"), I18n.tr("Компактная сетка"), I18n.tr("Шахматный порядок"), I18n.tr("Свободные группы")];
+                                        current-index: root.display.layer-layout;
+                                        accessible-label: I18n.tr("Карточки одного шага");
+                                        selected => {
+                                            root.camera-moved = false;
+                                            root.display.layer-layout = self.current-index;
+                                            root.display-changed();
+                                            root.center-view();
+                                        }
+                                    }
+                                    if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                                }
+                                CheckBox { text: I18n.tr("Адаптивные интервалы для подписей"); checked <=> root.display.adaptive-spacing; toggled => { root.display-changed(); } }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    VerticalLayout {
+                                        Caption { text: I18n.tr("Горизонтальный интервал"); }
+                                        SpinBox { minimum: 40; maximum: 540; step-size: 12; value: root.display.horizontal-gap; edited(value) => { root.display.horizontal-gap = value; root.display-changed(); } }
+                                    }
+                                    VerticalLayout {
+                                        Caption { text: I18n.tr("Вертикальный интервал"); }
+                                        SpinBox { minimum: 12; maximum: 340; step-size: 12; value: root.display.vertical-gap; edited(value) => { root.display.vertical-gap = value; root.display-changed(); } }
+                                    }
+                                    VerticalLayout {
+                                        Caption { text: I18n.tr("Ширина карточки"); }
+                                        SpinBox { minimum: 160; maximum: 460; step-size: 10; value: root.display.card-width; edited(value) => { root.display.card-width = value; root.display-changed(); } }
+                                    }
+                                    VerticalLayout {
+                                        Caption { text: I18n.tr("Высота карточки"); }
+                                        SpinBox { minimum: 90; maximum: 280; step-size: 10; value: root.display.card-height; edited(value) => { root.display.card-height = value; root.display-changed(); } }
+                                    }
+                                    if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+                                }
+                            }
                         }
-                        VerticalLayout {
-                            Caption { text: I18n.tr("Высота карточки"); }
-                            SpinBox { minimum: 90; maximum: 280; step-size: 10; value: root.display.card-height; edited(value) => { root.display.card-height = value; root.display-changed(); } }
-                        }
-                        Rectangle { horizontal-stretch: 1; }
                     }
-                }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    HorizontalLayout {
-        spacing: 6px;
-        Caption {
-            text: root.filters.active && root.board.edges.length == 0 ? I18n.tr("Связей по выбранным фильтрам нет.")
-                : root.board.root == "" ? I18n.tr("Добавьте карточки и связи в каталоге.")
-                : I18n.tr(root.board.status) + I18n.tr(" · глубина ") + root.display.depth;
-            vertical-alignment: center; horizontal-stretch: 1;
-        }
-        ActionButton {
-            text: I18n.tr("Редактировать граф");
-            selected: root.editing;
-            clicked => {
-                root.editing = !root.editing;
-                root.link-from = "";
-                root.linking = false;
-                if root.editing {
-                    root.fit-board = false;
-                    if !root.display.cards { root.display.cards = true; root.display-changed(); }
-                }
-            }
-        }
-        if root.board.root != "" : ActionButton { text: I18n.tr("Открыть карточку в фокусе"); clicked => { root.open-card(root.board.root); } }
-    }
-    if root.editing : VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            spacing: 6px;
-            ActionButton { icon: "＋"; text: I18n.tr("Новая карточка"); clicked => { root.new-card(); } }
-            ActionButton {
-                text: I18n.tr("Соединить карточки"); enabled: root.board.nodes.length >= 2; selected: root.linking;
-                clicked => { root.link-from = ""; root.linking = !root.linking; }
-            }
-            ActionButton { text: I18n.tr("Сбросить размещение"); clicked => { root.reset-positions(); } }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        HorizontalLayout {
-            spacing: 6px;
-            ComboBox { model: root.roots; current-index <=> root.pin-index; accessible-label: I18n.tr("Карточка для добавления на граф"); }
-            ActionButton { text: I18n.tr("Добавить на граф"); enabled: root.roots.length > 0; clicked => { root.pin-card(root.pin-index); } }
-            Rectangle { horizontal-stretch: 1; }
-        }
-        if root.linking : Caption {
-            text: root.link-from == "" ? I18n.tr("Выберите начальную карточку.") : I18n.tr("Выберите карточку, с которой нужно создать связь.");
-        }
-    }
-
-    plot := ScrollView {
-        scrollbar-on-left: true;
-        min-height: 120px;
-        vertical-stretch: 1;
-        vertical-scrollbar-policy: root.board.height * root.scale * 1px > self.height - 15px ? as-needed : always-off;
-        horizontal-scrollbar-policy: root.board.width * root.scale * 1px > self.width - 15px ? as-needed : always-off;
-        content-width: root.board.width * root.scale * 1px + 2 * self.visible-width;
-        content-height: root.board.height * root.scale * 1px + 2 * self.visible-height;
-        scrolled => { root.camera-moved = true; }
-        canvas := Rectangle {
-            width: plot.content-width; height: plot.content-height;
-            background: root.board.background;
-            TouchArea {
-                x: -plot.content-x;
-                y: -plot.content-y;
-                width: plot.visible-width;
-                height: plot.visible-height;
-                enabled: root.board.nodes.length > 0;
-                mouse-cursor: self.pressed ? grabbing : grab;
-                property <length> start-x;
-                property <length> start-y;
-
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                        self.start-x = plot.content-x;
-                        self.start-y = plot.content-y;
-                    }
-                }
-                moved => {
-                    if self.pressed {
-                        root.camera-moved = true;
-                        let next-x = self.start-x + self.mouse-x - self.pressed-x;
-                        let next-y = self.start-y + self.mouse-y - self.pressed-y;
-                        root.pan-to(next-x, next-y);
-                    }
-                }
-                scroll-event(event) => {
-                    if root.display.wheel-zoom && event.delta-y != 0px {
-                        root.zoom-at(self.mouse-x, self.mouse-y, event.delta-y);
-                        return accept;
-                    }
-                    return reject;
-                }
-            }
-            if root.display.grid : grid := Rectangle {
-                x: -plot.content-x; y: -plot.content-y;
-                width: plot.visible-width; height: plot.visible-height;
-                clip: true;
-                property <length> pitch: 26px * root.scale * (root.scale < 0.4 ? 5 : 1);
-                property <length> world-x: scene.x + plot.content-x;
-                property <length> world-y: scene.y + plot.content-y;
-                property <length> first-x: world-x - floor(world-x / pitch) * pitch;
-                property <length> first-y: world-y - floor(world-y / pitch) * pitch;
-                for line[i] in ceil(grid.width / grid.pitch) : Rectangle {
-                    x: grid.first-x + i * grid.pitch; y: 0px; width: 1px; height: parent.height;
-                    background: root.board.grid.with-alpha(0.75);
-                }
-                for line[i] in ceil(grid.height / grid.pitch) : Rectangle {
-                    x: 0px; y: grid.first-y + i * grid.pitch; width: parent.width; height: 1px;
-                    background: root.board.grid.with-alpha(0.75);
-                }
-            }
-            scene := Rectangle {
-                x: plot.visible-width - root.board.left * root.scale * 1px;
-                y: plot.visible-height - root.board.top * root.scale * 1px;
-                width: canvas.width; height: canvas.height;
-                for band in root.board.bands : area := Rectangle {
-                    x: band.x * root.scale * 1px; y: band.y * root.scale * 1px;
-                    width: band.width * root.scale * 1px; height: band.height * root.scale * 1px;
-                    visible: root.in-viewport(band.x, band.y, band.width, band.height);
-                    border-width: 1px; border-radius: 8px; border-color: root.board.edge.with-alpha(0.23);
-                    background: root.board.surface.with-alpha(0.20);
-                    Caption {
-                        x: clamp(-scene.x - plot.content-x - area.x + 7px, 7px, max(7px, area.width - self.width - 7px));
-                        y: clamp(-scene.y - plot.content-y - area.y + 3px, 2px, max(2px, area.height - self.height));
-                        width: min(96px, area.width - 14px); height: 15px;
-                        text: I18n.tr("Шаг") + " " + band.steps; font-size: 11px;
-                        color: root.board.ink.with-alpha(0.75); horizontal-alignment: left; overflow: elide;
-                    }
-                }
-                for connection[index] in root.board.edges : Rectangle {
-                    width: parent.width; height: parent.height;
-                    if root.edge-index != index && root.in-viewport(connection.x, connection.y, connection.width, connection.height) : GraphWire {
-                        connection: connection; scale: root.scale;
-                        ink: connection.uncertain ? root.board.uncertain : root.board.edge;
-                        weight: 1.5px * clamp(root.scale * 2, 0.45, 1.0);
-                    }
-                }
-                if root.active-edge.key != "" && root.in-viewport(root.active-edge.x, root.active-edge.y,
-                    root.active-edge.width, root.active-edge.height) : GraphWire {
-                    connection: root.active-edge; scale: root.scale; ink: root.board.focused-edge;
-                    weight: max(1.3px, 3.2px * clamp(root.scale * 2, 0.45, 1.0));
-                }
-                for connection[index] in root.board.edges : Rectangle {
-                    x: connection.label-x * root.scale * 1px - self.width / 2;
-                    y: connection.label-y * root.scale * 1px - self.height / 2;
-                    width: connection.label-width * root.scale * 1px;
-                    height: connection.label-height * root.scale * 1px;
-                    visible: root.display.labels && root.scale >= 0.35 && root.in-viewport(connection.label-x - connection.label-width / 2,
-                        connection.label-y - connection.label-height / 2, connection.label-width, connection.label-height);
-                    clip: true;
-                    border-radius: 5px * root.scale;
-                    border-width: root.edge-index == index ? 1px : 0px;
-                    border-color: root.board.focused-edge;
-                    background: root.board.surface;
-                    accessible-role: button;
-                    accessible-label: connection.heading;
-                    accessible-action-default => { root.edge-index = index; }
-                    name := Text {
-                        x: 5px * root.scale; width: parent.width - 10px * root.scale;
-                        text: (connection.uncertain ? "? " : "") + connection.label;
-                        color: root.board.ink; font-size: 11px * root.scale;
-                        vertical-alignment: center; horizontal-alignment: center; wrap: word-wrap; overflow: elide;
-                    }
-                    TouchArea { mouse-cursor: pointer; clicked => { root.edge-index = index; } }
-                }
-                for node in root.board.nodes : GraphVertex {
-                    node: node; board: root.board; cards: root.display.cards; scale: root.scale;
-                    visible: root.in-viewport(node.x, node.y, node.width, node.height);
-                    view-x: scene.x + plot.content-x; view-y: scene.y + plot.content-y;
-                    draggable: root.editing && !root.linking;
-                    inspectable: !root.linking;
-                    link-origin: node.key == root.link-from;
-                    activate(key) => { root.activate-card(key); }
-                    inspect(key) => { root.open-card(key); }
-                    move-card(key, x, y, commit) => { root.position-card(key, x, y, commit); }
+                    if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
                 }
             }
         }
     }
-
-    if root.board.edges.length > 0 : HorizontalLayout {
-        spacing: 7px;
-        ComboBox {
-            model: root.board.edge-names; current-index <=> root.edge-index; horizontal-stretch: 1;
-            accessible-label: I18n.tr("Связь на схеме");
-        }
-        if root.active-edge.source-paragraph > 0 : ActionButton {
-            text: I18n.tr("Открыть §") + root.active-edge.source-paragraph;
-            clicked => { root.open-source(root.active-edge.source-key, root.active-edge.source-paragraph); }
-        }
-        Rectangle { horizontal-stretch: 1; }
-    }
-    if root.active-edge.period != "" : Caption { text: I18n.tr(root.active-edge.period); }
-    if root.board.edges.length == 0 && root.board.root != "" : Caption { text: I18n.tr("В выбранном срезе и глубине нет связей."); }
 }

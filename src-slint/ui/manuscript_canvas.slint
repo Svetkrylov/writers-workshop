@@ -21,6 +21,9 @@ export component ManuscriptCanvas inherits ScrollView {
     in property <int> size;
     in property <int> spacing;
     in property <length> page-width;
+    in property <length> page-gutter: 18px;
+    in property <length> page-gap: 14px;
+    in property <bool> framed: true;
     in property <length> inset;
     in property <color> paper;
     in property <color> ink;
@@ -39,10 +42,11 @@ export component ManuscriptCanvas inherits ScrollView {
     callback edited(string, int, int);
     callback key-pressed(KeyEvent) -> EventResult;
 
-    private property <length> page-left: max(18px, (root.visible-width - root.page-width) / 2);
-    private property <length> page-top: 14px;
+    private property <length> page-left: max(root.page-gutter, (root.visible-width - root.page-width) / 2);
     private property <length> text-left: root.page-left + root.inset;
-    private property <length> text-top: root.page-top + root.inset;
+    private property <length> text-top: root.page-gap + root.inset;
+    private property <length> caret-gutter: max(4px, root.page-gutter);
+    private property <length> caret-gap: max(4px, root.page-gap);
     private property <bool> blink: true;
     private property <length> editing-x;
     private property <length> editing-y;
@@ -61,8 +65,8 @@ export component ManuscriptCanvas inherits ScrollView {
         anchor: root.anchor, caret: root.caret, selection-colour: Style.field-selection,
     });
 
-    content-width: max(self.visible-width, sheet.x + sheet.width + 18px);
-    content-height: max(self.visible-height, sheet.y + sheet.height + 14px);
+    content-width: max(self.visible-width, sheet.x + sheet.width + root.page-gutter);
+    content-height: max(self.visible-height, sheet.y + sheet.height + root.page-gap);
     horizontal-scrollbar-policy: root.wrap ? always-off : as-needed;
     forward-focus: input;
 
@@ -101,15 +105,17 @@ export component ManuscriptCanvas inherits ScrollView {
         let x = root.text-left + root.metrics.caret-x * 1px;
         let y = root.text-top + root.metrics.caret-y * 1px;
         let bottom = y + root.metrics.caret-height * 1px;
-        if bottom + root.content-y > root.visible-height - 14px {
-            root.content-y = clamp(root.visible-height - bottom - 14px, root.visible-height - root.content-height, 0px);
-        } else if y + root.content-y < 14px {
-            root.content-y = min(0px, 14px - y);
+        if bottom + root.content-y > root.visible-height - root.caret-gap {
+            root.content-y = clamp(root.visible-height - bottom - root.caret-gap, root.visible-height - root.content-height, 0px);
+        } else if y + root.content-y < root.caret-gap {
+            root.content-y = min(0px, root.caret-gap - y);
         }
         if !root.wrap {
-            if x + root.content-x > root.visible-width - 18px {
-                root.content-x = clamp(root.visible-width - x - 18px, root.visible-width - root.content-width, 0px);
-            } else if x + root.content-x < 18px { root.content-x = min(0px, 18px - x); }
+            if x + root.content-x > root.visible-width - root.caret-gutter {
+                root.content-x = clamp(root.visible-width - x - root.caret-gutter, root.visible-width - root.content-width, 0px);
+            } else if x + root.content-x < root.caret-gutter {
+                root.content-x = min(0px, root.caret-gutter - x);
+            }
         }
     }
 
@@ -134,10 +140,12 @@ export component ManuscriptCanvas inherits ScrollView {
 
     sheet := Surface {
         x: root.page-left;
-        y: root.page-top;
+        y: root.page-gap;
         width: root.wrap ? root.page-width : max(root.page-width, root.metrics.content-width * 1px + 2 * root.inset);
-        height: max(root.visible-height - 28px, root.metrics.content-height * 1px + 2 * root.inset);
+        height: max(root.visible-height - 2 * root.page-gap, root.metrics.content-height * 1px + 2 * root.inset);
         background: root.paper;
+        border-width: root.framed ? 1px : 0px;
+        border-radius: root.framed ? Style.rounding * 1px : 0px;
         border-color: input.has-focus && !root.preview ? Style.field-focus : Style.field-border;
     }
 

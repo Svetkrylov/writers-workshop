@@ -2,9 +2,10 @@
 
 ## Components
 
-- [`src-slint`](src-slint) contains the Rust desktop application and Slint interface. It handles editing, navigation, settings, project transfer, and optional model integrations.
+- [`src-slint`](src-slint) contains the Rust application and shared Slint interface for desktop and Android. It handles editing, navigation, settings, project transfer, and optional model integrations.
 - [`crates/archive-core`](crates/archive-core) contains the shared Rust library. It defines the world model, SQLite storage and migrations, source import, manuscript storage, and the analysis pipeline.
 - [`packaging/windows`](packaging/windows) contains the Windows executable resources, `.writerproj` association, and Inno Setup script.
+- [`packaging/android`](packaging/android) contains the Android 11+ ARM64 manifest, activity, resources, and APK build script. The Android app uses the system file picker and Android Keystore.
 
 ## Project storage and transfer
 

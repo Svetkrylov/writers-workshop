@@ -1,5 +1,19 @@
 # Changelog / История изменений
 
+## 0.3.16 — 2026-12-11
+
+### Русский
+
+- **Android 11+ (ARM64).** Первый публичный выпуск. Нижняя навигация, крупные элементы управления, полноэкранный просмотр графа и карт и адаптированный редактор для телефона.
+- **Проекты и анализ.** Android открывает и экспортирует архивы `.writerproj` через системный диалог и поддерживает анализ через настроенный внешний API. Анализ локальными моделями доступен в настольной сборке.
+- **Windows x64.** В релизе сохранены проверка обновлений при запуске, уведомление со списком изменений и улучшения анализа и проверки картотеки из 0.3.15.
+
+### English
+
+- **Android 11+ (ARM64).** First public release. Bottom navigation, larger controls, full-screen relationship graph and maps, and a manuscript editor adapted for phones.
+- **Projects and analysis.** Use the system file picker to open and export `.writerproj` archives. Android supports analysis through a configured external API. Local model analysis is available in the desktop build.
+- **Windows x64.** Includes the startup update check, release notes notification, and the text analysis and catalog review improvements introduced in 0.3.15.
+
 ## 0.3.15 — 2026-12-11
 
 ### Русский

@@ -211,7 +211,82 @@ export component MapsView inherits VerticalLayout {
     horizontal-stretch: 1;
     min-width: 0px;
 
-    HorizontalLayout {
+    private property <bool> phone-map-options;
+
+    if Style.phone-layout : VerticalLayout {
+        spacing: 6px;
+        SectionTitle { text: I18n.tr("Карты мира"); }
+        HorizontalLayout {
+            spacing: 6px;
+            ActionButton {
+                text: I18n.tr("Карты"); selected: root.mode == 0; horizontal-stretch: 1;
+                clicked => { root.mode = 0; }
+            }
+            ActionButton {
+                text: I18n.tr("Промпт карты"); selected: root.mode == 1; horizontal-stretch: 1;
+                clicked => { root.mode = 1; }
+            }
+            if root.mode == 0 : ActionButton {
+                text: I18n.tr("Добавить"); primary: true; icon: "＋";
+                accessible-label: I18n.tr("Добавить карту…");
+                clicked => { root.import-map(); }
+            }
+        }
+        if root.mode == 0 : HorizontalLayout {
+            spacing: 6px;
+            ComboBox {
+                model: root.names; current-index <=> root.map-index; horizontal-stretch: 1;
+                accessible-label: I18n.tr("Карта проекта"); selected => { root.select-map(self.current-index); }
+            }
+            CheckBox { text: I18n.tr("Архив"); checked <=> root.include-archive; toggled => { root.list-maps(); } }
+            if root.picture.key != "" : ActionButton {
+                width: 44px; icon-image: @image-url("icons/settings.svg");
+                accessible-label: I18n.tr("Действия с картой");
+                selected: root.phone-map-options;
+                clicked => { root.phone-map-options = !root.phone-map-options; }
+            }
+        }
+    }
+
+    if Style.phone-layout && root.mode == 0 && root.picture.key != "" && root.phone-map-options : Surface {
+        VerticalLayout {
+            padding: 8px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    min-width: 100px; horizontal-stretch: 1;
+                    text <=> root.title-edit; placeholder-text: I18n.tr("Название карты"); read-only: root.picture.archived;
+                    accepted => { if !root.picture.archived { root.rename-map(); } }
+                }
+                ActionButton { text: I18n.tr("Назвать"); enabled: !root.picture.archived; clicked => { root.rename-map(); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                ActionButton {
+                    text: root.picture.archived ? I18n.tr("Восстановить") : I18n.tr("В архив");
+                    clicked => { root.archive-map(); }
+                }
+                ActionButton { text: I18n.tr("Удалить карту…"); clicked => { root.delete-key = root.picture.key; delete-dialog.show(); } }
+                CheckBox { text: I18n.tr("Подписи"); checked <=> root.labels; }
+            }
+        }
+    }
+
+    if Style.phone-layout && root.mode == 0 && root.picture.key != "" : HorizontalLayout {
+        spacing: 6px;
+        ActionButton { text: "−"; enabled: root.zoom > root.min-zoom; clicked => { root.zoom = max(root.min-zoom, min(root.zoom - 1, round(root.zoom / 1.25))); } }
+        Caption { text: root.zoom + "%"; vertical-alignment: center; }
+        ActionButton { text: "+"; enabled: root.zoom < root.max-zoom; clicked => { root.zoom = min(root.max-zoom, max(root.zoom + 1, round(root.zoom * 1.25))); } }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton {
+            text: root.fit-all ? I18n.tr("По ширине") : I18n.tr("Вписать");
+            clicked => { root.fit-all = !root.fit-all; root.zoom = 100; }
+        }
+        ActionButton { text: I18n.tr("Метки"); selected: root.show-markers; clicked => { root.show-markers = !root.show-markers; } }
+    }
+
+    if !Style.phone-layout : HorizontalLayout {
         VerticalLayout {
             max-width: 760px;
             horizontal-stretch: 1;

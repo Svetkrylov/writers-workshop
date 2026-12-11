@@ -2130,13 +2130,28 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     assert_eq!(window.get_analysis_preset(), 1);
     assert!(window.get_analysis_fragment().is_empty());
     window.set_analysis_preset(2);
-    assert!(!window.invoke_save_analysis_settings(AnalysisConfig {
-        preset: 2,
-        local: AnalysisFragments { detailed: "13".into(), ..Default::default() },
-        ..Default::default()
-    }, window.get_maintenance_config()).is_empty());
+    let accepted = window.invoke_save_analysis_settings(
+        AnalysisConfig {
+            preset: 2,
+            local: AnalysisFragments { detailed: "13".into(), ..Default::default() },
+            ..Default::default()
+        },
+        window.get_maintenance_config(),
+    );
+    assert!(accepted.is_empty(), "13 KiB should be accepted: {accepted}");
+    assert_eq!(window.get_analysis_fragment(), "13");
+
+    let rejected = window.invoke_save_analysis_settings(
+        AnalysisConfig {
+            preset: 2,
+            local: AnalysisFragments { detailed: "17".into(), ..Default::default() },
+            ..Default::default()
+        },
+        window.get_maintenance_config(),
+    );
+    assert!(!rejected.is_empty(), "17 KiB exceeds the 16 KiB limit");
     assert!(!window.get_local_busy());
-    assert!(window.get_analysis_fragment().is_empty());
+    assert_eq!(window.get_analysis_fragment(), "13");
     let local = AnalysisFragments { detailed: "2".into(), ..Default::default() };
     assert!(window.invoke_save_analysis_settings(AnalysisConfig {
         preset: 2,

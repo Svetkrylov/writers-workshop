@@ -144,9 +144,10 @@ export component WelcomeWizard inherits Rectangle {
         VerticalLayout {
             padding: 14px;
             spacing: 7px;
+            if Style.phone-layout : SectionTitle { text: I18n.tr("Знакомство с Writer’s Workshop"); }
             HorizontalLayout {
                 spacing: 6px;
-                SectionTitle { text: I18n.tr("Знакомство с Writer’s Workshop"); vertical-alignment: center; }
+                if !Style.phone-layout : SectionTitle { text: I18n.tr("Знакомство с Writer’s Workshop"); vertical-alignment: center; }
                 Rectangle { horizontal-stretch: 1; }
                 ComboBox {
                     compact: true; min-width: 118px; max-width: 190px;
@@ -156,7 +157,12 @@ export component WelcomeWizard inherits Rectangle {
                 }
                 ActionButton { compact: true; text: I18n.tr("Пропустить"); clicked => { root.finish(0, false); } }
             }
-            HorizontalLayout {
+            if Style.phone-layout : ComboBox {
+                model: [root.steps[0].tab, root.steps[1].tab, root.steps[2].tab, root.steps[3].tab, root.steps[4].tab, root.steps[5].tab];
+                current-index: root.step;
+                selected => { root.go(self.current-index); }
+            }
+            if !Style.phone-layout : HorizontalLayout {
                 spacing: 4px;
                 for example[index] in root.steps : RibbonTab {
                     text: example.tab; compact: true; wrap-label: false;
@@ -168,7 +174,7 @@ export component WelcomeWizard inherits Rectangle {
             SectionTitle { text: root.example.title; }
             Surface {
                 vertical-stretch: 1;
-                min-height: 160px;
+                min-height: Style.phone-layout ? 90px : 160px;
                 background: Style.sidebar;
                 clip: true;
                 Rectangle {
@@ -214,7 +220,8 @@ export component WelcomeWizard inherits Rectangle {
             }
             Caption {
                 text: root.frame.caption;
-                height: max(34px, Style.text-size * 2.5px);
+                min-height: max(34px, Style.text-size * 2.5px);
+                wrap: Style.phone-layout ? word-wrap : no-wrap;
                 vertical-alignment: center;
             }
             HorizontalLayout {
@@ -231,8 +238,14 @@ export component WelcomeWizard inherits Rectangle {
                     compact: true; text: root.playing ? I18n.tr("Пауза") : I18n.tr("Воспроизвести");
                     clicked => { root.playing = !root.playing; }
                 }
-                ActionButton { compact: true; text: I18n.tr("Увеличить кадр"); clicked => { root.enlarged = true; } }
+                if !Style.phone-layout : ActionButton { compact: true; text: I18n.tr("Увеличить кадр"); clicked => { root.enlarged = true; } }
                 Rectangle { horizontal-stretch: 1; }
+            }
+            if Style.phone-layout && root.step == root.steps.length - 1 : HorizontalLayout {
+                spacing: 5px;
+                ActionButton { compact: true; text: I18n.tr("Новый проект"); clicked => { root.finish(1, true); } }
+                ActionButton { compact: true; text: I18n.tr("Руководство"); clicked => { root.finish(3, true); } }
+                ActionButton { compact: true; text: I18n.tr("Открыть пример"); primary: true; clicked => { root.finish(2, true); } }
             }
             HorizontalLayout {
                 spacing: 5px;
@@ -241,10 +254,10 @@ export component WelcomeWizard inherits Rectangle {
                     clicked => { root.go(root.step - 1); }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                if root.step == root.steps.length - 1 : ActionButton {
+                if !Style.phone-layout && root.step == root.steps.length - 1 : ActionButton {
                     compact: true; text: I18n.tr("Новый проект"); clicked => { root.finish(1, true); }
                 }
-                if root.step == root.steps.length - 1 : ActionButton {
+                if !Style.phone-layout && root.step == root.steps.length - 1 : ActionButton {
                     compact: true; text: I18n.tr("Руководство"); clicked => { root.finish(3, true); }
                 }
                 ActionButton {
@@ -253,7 +266,7 @@ export component WelcomeWizard inherits Rectangle {
                     clicked => { if root.step == root.steps.length - 1 { root.finish(0, true); } else { root.go(root.step + 1); } }
                     primary: root.step < root.steps.length - 1;
                 }
-                if root.step == root.steps.length - 1 : ActionButton {
+                if !Style.phone-layout && root.step == root.steps.length - 1 : ActionButton {
                     compact: true; text: I18n.tr("Открыть пример"); primary: true; clicked => { root.finish(2, true); }
                 }
             }

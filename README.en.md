@@ -2,7 +2,7 @@
 
 [Русский](README.md)
 
-A desktop workspace for writing and source-based research. Draft a manuscript, build a catalog, and cross-reference events, relationships, and places in one project. The app is available in English and Russian.
+A workspace for writing and source-based research. Draft a manuscript, build a catalog, and cross-reference events, relationships, and places in one project. The app is available in English and Russian.
 
 [![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/v1.19.0/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev/)
 
@@ -14,6 +14,10 @@ A desktop workspace for writing and source-based research. Draft a manuscript, b
 2. Run the installer. If it asks you to update the Microsoft Visual C++ Redistributable (x64), install the package from Microsoft and run Setup again. [Microsoft download](https://aka.ms/vc14/vc_redist.x64.exe)
 3. Launch the app and choose an interface language. English and Russian are built in.
 4. Open **The Northern Crown** or start a new project. The sample includes a manuscript, cards with source references, a timeline, a relationship graph, and maps with markers.
+
+### Android 11 or later
+
+On ARM64 devices, download the APK from **Releases**, open it, and confirm installation. Use `.writerproj` archives to move projects between Android and Windows. Analysis on Android uses a configured external API. [Writer’s Workshop releases](https://github.com/Svetkrylov/writers-workshop/releases)
 
 ## Features
 

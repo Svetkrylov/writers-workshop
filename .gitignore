@@ -51,6 +51,14 @@
 !/src-slint/assets/onboarding/*.png
 
 !/packaging/
+!/packaging/android/
+!/packaging/android/*.xml
+!/packaging/android/*.java
+!/packaging/android/*.py
+!/packaging/android/res/
+!/packaging/android/res/values*/
+!/packaging/android/res/values*/*.xml
+
 !/packaging/windows/
 !/packaging/windows/installer.iss
 !/packaging/windows/collect-notices.py
