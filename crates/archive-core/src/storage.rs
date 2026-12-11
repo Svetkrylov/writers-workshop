@@ -10,6 +10,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod maintenance;
+pub use maintenance::AppliedMaintenance;
+
 const SELECT_RECORDS: &str = "SELECT id,kind,title,summary,aliases,tags,properties,timing,source_id,source_paragraph,archived,updated_at,subcategory_id,custom_type_id,
  (SELECT json_group_array(json_set(data,'$.sourceId',source_id))
   FROM (SELECT data,source_id FROM record_facts WHERE record_id=records.id ORDER BY id))
@@ -177,17 +180,23 @@ impl Archive {
         fs::create_dir_all(&deleted)?;
         let deleted = deleted.canonicalize()?;
         if deleted.parent() != Some(root.as_path()) {
-            return Err(invalid("Папка удалённых проектов должна находиться внутри хранилища."));
+            return Err(invalid(
+                "Папка удалённых проектов должна находиться внутри хранилища.",
+            ));
         }
         // SQLite finishes the WAL before switching journal mode. Moving just the
         // database is safe once SQLite has verified that no other writer holds it.
         let db = self.connection(id)?;
         let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
         if !mode.eq_ignore_ascii_case("delete") {
-            return Err(invalid("Закройте проект в других окнах и повторите удаление."));
+            return Err(invalid(
+                "Закройте проект в других окнах и повторите удаление.",
+            ));
         }
         db.close().map_err(|(_, error)| error)?;
-        let slot = tempfile::Builder::new().prefix("project-").tempdir_in(deleted)?;
+        let slot = tempfile::Builder::new()
+            .prefix("project-")
+            .tempdir_in(deleted)?;
         let target = slot.path().join(path.file_name().unwrap());
         fs::rename(&path, &target)?;
         let _ = slot.keep();
@@ -464,7 +473,15 @@ impl Archive {
         body: String,
         reviewed: ReviewedAnalysis,
     ) -> Result<AppliedAnalysis> {
-        self.store_analysis(project_id, String::new(), body, reviewed, true, Some(source_id), None)
+        self.store_analysis(
+            project_id,
+            String::new(),
+            body,
+            reviewed,
+            true,
+            Some(source_id),
+            None,
+        )
     }
 
     pub(crate) fn store_analysis(
@@ -499,7 +516,11 @@ impl Archive {
                 "SELECT id,title,paragraph_count FROM sources WHERE id=?1 AND body=?2",
                 params![id, body],
                 read_source_info,
-            ).optional()?.ok_or_else(|| invalid("Источник изменился или удалён. Запустите анализ источника заново."))?
+            )
+            .optional()?
+            .ok_or_else(|| {
+                invalid("Источник изменился или удалён. Запустите анализ источника заново.")
+            })?
         } else {
             write_source(&tx, title, body.clone())?
         };
@@ -727,7 +748,12 @@ impl Archive {
             write_relation(&tx, relation)?;
             relation_count += 1;
         }
-        if draft.is_none() && record_count == 0 && relation_count == 0 && fact_count == 0 && tag_count == 0 {
+        if draft.is_none()
+            && record_count == 0
+            && relation_count == 0
+            && fact_count == 0
+            && tag_count == 0
+        {
             return Err(invalid(
                 "Отмеченные сведения, связи и теги уже есть в проекте.",
             ));
@@ -1464,13 +1490,17 @@ mod tests {
         let archive = Archive::new(temp.path().to_path_buf())?;
         let project = archive.create("Удаляемый проект".into(), String::new(), false)?;
         let other = archive.create("Оставшийся проект".into(), String::new(), false)?;
-        let source = archive.import_source(&project.id, "Источник".into(), "Сохранённый текст.".into())?;
+        let source =
+            archive.import_source(&project.id, "Источник".into(), "Сохранённый текст.".into())?;
         let deleted = archive.remove_project(&project.id)?;
         assert_eq!(archive.projects()?[0].id, other.id);
         assert_eq!(archive.projects()?.len(), 1);
         assert!(archive.world(&project.id).is_err());
         let backup = Archive::new(deleted.parent().unwrap().to_path_buf())?;
-        assert_eq!(backup.source(&project.id, &source.id)?.body, "Сохранённый текст.");
+        assert_eq!(
+            backup.source(&project.id, &source.id)?.body,
+            "Сохранённый текст."
+        );
         Ok(())
     }
     use crate::analysis::{Claim, ReviewedFact, ReviewedReference};

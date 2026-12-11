@@ -491,10 +491,10 @@ export component WritingView inherits VerticalLayout {
                                     text: I18n.tr("Карточка из выделения"); wrap-label: false; enabled: root.has-edit-selection;
                                     clicked => { root.run("card"); }
                                 }
-                                if root.allow-analyze : WritingButton { compact: true; text: I18n.tr("Анализ"); enabled: root.has-edit-selection && !root.busy; clicked => { root.run("analyze"); } }
+                                if root.allow-analyze && !Style.mobile-build : WritingButton { compact: true; text: I18n.tr("Анализ"); enabled: root.has-edit-selection && !root.busy; clicked => { root.run("analyze"); } }
                                 if root.allow-analyze && root.api-ready : WritingButton { compact: true; text: I18n.tr("Анализ через API"); enabled: root.has-edit-selection && !root.busy; clicked => { root.run("analyze-api"); } }
-                                if root.allow-revise : WritingButton { compact: true; text: I18n.tr("Правка ИИ"); enabled: root.has-edit-selection && root.format-enabled && !root.busy && root.prompts.length > 0; clicked => { root.run("revise"); } }
-                                if root.allow-revise : WritingComboBox { compact: true; min-width: 100px; popup-min-width: 235px; model: root.prompts; current-index <=> root.prompt-index; }
+                                if root.allow-revise && !Style.mobile-build : WritingButton { compact: true; text: I18n.tr("Правка ИИ"); enabled: root.has-edit-selection && root.format-enabled && !root.busy && root.prompts.length > 0; clicked => { root.run("revise"); } }
+                                if root.allow-revise && !Style.mobile-build : WritingComboBox { compact: true; min-width: 100px; popup-min-width: 235px; model: root.prompts; current-index <=> root.prompt-index; }
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             if root.ribbon == 1 : HorizontalLayout {
@@ -767,8 +767,8 @@ export component WritingSettings inherits ScrollView {
             VerticalLayout { Caption { text: I18n.tr("Цвет текста"); } LineEdit { text <=> root.options.ink; placeholder-text: I18n.tr("Цвет темы или #RRGGBB"); } }
         }
         CheckBox { text: I18n.tr("Переносить строки в редакторе"); checked <=> root.options.wrap; }
-        SectionTitle { text: I18n.tr("Локальная модель и выделенный текст"); }
-        CheckBox { text: I18n.tr("Разрешить редактуру выделения"); checked <=> root.options.allow-revise; }
+        SectionTitle { text: I18n.tr(Style.mobile-build ? "Анализ выделения" : "Локальная модель и выделенный текст"); }
+        if !Style.mobile-build : CheckBox { text: I18n.tr("Разрешить редактуру выделения"); checked <=> root.options.allow-revise; }
         CheckBox { text: I18n.tr("Разрешить анализ выделения для базы знаний"); checked <=> root.options.allow-analyze; }
         HorizontalLayout {
             ActionButton { text: I18n.tr("Сохранить настройки редактора"); primary: true; clicked => { root.save-options(); } }

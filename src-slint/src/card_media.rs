@@ -289,16 +289,9 @@ impl App {
     }
 
     pub(crate) fn choose_card_image(&mut self, window: &ArchiveWindow) -> Result<()> {
-        if let Some(paths) = rfd::FileDialog::new()
-            .add_filter(
-                crate::i18n::text("Изображения"),
-                &["png", "jpg", "jpeg", "webp"],
-            )
-            .pick_files()
-        {
-            self.add_card_images(window, &paths)?;
-        }
-        Ok(())
+        crate::files::pick_files(self, window, &crate::i18n::text("Изображения"), &["png", "jpg", "jpeg", "webp"], |app, window, paths| {
+            app.add_card_images(window, &paths)
+        })
     }
 
     pub(crate) fn add_card_images(

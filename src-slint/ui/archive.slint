@@ -2,7 +2,8 @@ import { Item } from "item.slint";
 import { HorizontalTimeline, TimelineCard, TimelineMoment } from "timeline.slint";
 import { ScrollView } from "scroll.slint";
 import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
-import { ComboBox, SearchField } from "controls.slint";
+import { ComboBox, ListSearch, SearchField } from "controls.slint";
+export { ListSearch }
 import { ColourDialog } from "colour_picker.slint";
 import { PictureGallery, PictureViewer } from "picture_gallery.slint";
 import { I18n } from "i18n.slint";
@@ -23,10 +24,10 @@ import { WritingAppearance, WritingDraft, WritingMarks, WritingOptions, WritingP
 import { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest } from "manuscript_canvas.slint";
 export { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest }
 import { AnalysisItem, AnalysisView, LocalAdvice, LocalConfig } from "local_model.slint";
-import { AnalysisConfig, AnalysisFragments, AnalysisHelp, AnalysisSettings } from "analysis_settings.slint";
+import { AnalysisConfig, AnalysisFragments, AnalysisHelp, AnalysisSettings, MaintenanceConfig } from "analysis_settings.slint";
 import { RemovalDialog } from "removal_dialog.slint";
 export { Style, ColourField, TagChoice, AnalysisItem, LocalAdvice, LocalConfig }
-export { AnalysisConfig, AnalysisFragments }
+export { AnalysisConfig, AnalysisFragments, MaintenanceConfig }
 export { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode }
 export { MapPicture, MapPin, MapPinDraft, MapPromptFields, MapContextRow }
 export { MapGeneratorOption, MapRenderConfig }
@@ -48,18 +49,25 @@ export struct Draft {
 export component ArchiveWindow inherits Window {
     title: "Writer's Workshop";
     icon: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
-    min-width: 880px;
+    min-width: Style.mobile-build ? 360px : 880px;
     min-height: 640px;
     preferred-width: 1300px;
     preferred-height: 830px;
     background: Style.background;
     default-font-family: Style.ui-font;
-    init => { Palette.color-scheme = ColorScheme.light; }
+    init => { Palette.color-scheme = ColorScheme.light; root.update-layout(); }
+    changed width => { root.update-layout(); }
+    callback update-layout();
+    update-layout => {
+        Style.phone-layout = Style.mobile-build
+            && (Style.layout-mode == 1 || (Style.layout-mode == 0 && root.width < 720px));
+    }
 
     in-out property <bool> dark;
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
     in-out property <int> page;
     changed page => {
+        if Style.phone-layout { root.sidebar-collapsed = true; }
         if root.page == 1 || root.page == 2 { root.refresh-view(); }
         if root.page != 2 { root.graph-card = {}; }
         root.visit-section(root.page);
@@ -86,6 +94,13 @@ export component ArchiveWindow inherits Window {
     in property <int> diagnostics-events;
     in property <string> diagnostics-preview;
     in property <string> diagnostics-status;
+    in property <bool> update-busy;
+    in property <bool> update-installing;
+    in property <bool> update-available;
+    in property <string> update-version;
+    in property <string> update-title;
+    in property <string> update-notes;
+    in property <string> update-status;
     in-out property <int> sidebar-preferred: 220;
     in-out property <bool> sidebar-collapsed;
     in-out property <int> catalog-preferred: 210;
@@ -97,8 +112,8 @@ export component ArchiveWindow inherits Window {
     private property <color> writing-colour-draft;
     private property <int> writing-colour-start;
     private property <int> writing-colour-end;
-    private property <length> content-padding: min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
-    private property <length> sidebar-max: clamp(root.width - 620px, 220px, 440px);
+    private property <length> content-padding: Style.phone-layout ? 12px : min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
+    private property <length> sidebar-max: Style.phone-layout ? 220px : clamp(root.width - 620px, 220px, 440px);
     private property <float> sidebar-reveal: root.sidebar-collapsed ? 0 : 1;
     animate sidebar-reveal { duration: 180ms; easing: ease-in-out; }
     private property <length> sidebar-width: 48px
@@ -107,11 +122,11 @@ export component ArchiveWindow inherits Window {
         root.sidebar-collapsed = !root.sidebar-collapsed;
         root.save-panel-widths();
     }
-    private property <length> workspace-width: root.width - root.sidebar-width - 2 * root.content-padding;
+    private property <length> workspace-width: max(0px, root.width - root.sidebar-width - 2 * root.content-padding);
     private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
-    private property <length> catalog-max: clamp(root.width - root.sidebar-width - 2 * root.content-padding
-        - root.catalog-divider-width - 290px, 210px, 840px);
-    private property <length> catalog-width: clamp(root.catalog-preferred * 1px, 210px, root.catalog-max);
+    private property <length> catalog-max: max(210px, root.width - root.sidebar-width - 2 * root.content-padding
+        - root.catalog-divider-width - 290px);
+    private property <length> catalog-width: Style.phone-layout ? root.workspace-width : clamp(root.catalog-preferred * 1px, 210px, root.catalog-max);
     in-out property <string> query;
     in property <bool> has-project;
     in property <string> project-name;
@@ -139,7 +154,16 @@ export component ArchiveWindow inherits Window {
     callback remove-card-picture(int);
     callback open-card-picture(bool, int);
     in property <[Item]> sources;
+    in property <[string]> source-titles;
+    in-out property <string> source-query;
+    out property <[int]> source-visible: ListSearch.filter(root.source-titles, root.source-query);
     in property <Item> selected;
+    private property <bool> catalog-detail-open;
+    changed selected => {
+        if Style.phone-layout && root.selected.key != "" {
+            root.catalog-detail-open = true;
+        }
+    }
     in-out property <bool> narrative;
     in property <[string]> graph-times;
     in-out property <int> graph-time-index;
@@ -389,6 +413,7 @@ export component ArchiveWindow inherits Window {
     in property <AnalysisFragments> analysis-api-fragments;
     private property <AnalysisFragments> analysis-fragments: analysis-via-api ? analysis-api-fragments : analysis-local-fragments;
     private property <AnalysisConfig> analysis-settings-draft;
+    private property <MaintenanceConfig> analysis-maintenance-settings-draft;
     private property <string> analysis-settings-error;
     out property <string> analysis-fragment: analysis-preset == 0 ? analysis-fragments.quick
         : analysis-preset == 2 ? analysis-fragments.detailed : analysis-fragments.balanced;
@@ -403,10 +428,20 @@ export component ArchiveWindow inherits Window {
     in-out property <int> analysis-left: 33;
     in-out property <int> analysis-right: 29;
     in property <[AnalysisItem]> analysis-items;
+    in property <[string]> analysis-item-texts;
+    in-out property <string> analysis-item-query;
+    out property <[int]> analysis-visible-items: ListSearch.filter(root.analysis-item-texts, root.analysis-item-query);
     in-out property <string> analysis-detail;
     in property <string> analysis-notes;
     in property <int> analysis-marked;
     in-out property <int> analysis-row-index;
+    in-out property <AnalysisConfig> analysis-pipeline-config;
+    in-out property <MaintenanceConfig> maintenance-config;
+    in property <[AnalysisItem]> maintenance-items;
+    in-out property <string> maintenance-detail;
+    in property <string> maintenance-notes;
+    in property <int> maintenance-marked;
+    in-out property <int> maintenance-row-index;
 
     callback open-project(int);
     callback remove-project(int);
@@ -417,6 +452,8 @@ export component ArchiveWindow inherits Window {
     callback preview-diagnostics();
     callback export-diagnostics();
     callback clear-diagnostics();
+    callback check-update();
+    callback install-update();
     callback create-sample();
     callback begin-edit(int);
     callback save-draft();
@@ -433,6 +470,7 @@ export component ArchiveWindow inherits Window {
     callback import-source();
     callback open-source(string);
     callback open-source-fragment(string, int);
+    callback close-reader();
     callback export-project();
     callback import-project();
     callback change-scheme(bool);
@@ -443,6 +481,7 @@ export component ArchiveWindow inherits Window {
     callback set-font(bool, int);
     callback import-font();
     callback save-appearance();
+    callback save-android-preferences();
     callback save-panel-widths();
     callback browse-folder(bool);
     callback save-files();
@@ -466,14 +505,16 @@ export component ArchiveWindow inherits Window {
     open-analysis-settings => {
         root.analysis-settings-draft = {
             via-api: root.analysis-via-api, language: root.analysis-language, preset: root.analysis-preset,
+            parallel: root.analysis-pipeline-config.parallel,
             local: root.analysis-local-fragments, remote: root.analysis-api-fragments,
         };
+        root.analysis-maintenance-settings-draft = root.maintenance-config;
         root.analysis-settings-error = "";
         analysis-settings.show();
     }
     callback open-analysis-help();
     open-analysis-help => { analysis-help.show(); }
-    callback save-analysis-settings(AnalysisConfig) -> string;
+    callback save-analysis-settings(AnalysisConfig, MaintenanceConfig) -> string;
     callback start-analysis();
     callback refresh-analysis-chapters();
     callback pause-analysis(bool);
@@ -481,6 +522,11 @@ export component ArchiveWindow inherits Window {
     callback mark-analysis-item(int, bool, int);
     callback select-analysis-draft(int);
     callback apply-analysis();
+    callback save-analysis-pipelines();
+    callback run-maintenance();
+    callback toggle-maintenance-item(int, bool, int);
+    callback apply-maintenance();
+    callback clear-maintenance();
     in property <[ShortcutRow]> shortcut-rows;
     callback edit-shortcut(int, string);
     callback save-shortcuts(bool);
@@ -510,6 +556,7 @@ export component ArchiveWindow inherits Window {
             else if root.settings-tab == 8 { root.save-writing-options(); }
             else if root.settings-tab == 11 { root.save-writing-prompt(); }
             else if root.settings-tab == 16 { root.save-map-zoom(); }
+            else if root.settings-tab == 18 { root.save-analysis-pipelines(); }
             else { return false; }
             return true;
         }
@@ -770,6 +817,16 @@ export component ArchiveWindow inherits Window {
                     preview-diagnostics => { root.preview-diagnostics(); }
                     export-diagnostics => { root.export-diagnostics(); }
                     clear-diagnostics => { root.clear-diagnostics(); }
+                    current-version: root.app-version;
+                    update-busy: root.update-busy;
+                    update-installing: root.update-installing;
+                    update-available: root.update-available;
+                    update-version: root.update-version;
+                    update-title: root.update-title;
+                    update-notes: root.update-notes;
+                    update-status: root.update-status;
+                    check-update => { root.check-update(); }
+                    install-update => { root.install-update(); }
                     dark: root.dark;
                     colours: root.colours;
                     fonts: root.fonts;
@@ -800,6 +857,20 @@ export component ArchiveWindow inherits Window {
                     prompt-stage-index <=> root.prompt-stage-index;
                     prompt-text <=> root.prompt-text;
                     local-config <=> root.local-config;
+                    analysis-config <=> root.analysis-pipeline-config;
+                    maintenance-config <=> root.maintenance-config;
+                    maintenance-items: root.maintenance-items;
+                    maintenance-detail <=> root.maintenance-detail;
+                    maintenance-notes: root.maintenance-notes;
+                    maintenance-marked: root.maintenance-marked;
+                    maintenance-row-index <=> root.maintenance-row-index;
+                    maintenance-available: root.has-project;
+                    save-analysis-pipelines => { root.save-analysis-pipelines(); }
+                    run-maintenance => { root.run-maintenance(); }
+                    configure-analysis-engine(api) => { root.settings-tab = api ? 5 : 7; }
+                    toggle-maintenance-item(index, checked, mode) => { root.toggle-maintenance-item(index, checked, mode); }
+                    apply-maintenance => { root.apply-maintenance(); }
+                    clear-maintenance => { root.clear-maintenance(); }
                     writing-options <=> root.writing-options;
                     writing-prompts: root.writing-prompts;
                     writing-settings-prompt-index <=> root.writing-settings-prompt-index;
@@ -830,6 +901,7 @@ export component ArchiveWindow inherits Window {
                     set-font(reading, index) => { root.set-font(reading, index); }
                     import-font => { root.import-font(); }
                     save-appearance => { root.save-appearance(); }
+                    save-android-preferences => { root.save-android-preferences(); }
                     browse-folder(export) => { root.browse-folder(export); }
                     save-storage(export) => { root.save-storage(export); }
                     test-connection(api, completion) => { root.test-connection(api, completion); }
@@ -1023,6 +1095,8 @@ export component ArchiveWindow inherits Window {
                 left-share <=> root.analysis-left;
                 right-share <=> root.analysis-right;
                 items: root.analysis-items;
+                visible-items: root.analysis-visible-items;
+                item-query <=> root.analysis-item-query;
                 detail <=> root.analysis-detail;
                 notes: root.analysis-notes;
                 status: root.local-status;
@@ -1115,7 +1189,7 @@ export component ArchiveWindow inherits Window {
                         Rectangle { horizontal-stretch: 1; }
                     }
                     HorizontalLayout {
-                        ScrollView {
+                        if !Style.phone-layout || !root.catalog-detail-open : ScrollView {
                             width: root.catalog-width;
                             horizontal-scrollbar-policy: always-off;
                             content-width: self.visible-width;
@@ -1128,11 +1202,11 @@ export component ArchiveWindow inherits Window {
                                     text-alignment: left;
                                     max-width: 840px;
                                     selected: item.key == root.selected.key;
-                                    clicked => { root.select-record(item.key); }
+                                    clicked => { root.catalog-detail-open = true; root.select-record(item.key); }
                                 }
                             }
                         }
-                        PanelDivider {
+                        if !Style.phone-layout : PanelDivider {
                             width: root.catalog-divider-width;
                             label: I18n.tr("Ширина списка записей");
                             value: root.catalog-width;
@@ -1141,7 +1215,7 @@ export component ArchiveWindow inherits Window {
                             resize(next) => { root.catalog-preferred = round(next / 1px); }
                             commit => { root.save-panel-widths(); }
                         }
-                        Surface {
+                        if !Style.phone-layout || root.catalog-detail-open : Surface {
                             min-width: 0px;
                             horizontal-stretch: 1;
                             ScrollView {
@@ -1151,6 +1225,10 @@ export component ArchiveWindow inherits Window {
                                     alignment: start;
                                     padding: Style.spacing * 1px;
                                     spacing: 8px;
+                                    if Style.phone-layout : ActionButton {
+                                        text: I18n.tr("Назад к записям");
+                                        clicked => { root.catalog-detail-open = false; }
+                                    }
                                     Caption { text: root.selected.category; }
                                     SectionTitle { text: root.selected.title == "" ? I18n.tr("Выберите запись") : root.selected.title; }
                                     if root.selected-pictures.length > 0 : PictureGallery {
@@ -1316,22 +1394,49 @@ export component ArchiveWindow inherits Window {
 
                 if root.page == 3 : HorizontalLayout {
                     spacing: 8px;
-                    ScrollView {
+                    if !Style.phone-layout || root.reader-source-key == "" : VerticalLayout {
                         min-width: 132px;
                         preferred-width: 208px;
                         horizontal-stretch: 0;
-                        horizontal-scrollbar-policy: always-off;
-                        content-width: self.visible-width;
-                        VerticalLayout {
-                            alignment: start;
-                            spacing: 6px;
-                            for item in root.sources : ActionButton { text: item.title; clicked => { root.open-source(item.key); } }
+                        spacing: 6px;
+                        if root.sources.length >= 20 : SearchField {
+                            text <=> root.source-query;
+                            placeholder-text: I18n.tr("Поиск источника");
+                            accessible-label: self.placeholder-text;
+                            edited => { source-list.content-y = 0px; }
+                        }
+                        if root.sources.length >= 20 && root.source-visible.length == 0 : Caption {
+                            text: I18n.tr("Ничего не найдено");
+                            horizontal-alignment: center;
+                        }
+                        source-list := ScrollView {
+                            vertical-stretch: 1;
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            content-height: 6px + root.source-visible.length * self.pitch;
+                            property <length> pitch: max(Style.button-size, Style.text-size + 12) * 1px + 6px;
+                            property <int> first: max(0, floor(-self.content-y / self.pitch) - 1);
+                            property <int> count: max(0, min(root.source-visible.length - self.first, ceil(self.visible-height / self.pitch) + 2));
+                            for slot in source-list.count : ActionButton {
+                                property <int> index: root.source-visible[source-list.first + slot];
+                                x: 0px; y: (source-list.first + slot) * source-list.pitch;
+                                width: source-list.visible-width;
+                                height: source-list.pitch - 6px;
+                                text: root.sources[self.index].title;
+                                text-alignment: left;
+                                wrap-label: false;
+                                clicked => { root.open-source(root.sources[self.index].key); }
+                            }
                         }
                     }
-                    VerticalLayout {
+                    if !Style.phone-layout || root.reader-source-key != "" : VerticalLayout {
                         horizontal-stretch: 2;
                         property <int> revision: root.reader-revision;
                         changed revision => { source-scroll.content-y = 0px; }
+                        if Style.phone-layout : ActionButton {
+                            text: I18n.tr("Назад к источникам");
+                            clicked => { root.close-reader(); }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             SectionTitle { text: root.reader-title == "" ? I18n.tr("Выберите источник") : root.reader-title; horizontal-stretch: 1; }
@@ -1456,12 +1561,13 @@ export component ArchiveWindow inherits Window {
 
     analysis-settings := AnalysisSettings {
         width: min(560px, root.width - 32px);
-        height: min(460px, root.height - 24px);
+        height: min(680px, root.height - 24px);
         x: (root.width - self.width) / 2;
         y: (root.height - self.height) / 2;
         config <=> root.analysis-settings-draft;
+        maintenance-config <=> root.analysis-maintenance-settings-draft;
         error <=> root.analysis-settings-error;
-        save(values) => { root.save-analysis-settings(values) }
+        save(values, maintenance) => { root.save-analysis-settings(values, maintenance) }
         configure-engine(via-api) => { root.settings-tab = via-api ? 5 : 7; root.page = 4; }
     }
 

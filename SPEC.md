@@ -4,7 +4,7 @@
 
 - [`src-slint`](src-slint) contains the Rust desktop application and Slint interface. It handles editing, navigation, settings, project transfer, and optional model integrations.
 - [`crates/archive-core`](crates/archive-core) contains the shared Rust library. It defines the world model, SQLite storage and migrations, source import, manuscript storage, and the analysis pipeline.
-- [`packaging/windows`](packaging/windows) contains the Windows executable resources and Inno Setup script for the desktop application.
+- [`packaging/windows`](packaging/windows) contains the Windows executable resources, `.writerproj` association, and Inno Setup script.
 
 ## Project storage and transfer
 
@@ -14,7 +14,7 @@ The portable `.writerproj` format is a ZIP archive containing `manifest.json` an
 
 ## Analysis and external services
 
-Text analysis uses either a local `llama-server` with GGUF weights or a user-configured OpenAI-compatible endpoint. The app supplies numbered passages and relevant catalog context. The analysis pipeline validates quoted evidence against the text. The user reviews suggested changes before applying them to the project in a single transaction.
+Text analysis uses either a local `llama-server` with GGUF weights or a user-configured OpenAI-compatible endpoint. The app supplies numbered passages and relevant catalog context, then validates quoted evidence against the text. The user reviews suggestions in an analysis draft and can apply them in batches. The separate catalog review runs locally and proposes changes to duplicate records, relationships, and chronology. Each confirmed batch is applied in a transaction.
 
 For an external analysis request, the selected text and the relevant project context go to the configured endpoint. API keys and WebDAV passwords use the operating system's credential store. The WebDAV settings support saving connection details and testing access.
 

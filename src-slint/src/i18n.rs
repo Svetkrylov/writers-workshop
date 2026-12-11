@@ -305,6 +305,14 @@ mod tests {
     }
 
     #[test]
+    fn analysis_prompts_have_current_english_translations() {
+        let catalog: Catalog = serde_json::from_str(include_str!("../i18n/en.json")).unwrap();
+        for stage in writer_archive_core::analysis::PromptStage::ALL {
+            assert!(catalog.messages.contains_key(stage.default_prompt()), "Missing English prompt: {stage:?}");
+        }
+    }
+
+    #[test]
     fn formats_translated_messages_without_rewriting_values() {
         let dictionary = Dictionary::new(BTreeMap::from([
             (

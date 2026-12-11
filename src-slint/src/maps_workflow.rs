@@ -216,13 +216,9 @@ impl App {
     }
 
     pub fn import_map(&mut self, window: &ArchiveWindow) -> Result<()> {
-        let path = rfd::FileDialog::new()
-            .add_filter(crate::i18n::text("Карты"), &["png", "jpg", "jpeg", "webp"])
-            .pick_file();
-        if let Some(path) = path {
-            self.import_map_file(window, &path)?;
-        }
-        Ok(())
+        crate::files::pick_file(self, window, &crate::i18n::text("Карты"), &["png", "jpg", "jpeg", "webp"], |app, window, path| {
+            app.import_map_file(window, &path)
+        })
     }
 
     pub(super) fn import_map_file(&mut self, window: &ArchiveWindow, path: &Path) -> Result<()> {
@@ -640,32 +636,23 @@ impl App {
     }
 
     pub fn outline_for_map(&mut self, window: &ArchiveWindow, from_map: bool) -> Result<()> {
-        let (label, bytes) = if from_map {
-            let map = self
-                .maps
-                .selected
-                .as_ref()
-                .ok_or("Сначала откройте карту, которую хотите использовать как эскиз.")?;
-            let source = self.archive.map(project(self.world.as_ref())?, &map.id)?;
-            (source.info.title, source.image)
-        } else {
-            let Some(path) = rfd::FileDialog::new()
-                .add_filter(
-                    crate::i18n::text("Эскизы карт"),
-                    &["png", "jpg", "jpeg", "webp"],
-                )
-                .pick_file()
-            else {
-                return Ok(());
-            };
-            (
-                path.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned(),
-                read_image_file(&path)?,
-            )
-        };
+        if !from_map {
+            return crate::files::pick_file(self, window, &crate::i18n::text("Эскизы карт"), &["png", "jpg", "jpeg", "webp"], |app, window, path| {
+                let label = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let bytes = read_image_file(&path)?;
+                app.set_map_outline(window, label, bytes)
+            });
+        }
+        let map = self
+            .maps
+            .selected
+            .as_ref()
+            .ok_or("Сначала откройте карту, которую хотите использовать как эскиз.")?;
+        let source = self.archive.map(project(self.world.as_ref())?, &map.id)?;
+        self.set_map_outline(window, source.info.title, source.image)
+    }
+
+    fn set_map_outline(&mut self, window: &ArchiveWindow, label: String, bytes: Vec<u8>) -> Result<()> {
         let raster = decode(&bytes)?;
         let png = if raster.format == "png" {
             bytes

@@ -1,0 +1,240 @@
+import { ComboBox } from "controls.slint";
+import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { AnalysisConfig, AnalysisFragments, MaintenanceConfig } from "analysis_settings.slint";
+import { AnalysisItem } from "local_model.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export component AnalysisPipelineSettings inherits VerticalLayout {
+    in-out property <AnalysisConfig> text-config;
+    in-out property <MaintenanceConfig> maintenance-config;
+    in property <[AnalysisItem]> items;
+    in-out property <string> detail;
+    in property <string> notes;
+    in property <int> marked;
+    in-out property <int> row-index;
+    in property <bool> has-project;
+    callback save();
+    callback run();
+    callback configure-engine(bool);
+    callback toggle-item(int, bool, int);
+    callback apply();
+    callback clear();
+
+    private property <AnalysisFragments> sizes: root.text-config.via-api ? root.text-config.remote : root.text-config.local;
+    private property <bool> large: root.text-config.via-api && root.text-config.preset == 0;
+    private property <string> suggested-size: root.text-config.preset == 0
+        || (!root.text-config.via-api && root.text-config.preset == 2) ? "16" : "12";
+    private property <string> size: root.text-config.preset == 0 ? root.sizes.quick
+        : root.text-config.preset == 2 ? root.sizes.detailed : root.sizes.balanced;
+
+    function set-size(value: string) {
+        let next = {
+            quick: root.text-config.preset == 0 ? value : root.sizes.quick,
+            balanced: root.text-config.preset == 1 ? value : root.sizes.balanced,
+            detailed: root.text-config.preset == 2 ? value : root.sizes.detailed,
+        };
+        if root.text-config.via-api { root.text-config.remote = next; }
+        else { root.text-config.local = next; }
+    }
+
+    private property <int> slots: root.text-config.preset == 0 ? root.text-config.parallel.quick
+        : root.text-config.preset == 2 ? root.text-config.parallel.detailed : root.text-config.parallel.balanced;
+    private property <int> slots-index: root.slots == 1 ? 0 : root.slots == 2 ? 1 : 2;
+
+    function set-slots(index: int) {
+        let value = index == 0 ? 1 : index == 1 ? 2 : 4;
+        root.text-config.parallel = {
+            quick: root.text-config.preset == 0 ? value : root.text-config.parallel.quick,
+            balanced: root.text-config.preset == 1 ? value : root.text-config.parallel.balanced,
+            detailed: root.text-config.preset == 2 ? value : root.text-config.parallel.detailed,
+        };
+    }
+
+    ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        content-width: self.visible-width;
+        VerticalLayout {
+            alignment: start;
+            spacing: 9px;
+            padding-right: 6px;
+            SectionTitle { text: I18n.tr("Конвейеры анализа"); }
+            Caption { text: I18n.tr("Конвейеры текста используют выбранную языковую модель. Проверка картотеки работает локально, без передачи проекта внешнему API."); }
+
+            SectionTitle { text: I18n.tr("Анализ текста"); }
+            if Style.mobile-build : HorizontalLayout {
+                spacing: 8px;
+                Caption { text: I18n.tr("Внешний API"); vertical-alignment: center; horizontal-stretch: 1; }
+                ActionButton { text: I18n.tr("Настроить API"); clicked => { root.configure-engine(true); } }
+            }
+            if !Style.mobile-build : HorizontalLayout {
+                spacing: 8px;
+                backend := ComboBox {
+                    model: [I18n.tr("Локальная модель"), I18n.tr("Внешний API")];
+                    current-index: root.text-config.via-api ? 1 : 0;
+                    selected => { root.text-config.via-api = backend.current-index == 1; }
+                }
+                ActionButton {
+                    text: root.text-config.via-api ? I18n.tr("Настроить API") : I18n.tr("Настроить модель");
+                    clicked => { root.configure-engine(root.text-config.via-api); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Caption { text: I18n.tr("Язык текста"); }
+            language := ComboBox {
+                model: [I18n.tr("Как в исходном тексте"), I18n.tr("Русский"), "English"];
+                current-index: root.text-config.language;
+                selected => { root.text-config.language = language.current-index; }
+            }
+            Caption { text: I18n.tr("Пресет анализа"); }
+            preset := ComboBox {
+                model: [I18n.tr("Быстрый"), I18n.tr("Сбалансированный"), I18n.tr("Подробный")];
+                current-index: root.text-config.preset;
+                selected => { root.text-config.preset = preset.current-index; }
+            }
+            Caption {
+                text: root.text-config.preset == 0
+                    ? I18n.tr("Первичный разбор с вниманием к деталям из середины фрагмента.")
+                    : root.text-config.preset == 2
+                    ? I18n.tr("Динамическое разбиение по смене содержания, отдельный разбор связей и сверка небольшими группами. Для сложных глав.")
+                    : I18n.tr("Смысловая нарезка с проверкой середины и итогов сцен. Для основного разбора книги.");
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Caption { text: I18n.tr(root.large ? "Фрагмент, 1–24 КиБ" : "Фрагмент, 1–16 КиБ"); vertical-alignment: center; }
+                LineEdit {
+                    preferred-width: 76px;
+                    text: root.size;
+                    placeholder-text: I18n.tr("Авто");
+                    accessible-label: I18n.tr("Фрагмент");
+                    edited(value) => { root.set-size(value); }
+                }
+                ActionButton {
+                    compact: true;
+                    text: I18n.tr("Рекомендуемый размер") + " · " + root.suggested-size;
+                    clicked => { root.set-size(root.suggested-size); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if !root.text-config.via-api && !Style.mobile-build : VerticalLayout {
+                spacing: 9px;
+                Caption { text: I18n.tr("Параллельные слоты"); }
+                ComboBox {
+                    model: [I18n.tr("1 — последовательно"), "2", "4"];
+                    current-index: root.slots-index;
+                    selected => { root.set-slots(self.current-index); }
+                }
+                Caption { text: I18n.tr("Независимые запросы к локальной модели. Общий контекст делится между слотами: рекомендуется 2 для быстрого и 4 для остальных пресетов. При нехватке контекста число слотов уменьшается."); }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton { text: I18n.tr("Сохранить конвейеры"); primary: true; clicked => { root.save(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            SectionTitle { text: I18n.tr("Проверка картотеки"); }
+            Caption { text: I18n.tr("Режим проверки"); }
+            maintenance-preset := ComboBox {
+                model: [I18n.tr("Быстрый"), I18n.tr("Сбалансированный"), I18n.tr("Подробный")];
+                current-index: root.maintenance-config.preset;
+                selected => { root.maintenance-config.preset = maintenance-preset.current-index; }
+            }
+            Caption {
+                text: root.maintenance-config.preset == 0
+                    ? I18n.tr("Точные дубли и проверка существующих связей и дат, без новых предположений.")
+                    : root.maintenance-config.preset == 2
+                    ? I18n.tr("Добавляет нечёткие совпадения имён, одиночные совместные цитаты и порядок событий по главам.")
+                    : I18n.tr("Ищет дубли по псевдонимам и предлагает связи только при нескольких совместных упоминаниях.");
+            }
+            CheckBox { text: I18n.tr("Дедупликация карточек"); checked <=> root.maintenance-config.duplicates; }
+            Caption { text: I18n.tr("Группирует совпадения по типу, имени и псевдонимам. Дубль архивируется только после вашего подтверждения. Разные номера и подтверждённые различия не объединяются автоматически: сомнительные совпадения остаются замечаниями для ручной проверки."); }
+            CheckBox { text: I18n.tr("Проверка и построение связей"); checked <=> root.maintenance-config.relations; }
+            Caption { text: I18n.tr("Находит повторы, проверяет начало, окончание и изменение связи во времени, сохраняет разные исторические периоды и предлагает нейтральные связи по цитатам."); }
+            CheckBox { text: I18n.tr("Уточнение хронологии"); checked <=> root.maintenance-config.chronology; }
+            Caption { text: I18n.tr("Проверяет циклы и историю связей, распознаёт реальные и вымышленные календари, эры, века, десятилетия и однозначный относительный порядок."); }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    text: I18n.tr("Запустить проверку");
+                    primary: true;
+                    enabled: root.has-project && (root.maintenance-config.duplicates || root.maintenance-config.relations || root.maintenance-config.chronology);
+                    clicked => { root.run(); }
+                }
+                if root.notes != "" : ActionButton { text: I18n.tr("Очистить результат"); clicked => { root.clear(); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.notes != "" : Caption { text: root.notes; }
+            if root.items.length > 0 : HorizontalLayout {
+                spacing: 8px;
+                ActionButton { text: I18n.tr("Отметить все"); clicked => { root.toggle-item(0, true, 2); } }
+                ActionButton { text: I18n.tr("Снять все отметки"); clicked => { root.toggle-item(0, false, 2); } }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            if root.items.length > 0 : HorizontalLayout {
+                min-height: 280px;
+                vertical-stretch: 1;
+                spacing: 9px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    Caption { text: I18n.tr("Предложения и замечания"); }
+                    Surface {
+                        vertical-stretch: 1;
+                        ScrollView {
+                            horizontal-scrollbar-policy: always-off;
+                            content-width: self.visible-width;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 5px;
+                                for item[index] in root.items : HorizontalLayout {
+                                    spacing: 6px;
+                                    CheckBox {
+                                        width: 28px;
+                                        text: "";
+                                        accessible-label: I18n.tr("Отметить ") + item.title;
+                                        checked: item.checked;
+                                        enabled: item.selectable;
+                                        toggled => { root.toggle-item(index, self.checked, 0); }
+                                    }
+                                    ActionButton {
+                                        text: item.title + " · " + I18n.tr(item.category);
+                                        wrap-label: false;
+                                        min-width: 0px;
+                                        selected: root.row-index == index;
+                                        horizontal-stretch: 1;
+                                        clicked => { root.row-index = index; root.detail = item.detail; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 5px;
+                    Caption { text: I18n.tr("Основание и последствия"); }
+                    TextEdit {
+                        text: I18n.tr(root.detail);
+                        read-only: true;
+                        wrap: word-wrap;
+                        font-size: Style.text-size * 1px;
+                        vertical-stretch: 1;
+                    }
+                }
+            }
+            if root.items.length > 0 : HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    text: I18n.tr("Применить отмеченные (") + root.marked + ")";
+                    primary: true;
+                    enabled: root.marked > 0;
+                    clicked => { root.apply(); }
+                }
+                Caption { text: I18n.tr("Изменения выполняются одной транзакцией."); vertical-alignment: center; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+    }
+}

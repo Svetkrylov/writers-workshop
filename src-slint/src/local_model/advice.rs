@@ -127,6 +127,7 @@ fn suggest(
         &mut process,
         &profile.model,
         profile.context,
+        1,
         gpu,
         profile,
         &flags,

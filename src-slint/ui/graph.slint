@@ -454,7 +454,53 @@ export component GraphView inherits VerticalLayout {
     changed colour-index => { root.palette-hex = root.stored-palette-hex; }
     changed stored-palette-hex => { root.palette-hex = root.stored-palette-hex; }
 
-    HorizontalLayout {
+    if Style.phone-layout : VerticalLayout {
+        spacing: 7px;
+        HorizontalLayout {
+            spacing: 7px;
+            ComboBox {
+                min-width: 90px; horizontal-stretch: 2;
+                model: root.roots; current-index <=> root.root-index;
+                accessible-label: I18n.tr("Центральная карточка");
+                selected => { root.select-root(self.current-index); }
+            }
+            ComboBox {
+                min-width: 90px; horizontal-stretch: 2;
+                model: root.moments; current-index <=> root.moment-index;
+                accessible-label: I18n.tr("Срез по событию");
+                selected => { root.select-moment(); }
+            }
+            ComboBox {
+                min-width: 92px; horizontal-stretch: 1;
+                model: [I18n.tr("Узлы"), I18n.tr("Карточки")];
+                current-index: root.display.cards ? 1 : 0;
+                accessible-label: I18n.tr("Формат графа");
+                selected => { root.display.cards = self.current-index == 1; root.display-changed(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 7px;
+            ActionButton {
+                text: I18n.tr("Оформление"); disclosure: true; expanded: root.options-open;
+                clicked => {
+                    root.options-open = !root.options-open;
+                    if root.options-open { root.filters-open = false; }
+                }
+            }
+            ActionButton {
+                text: I18n.tr("Фильтры"); icon-image: @image-url("icons/filter.svg");
+                accessible-label: I18n.tr("Фильтры графа");
+                selected: root.filters-open || root.filters.active;
+                disclosure: true; expanded: root.filters-open;
+                clicked => {
+                    root.filters-open = !root.filters-open;
+                    if root.filters-open { root.options-open = false; }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    if !Style.phone-layout : HorizontalLayout {
         spacing: 7px;
         ComboBox {
             min-width: 100px; horizontal-stretch: 2;

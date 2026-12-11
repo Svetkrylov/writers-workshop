@@ -1,4 +1,10 @@
 export global Style {
+    in property <bool> mobile-build;
+    in-out property <int> layout-mode;
+    in-out property <bool> phone-layout;
+    in-out property <bool> large-touch;
+    in-out property <bool> keep-screen-on;
+    out property <int> touch-extra: large-touch ? 8 : 0;
     in-out property <int> button-size: 39;
     in-out property <int> icon-size: 18;
     in-out property <int> rounding: 10;
@@ -86,7 +92,8 @@ export component ActionButton inherits Rectangle {
     private property <length> item-gap: root.compact ? 4px : 6px;
     private property <length> arrow-size: root.compact ? 11px : 14px;
     min-height: max(root.compact ? Style.compact-control-height : Style.button-size * 1px,
-        label.preferred-height + (root.compact ? 6px : 8px), root.picture.width > 0 ? 42px : 0px);
+        label.preferred-height + (root.compact ? 6px : 8px), root.picture.width > 0 ? 42px : 0px)
+        + Style.touch-extra * 1px;
     max-width: 360px;
     preferred-width: label.preferred-width + 2 * root.side-padding
         + (root.has-icon ? root.glyph-size + root.item-gap : 0px)

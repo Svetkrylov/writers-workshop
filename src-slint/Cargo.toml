@@ -1,9 +1,19 @@
 [package]
 name = "writer-archive-slint"
-version = "0.3.14"
+version = "0.3.15"
 edition = "2021"
 authors = ["Светозар Крылов (Key_of_Stars)"]
 license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "writer-archive-slint"
+path = "src/main.rs"
+test = false
+bench = false
 
 [dependencies]
 base64 = "0.23"
@@ -12,12 +22,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 parley = { version = "=0.12.0", default-features = false, features = ["std"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
-rfd = "0.18"
 rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-slint = { version = "=1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-fontique-012"] }
 swash = { version = "0.2.10", default-features = false, features = ["render", "std"] }
 tempfile = "3"
 ttf-parser = "0.25"
@@ -26,6 +34,14 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 writer-archive-core = { path = "../crates/archive-core" }
 zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+rfd = "0.18"
+slint = { version = "=1.19.0", default-features = false, features = ["std", "backend-winit", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-fontique-012"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+slint = { version = "=1.19.0", default-features = false, features = ["std", "backend-android-activity-06", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "unstable-fontique-012"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }

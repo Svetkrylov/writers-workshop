@@ -3,7 +3,9 @@ import { CheckBox, LineEdit, SpinBox, TextEdit } from "inputs.slint";
 import { ComboBox } from "controls.slint";
 import { I18n } from "i18n.slint";
 import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
-import { LocalAdvice, LocalConfig, LocalModelSettings } from "local_model.slint";
+import { AnalysisItem, LocalAdvice, LocalConfig, LocalModelSettings } from "local_model.slint";
+import { AnalysisConfig, MaintenanceConfig } from "analysis_settings.slint";
+import { AnalysisPipelineSettings } from "pipeline_settings.slint";
 import { WritingOptions, WritingPrompt, WritingSettings } from "writing.slint";
 import { MapGeneratorOption, MapRenderConfig, MapRenderSettings } from "map_render.slint";
 import { DiagnosticsSettings, UserGuide } from "help.slint";
@@ -84,7 +86,7 @@ component SettingsGroup inherits VerticalLayout {
     }
 }
 
-export component SettingsView inherits HorizontalLayout {
+export component SettingsView inherits VerticalLayout {
     in property <[ShortcutRow]> shortcut-rows;
     callback edit-shortcut(int, string);
     callback save-shortcuts(bool);
@@ -123,6 +125,16 @@ export component SettingsView inherits HorizontalLayout {
     callback preview-diagnostics();
     callback export-diagnostics();
     callback clear-diagnostics();
+    in property <string> current-version;
+    in property <bool> update-busy;
+    in property <bool> update-installing;
+    in property <bool> update-available;
+    in property <string> update-version;
+    in property <string> update-title;
+    in property <string> update-notes;
+    in property <string> update-status;
+    callback check-update();
+    callback install-update();
     in property <bool> dark;
     in property <[ColourField]> colours;
     in property <[string]> fonts;
@@ -148,6 +160,20 @@ export component SettingsView inherits HorizontalLayout {
     in-out property <LocalConfig> local-config;
     in-out property <LocalAdvice> local-advice;
     in-out property <bool> local-flags-open;
+    in-out property <AnalysisConfig> analysis-config;
+    in-out property <MaintenanceConfig> maintenance-config;
+    in property <[AnalysisItem]> maintenance-items;
+    in-out property <string> maintenance-detail;
+    in property <string> maintenance-notes;
+    in property <int> maintenance-marked;
+    in-out property <int> maintenance-row-index;
+    in property <bool> maintenance-available;
+    callback save-analysis-pipelines();
+    callback run-maintenance();
+    callback configure-analysis-engine(bool);
+    callback toggle-maintenance-item(int, bool, int);
+    callback apply-maintenance();
+    callback clear-maintenance();
     in-out property <WritingOptions> writing-options;
     in property <[string]> writing-prompts;
     in-out property <int> writing-settings-prompt-index;
@@ -197,9 +223,41 @@ export component SettingsView inherits HorizontalLayout {
     callback assess-local-profile();
     callback cancel-local-job();
     callback local-help(int);
+    callback save-android-preferences();
 
-    spacing: Style.spacing * 1px;
-    Surface {
+    private property <[int]> phone-pages: [0, 1, 2, 15, 17, 20, 3, 10, 4, 16, 5, 18, 6, 8, 11, 13, 14, 19];
+    function page-index(page: int) -> int {
+        if page <= 2 { return page; }
+        if page == 15 { return 3; }
+        if page == 17 { return 4; }
+        if page == 20 { return 5; }
+        if page == 3 { return 6; }
+        if page == 10 { return 7; }
+        if page == 4 { return 8; }
+        if page == 16 { return 9; }
+        if page == 5 { return 10; }
+        if page == 18 { return 11; }
+        if page == 6 { return 12; }
+        if page == 8 { return 13; }
+        if page == 11 { return 14; }
+        if page == 13 { return 15; }
+        if page == 14 { return 16; }
+        return 17;
+    }
+    if Style.phone-layout : ComboBox {
+        preferred-width: 320px;
+        model: ["Оформление · Интерфейс", "Оформление · Палитра", "Оформление · Шрифты",
+            "Оформление · Язык", "Оформление · Горячие клавиши", "Оформление · Android",
+            "Хранилище · База данных", "Хранилище · Экспорт", "Хранилище · Синхронизация",
+            "Карты · Просмотр", "Внешний API", "Анализ · Конвейеры и проверка", "Анализ · Промпты",
+            "Рукописи · Редактор", "Рукописи · Промпты правки", "Справка · Руководство", "Справка · Диагностика", "Справка · Обновления"];
+        current-index: root.page-index(root.tab);
+        selected => { root.tab = root.phone-pages[self.current-index]; }
+    }
+    content := HorizontalLayout {
+        vertical-stretch: 1;
+        spacing: Style.spacing * 1px;
+        if !Style.phone-layout : Surface {
         width: 1.3 * clamp(Style.text-size * 11px, 152px, 192px);
         background: Style.sidebar;
         ScrollView {
@@ -209,36 +267,111 @@ export component SettingsView inherits HorizontalLayout {
                 alignment: start;
                 padding: 8px;
                 spacing: 10px;
-                SettingsGroup { heading: I18n.tr("Оформление"); current: (root.tab >= 0 && root.tab <= 2) || root.tab == 15 || root.tab == 17; active <=> root.tab; links: [
+                SettingsGroup { heading: I18n.tr("Оформление"); current: (root.tab >= 0 && root.tab <= 2) || root.tab == 15 || root.tab == 17 || root.tab == 20; active <=> root.tab; links: [
                     { page: 0, label: I18n.tr("Интерфейс") }, { page: 1, label: I18n.tr("Палитра") }, { page: 2, label: I18n.tr("Шрифты") },
                     { page: 15, label: I18n.tr("Язык") }, { page: 17, label: I18n.tr("Горячие клавиши") },
+                    { page: 20, label: "Android" },
                 ]; }
                 SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10; active <=> root.tab; links: [
                     { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") }, { page: 4, label: I18n.tr("Синхронизация") },
                 ]; }
-                SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12 || root.tab == 16; active <=> root.tab; links: [
+                if !Style.mobile-build : SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12 || root.tab == 16; active <=> root.tab; links: [
                     { page: 16, label: I18n.tr("Просмотр карт") }, { page: 9, label: I18n.tr("Генератор карт") }, { page: 12, label: I18n.tr("Движок карт") },
                 ]; }
-                SettingsGroup { heading: I18n.tr("Языковые модели"); current: root.tab == 5 || root.tab == 6 || root.tab == 7; active <=> root.tab; links: [
-                    { page: 7, label: I18n.tr("Локальная модель") }, { page: 5, label: I18n.tr("Внешний API") }, { page: 6, label: I18n.tr("Промпты анализа") },
+                if Style.mobile-build : SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 16; active <=> root.tab; links: [
+                    { page: 16, label: I18n.tr("Просмотр карт") },
+                ]; }
+                if !Style.mobile-build : SettingsGroup { heading: I18n.tr("Языковые модели"); current: root.tab == 5 || root.tab == 7; active <=> root.tab; links: [
+                    { page: 7, label: I18n.tr("Локальная модель") }, { page: 5, label: I18n.tr("Внешний API") },
+                ]; }
+                if Style.mobile-build : SettingsGroup { heading: I18n.tr("Языковые модели"); current: root.tab == 5; active <=> root.tab; links: [
+                    { page: 5, label: I18n.tr("Внешний API") },
+                ]; }
+                SettingsGroup { heading: I18n.tr("Анализ"); current: root.tab == 18 || root.tab == 6; active <=> root.tab; links: [
+                    { page: 18, label: I18n.tr("Конвейеры и проверка") }, { page: 6, label: I18n.tr("Промпты анализа") },
                 ]; }
                 SettingsGroup { heading: I18n.tr("Рукописи"); current: root.tab == 8 || root.tab == 11; active <=> root.tab; links: [
                     { page: 8, label: I18n.tr("Редактор") }, { page: 11, label: I18n.tr("Промпты правки") },
                 ]; }
-                SettingsGroup { heading: I18n.tr("Справка"); current: root.tab == 13 || root.tab == 14; active <=> root.tab; links: [
+                SettingsGroup { heading: I18n.tr("Справка"); current: root.tab == 13 || root.tab == 14 || root.tab == 19; active <=> root.tab; links: [
                     { page: 13, label: I18n.tr("Руководство пользователя") }, { page: 14, label: I18n.tr("Диагностика") },
+                    { page: 19, label: I18n.tr("Обновления") },
                 ]; }
             }
         }
     }
 
-    if root.tab >= 15 || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
+    if (root.tab >= 15 && root.tab != 18) || (root.tab < 13 && root.tab != 7 && root.tab != 8 && root.tab != 9 && root.tab != 11 && root.tab != 12) : ScrollView {
         horizontal-stretch: 1;
         horizontal-scrollbar-policy: always-off;
         content-width: self.visible-width;
         VerticalLayout {
             alignment: start;
             padding-right: 6px;
+
+            if root.tab == 20 && Style.mobile-build : VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                SectionTitle { text: "Android"; }
+                Caption {
+                    text: I18n.tr("Выберите адаптацию интерфейса. В автоматическом режиме при ширине менее 720 px используется телефонная компоновка, на более широком экране — планшетная.");
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Caption { text: I18n.tr("Режим интерфейса"); vertical-alignment: center; horizontal-stretch: 1; }
+                    ComboBox {
+                        model: [I18n.tr("Автоматически"), I18n.tr("Телефон"), I18n.tr("Планшет")];
+                        current-index <=> Style.layout-mode;
+                        selected => { root.save-android-preferences(); }
+                    }
+                }
+                CheckBox {
+                    text: I18n.tr("Увеличивать области касания");
+                    checked <=> Style.large-touch;
+                    toggled => { root.save-android-preferences(); }
+                }
+                CheckBox {
+                    text: I18n.tr("Не отключать экран во время работы");
+                    checked <=> Style.keep-screen-on;
+                    toggled => { root.save-android-preferences(); }
+                }
+                Caption { text: I18n.tr("Размеры кнопок, текста, палитры и шрифты настраиваются на страницах «Интерфейс», «Палитра» и «Шрифты»."); wrap: word-wrap; }
+            }
+
+            if root.tab == 19 : VerticalLayout {
+                alignment: start;
+                spacing: 10px;
+                SectionTitle { text: I18n.tr("Обновления"); }
+                Caption { text: I18n.tr("Текущая версия") + ": " + root.current-version; }
+                Caption {
+                    text: I18n.tr("Проверяется последний стабильный релиз Writer's Workshop на GitHub. Обновление устанавливается поверх текущей версии; настройки и проекты сохраняются.");
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    ActionButton {
+                        text: root.update-installing ? I18n.tr("Загрузка и установка…")
+                            : root.update-available ? I18n.tr("Обновить") + " " + root.update-version
+                            : root.update-busy ? I18n.tr("Проверка обновлений…") : I18n.tr("Проверить обновления");
+                        primary: root.update-available;
+                        enabled: !root.update-busy;
+                        clicked => {
+                            if root.update-available { root.install-update(); }
+                            else { root.check-update(); }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                if root.update-status != "" : Caption { text: root.update-status; wrap: word-wrap; }
+                if root.update-available : SectionTitle { text: root.update-title; }
+                if root.update-available : Text {
+                    text: root.update-notes;
+                    color: Style.ink;
+                    font-size: Style.text-size * 1px;
+                    wrap: word-wrap;
+                }
+            }
 
             if root.tab == 17 : VerticalLayout {
                 spacing: 8px;
@@ -394,12 +527,13 @@ export component SettingsView inherits HorizontalLayout {
         spacing: 9px;
         SectionTitle { text: I18n.tr("Хранилище SQLite"); }
         Caption { text: I18n.tr("В выбранной папке хранятся файлы проектов. Смена папки открывает её список проектов."); }
+        if Style.mobile-build : Caption { text: I18n.tr("На Android проекты хранятся во внутренней папке приложения. Импорт и экспорт доступны через системный выбор файла."); wrap: word-wrap; }
         HorizontalLayout {
             spacing: 8px;
-            LineEdit { horizontal-stretch: 1; text <=> root.database-folder; placeholder-text: I18n.tr("Путь к папке проектов"); }
-            ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(false); } }
+            LineEdit { horizontal-stretch: 1; text <=> root.database-folder; placeholder-text: I18n.tr("Путь к папке проектов"); read-only: Style.mobile-build; }
+            if !Style.mobile-build : ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(false); } }
         }
-        ActionButton { text: I18n.tr("Применить папку проектов"); primary: true; clicked => { root.save-storage(false); } }
+        if !Style.mobile-build : ActionButton { text: I18n.tr("Применить папку проектов"); primary: true; clicked => { root.save-storage(false); } }
         if root.project-names.length > 0 : VerticalLayout {
             spacing: 8px;
             SectionTitle { text: I18n.tr("Управление проектами"); }
@@ -449,7 +583,7 @@ export component SettingsView inherits HorizontalLayout {
     if root.tab == 10 : VerticalLayout {
         spacing: 9px;
         SectionTitle { text: I18n.tr("Экспорт проекта"); }
-        HorizontalLayout {
+        if !Style.mobile-build : HorizontalLayout {
             spacing: 8px;
             LineEdit { horizontal-stretch: 1; text <=> root.export-folder; placeholder-text: I18n.tr("Папка по умолчанию"); }
             ActionButton { text: I18n.tr("Выбрать…"); clicked => { root.browse-folder(true); } }
@@ -558,7 +692,25 @@ export component SettingsView inherits HorizontalLayout {
         }
     }
 
-    if root.tab == 7 : LocalModelSettings {
+    if root.tab == 18 : AnalysisPipelineSettings {
+        horizontal-stretch: 1;
+        text-config <=> root.analysis-config;
+        maintenance-config <=> root.maintenance-config;
+        items: root.maintenance-items;
+        detail <=> root.maintenance-detail;
+        notes: root.maintenance-notes;
+        marked: root.maintenance-marked;
+        row-index <=> root.maintenance-row-index;
+        has-project: root.maintenance-available;
+        save => { root.save-analysis-pipelines(); }
+        run => { root.run-maintenance(); }
+        configure-engine(api) => { root.configure-analysis-engine(api); }
+        toggle-item(index, checked, mode) => { root.toggle-maintenance-item(index, checked, mode); }
+        apply => { root.apply-maintenance(); }
+        clear => { root.clear-maintenance(); }
+    }
+
+    if root.tab == 7 && !Style.mobile-build : LocalModelSettings {
         horizontal-stretch: 1;
         config <=> root.local-config;
         advice <=> root.local-advice;
@@ -593,7 +745,7 @@ export component SettingsView inherits HorizontalLayout {
         remove-prompt => { root.remove-writing-prompt(); }
     }
 
-    if root.tab == 9 || root.tab == 12 : MapRenderSettings {
+    if (root.tab == 9 || root.tab == 12) && !Style.mobile-build : MapRenderSettings {
         horizontal-stretch: 1;
         engine-page: root.tab == 12;
         config: root.map-render-config;
@@ -630,5 +782,6 @@ export component SettingsView inherits HorizontalLayout {
         read-preview => { root.preview-diagnostics(); }
         export-report => { root.export-diagnostics(); }
         clear => { root.clear-diagnostics(); }
+    }
     }
 }

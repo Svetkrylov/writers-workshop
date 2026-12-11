@@ -26,7 +26,7 @@ pub fn find(body: &str) -> Vec<Chapter> {
     // Imported EPUBs can contain a contiguous list of headings followed by the book itself.
     let contents = headings
         .windows(2)
-        .take_while(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 > pair[0].1)
+        .take_while(|pair| pair[1].0 == pair[0].0 + 1 && pair[1].1 >= pair[0].1)
         .count()
         + 1;
     if contents >= 2
@@ -182,6 +182,21 @@ mod tests {
         assert_eq!(chapters[1].number, 2);
         assert_eq!(number("Глава двадцать четвёртая. Крыша"), Some(24));
         assert_eq!(number("### Chapter 12: North"), Some(12));
+    }
+
+    #[test]
+    fn skips_long_contents_with_decimal_interludes() {
+        let mut parts = vec!["Аннотация".to_owned()];
+        for chapter in 1..=36 {
+            parts.push(format!("Глава {chapter}"));
+            if [16, 26, 36].contains(&chapter) {
+                parts.push(format!("Глава {chapter}.5"));
+            }
+        }
+        parts.push("Глава 1\n\nПервый абзац настоящей главы.".into());
+        let chapters = find(&parts.join("\n\n"));
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].paragraphs, 41..=42);
     }
 
     #[test]

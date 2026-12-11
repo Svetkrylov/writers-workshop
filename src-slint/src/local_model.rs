@@ -3,7 +3,6 @@ use flags::LaunchFlags;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    cell::Cell,
     fs::{self, File},
     io::{Read, Seek},
     net::{Ipv4Addr, TcpListener},
@@ -18,7 +17,7 @@ use std::{
 };
 use writer_archive_core::{
     analysis::{
-        pipeline::{self, AnalysisDraft, AnalysisOptions, AnalysisScope},
+        pipeline::{self, AnalysisDraft, AnalysisInference, AnalysisOptions, AnalysisScope, InferenceRequest},
         AnalysisLanguage, PromptOverrides,
     },
     model::World,
@@ -331,6 +330,7 @@ fn model_args(
     command: &mut Command,
     model: &Path,
     context: u32,
+    parallel: u32,
     device: Option<&advice::Gpu>,
     profile: &LocalProfile,
     flags: &LaunchFlags,
@@ -340,7 +340,7 @@ fn model_args(
     command
         .args([
             "--parallel",
-            "1",
+            &parallel.to_string(),
             "--ctx-size",
             &context.to_string(),
             "--device",
@@ -456,7 +456,7 @@ struct Server<'a> {
     context: u32,
     device: String,
     reserve: u8,
-    next_completion: Cell<Option<Instant>>,
+    next_completion: Mutex<Option<Instant>>,
     #[cfg(windows)]
     _host_limit: Option<std::os::windows::io::OwnedHandle>,
 }
@@ -471,8 +471,27 @@ fn effective_context(profile: &LocalProfile, model: &Path) -> u32 {
     profile.context.min(gguf::context_length(model).unwrap_or(CONTEXT_MAX))
 }
 
+fn analysis_slots(requested: u8, context: u32) -> u8 {
+    requested.clamp(1, 4).min((context / 10240).clamp(1, 4) as u8)
+}
+
+fn planned_context(request: &InferenceRequest<'_>) -> Result<u32> {
+    let input = pipeline::request_json(request.input).map_err(|error| error.to_string())?;
+    let prompt_tokens = (request.prompt.len() + input.len()) as u32 / 3;
+    let output = match request.stage {
+        writer_archive_core::analysis::PromptStage::Review => 3072,
+        _ => 6144,
+    };
+    Ok((prompt_tokens + output + 256).next_multiple_of(CONTEXT_STEP).max(CONTEXT_MIN))
+}
+
 impl<'a> Server<'a> {
     fn open(profile: &LocalProfile, control: &'a JobControl) -> Result<Self> {
+        Self::open_with_slots(profile, control, 1)
+    }
+
+    fn open_with_slots(profile: &LocalProfile, control: &'a JobControl, parallel: u32) -> Result<Self> {
+        let parallel = parallel.clamp(1, 4);
         let engine = validate_server(&profile.server)?;
         let model = validate_model(&profile.model)?;
         validate_context(profile.context)?;
@@ -516,6 +535,7 @@ impl<'a> Server<'a> {
                 &mut command,
                 &model,
                 context,
+                parallel,
                 device.as_ref(),
                 profile,
                 &flags,
@@ -547,12 +567,12 @@ impl<'a> Server<'a> {
                     .timeout_global(Some(Duration::from_secs(360)))
                     .build()
                     .into(),
-                context,
+                context: context / parallel,
                 device: device
                     .as_ref()
                     .map_or_else(|| "CPU".into(), |gpu| gpu.id.clone()),
                 reserve: profile.reserve,
-                next_completion: Cell::new(None),
+                next_completion: Mutex::new(None),
                 #[cfg(windows)]
                 _host_limit: host_limit,
             };
@@ -600,7 +620,8 @@ impl<'a> Server<'a> {
     }
 
     fn wait_for_budget(&self) -> Result<()> {
-        if let Some(deadline) = self.next_completion.get() {
+        let deadline = *self.next_completion.lock().map_err(|_| "Не удалось проверить паузу локальной модели.")?;
+        if let Some(deadline) = deadline {
             while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
                 self.control.check()?;
                 thread::sleep(remaining.min(Duration::from_millis(50)));
@@ -653,16 +674,50 @@ impl<'a> Server<'a> {
         if output < 512 {
             return Err("Промпт и фрагмент не помещаются в контекст. Увеличьте контекст или сократите системный промпт.".into());
         }
-        let run = |max_tokens| {
+        let seed = std::env::var("QA_SEED")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+        let run = |max_tokens| -> Result<Value> {
             let started = Instant::now();
-            let response = self.post("/v1/chat/completions", &json!({
+            let mut request = json!({
                 "model":ALIAS,"messages":messages,"temperature":0.1,"max_tokens":max_tokens,"stream":false,
                 "chat_template_kwargs":{"enable_thinking":false},
                 "response_format":{"type":"json_object","schema":schema}
-            }));
-            let pause = started.elapsed().mul_f64(f64::from(self.reserve) / f64::from(100 - self.reserve));
-            self.next_completion.set(Some(Instant::now() + pause));
-            response
+            });
+            if let Some(seed) = seed {
+                request["seed"] = json!(seed);
+            }
+            let response = self.post("/v1/chat/completions", &request);
+            let elapsed = started.elapsed();
+            let pause = elapsed.mul_f64(f64::from(self.reserve) / f64::from(100 - self.reserve));
+            *self.next_completion.lock().map_err(|_| "Не удалось установить паузу локальной модели.")? =
+                Some(Instant::now() + pause);
+            let value = response?;
+            if std::env::var_os("QA_LOG_TOKENS").is_some() {
+                let stage = if data.get("candidates").is_some() {
+                    "review"
+                } else if data.get("cards").is_some() {
+                    "chronology"
+                } else if data.get("scene").is_some() {
+                    "catalog"
+                } else {
+                    "other"
+                };
+                eprintln!("QA metrics: {}", json!({
+                    "stage":stage,
+                    "focus":data.get("focus"),
+                    "scene":data.get("scene"),
+                    "input_bytes":data.to_string().len(),
+                    "prompt_tokens":count,
+                    "slot_context":self.context,
+                    "output_limit":max_tokens,
+                    "finish_reason":value["choices"][0]["finish_reason"],
+                    "usage":value["usage"],
+                    "timings":value["timings"],
+                    "elapsed_ms":elapsed.as_millis(),
+                }));
+            }
+            Ok(value)
         };
         let mut value = run(output)?;
         let retry = available.min(output * 2);
@@ -772,8 +827,27 @@ pub fn analyze(
             context
         ));
     }
-    let mut server = None;
-    let draft = pipeline::analyze_scoped(
+    let requested = options.parallel_slots.unwrap_or(1);
+    let slots = analysis_slots(requested, context);
+    let dynamic = std::env::var_os("QA_DYNAMIC_SLOTS").is_some();
+    if slots > 1 || slots != requested {
+        progress(format!(
+            "Слоты llama.cpp: {slots} · {} токенов на слот{}",
+            context / u32::from(slots),
+            if slots == requested { ".".into() } else { format!(" (запрошено {requested}).") }
+        ));
+    }
+    let mut inference = LocalInference {
+        profile,
+        control,
+        checkpoint,
+        progress,
+        server: None,
+        slots: u32::from(slots),
+        total_context: context,
+        dynamic,
+    };
+    let draft = pipeline::analyze_scoped_with_inference(
         body,
         prompts,
         Some(context),
@@ -781,27 +855,195 @@ pub fn analyze(
         language,
         options,
         scope,
-        |stage, prompt, data, schema, index, total| {
-            control.checkpoint().map_err(|error| error.to_string())?;
-            let stage_name = crate::i18n::text(stage.title());
-            let mut run = || {
-                if server.is_none() {
-                    progress("Загрузка модели в llama.cpp…".into());
-                    server = Some(Server::open(profile, control)?);
-                }
-                progress(format!("Фрагмент {index} из {total} · {stage_name}"));
-                server.as_ref().unwrap().complete(prompt, data, schema)
-            };
-            let answer = match checkpoint {
-                Some(checkpoint) => checkpoint.complete(stage, prompt, data, schema, run),
-                None => run(),
-            };
-            control.check().and(answer)
-                .map_err(|error| format!("{stage_name} · фрагмент {index} из {total}. {error}"))
-        },
+        &mut inference,
     )?;
     control.checkpoint()?;
     Ok(draft)
+}
+
+struct LocalInference<'a, P> {
+    profile: &'a LocalProfile,
+    control: &'a JobControl,
+    checkpoint: Option<&'a crate::analysis_checkpoint::AnalysisCheckpoint>,
+    progress: P,
+    server: Option<Server<'a>>,
+    slots: u32,
+    total_context: u32,
+    dynamic: bool,
+}
+
+impl<P: FnMut(String)> LocalInference<'_, P> {
+    fn server(&mut self) -> Result<&Server<'_>> {
+        if self.server.is_none() {
+            (self.progress)("Загрузка модели в llama.cpp…".into());
+            self.server = Some(Server::open_with_slots(self.profile, self.control, self.slots)?);
+        }
+        Ok(self.server.as_ref().unwrap())
+    }
+
+    fn plan(&mut self, requests: &[InferenceRequest<'_>]) -> std::result::Result<(), String> {
+        if !self.dynamic || requests.is_empty() {
+            return Ok(());
+        }
+        let mut required = CONTEXT_MIN;
+        for request in requests {
+            required = required.max(planned_context(request).map_err(|error| error.to_string())?);
+        }
+        let slots = (self.total_context / required).clamp(1, 4);
+        if std::env::var_os("QA_LOG_TOKENS").is_some() {
+            eprintln!("QA planner: {}", json!({
+                "fragments":requests.iter().map(|request| request.index + 1).collect::<Vec<_>>(),
+                "required_context":required,
+                "slots":slots,
+                "changed":slots != self.slots,
+            }));
+        }
+        if slots != self.slots {
+            self.server = None;
+            self.slots = slots;
+            (self.progress)(format!(
+                "Пакетный план: {slots} слота(ов) · {} токенов на слот.",
+                self.total_context / slots
+            ));
+        }
+        Ok(())
+    }
+
+    fn notify(&mut self, request: InferenceRequest<'_>) {
+        let stage = crate::i18n::text(request.stage.title());
+        (self.progress)(format!(
+            "Фрагмент {} из {} · {stage}",
+            request.index, request.total
+        ));
+    }
+
+    fn finish(
+        &self,
+        request: InferenceRequest<'_>,
+        answer: Result<Value>,
+    ) -> std::result::Result<Value, String> {
+        let stage = crate::i18n::text(request.stage.title());
+        self.control.check().and(answer).map_err(|error| {
+            format!(
+                "{stage} · фрагмент {} из {}. {error}",
+                request.index, request.total
+            )
+        })
+    }
+
+    fn save(&self, key: Option<&crate::analysis_checkpoint::CheckpointKey>, answer: &Value) {
+        if let Some((checkpoint, key)) = self.checkpoint.zip(key) {
+            checkpoint.save(key, answer);
+        }
+    }
+}
+
+impl<P: FnMut(String)> AnalysisInference for LocalInference<'_, P> {
+    fn complete(&mut self, request: InferenceRequest<'_>) -> std::result::Result<Value, String> {
+        self.plan(std::slice::from_ref(&request))?;
+        self.control.checkpoint().map_err(|error| error.to_string())?;
+        let checkpoint = self.checkpoint;
+        let mut run = || {
+            self.notify(request);
+            self.server()?.complete(request.prompt, request.input, request.schema)
+        };
+        let answer = match checkpoint {
+            Some(checkpoint) => checkpoint.complete(
+                request.stage,
+                request.prompt,
+                request.input,
+                request.schema,
+                run,
+            ),
+            None => run(),
+        };
+        self.finish(request, answer)
+    }
+
+    fn parallel_requests(&self) -> bool {
+        self.dynamic || self.slots > 1
+    }
+
+    fn parallel_slots(&self) -> usize {
+        if self.dynamic { 4 } else { self.slots as usize }
+    }
+
+    fn complete_pair(
+        &mut self,
+        requests: [InferenceRequest<'_>; 2],
+    ) -> [std::result::Result<Value, String>; 2] {
+        let mut results = self.complete_group(requests.into_iter().collect()).into_iter();
+        std::array::from_fn(|_| results.next().unwrap())
+    }
+
+    fn complete_group(
+        &mut self,
+        requests: Vec<InferenceRequest<'_>>,
+    ) -> Vec<std::result::Result<Value, String>> {
+        if requests.len() <= 1 {
+            return requests.into_iter().map(|request| self.complete(request)).collect();
+        }
+        if let Err(error) = self.plan(&requests) {
+            return requests.into_iter().map(|_| Err(error.clone())).collect();
+        }
+        if let Err(error) = self.control.checkpoint() {
+            let message = error.to_string();
+            return requests.into_iter().map(|_| Err(message.clone())).collect();
+        }
+        let keys: Vec<_> = requests.iter().map(|request| {
+            self.checkpoint.and_then(|_| {
+                crate::analysis_checkpoint::CheckpointKey::new(
+                    request.stage, request.prompt, request.input, request.schema,
+                ).ok()
+            })
+        }).collect();
+        let stored: Vec<_> = keys.iter().map(|key| {
+            self.checkpoint.zip(key.as_ref())
+                .and_then(|(checkpoint, key)| checkpoint.load(key))
+        }).collect();
+        if stored.iter().any(Option::is_some) {
+            return requests.into_iter().zip(stored).map(|(request, answer)| {
+                match answer {
+                    Some(answer) => self.finish(request, Ok(answer)),
+                    None => self.complete(request),
+                }
+            }).collect();
+        }
+        if let Err(error) = self.server() {
+            let message = error.to_string();
+            return requests.into_iter().map(|_| Err(message.clone())).collect();
+        }
+        for request in &requests {
+            self.notify(*request);
+        }
+        let server = self.server.as_ref().unwrap();
+        let results = thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            for (index, request) in requests.iter().copied().enumerate() {
+                let send = send.clone();
+                scope.spawn(move || {
+                    let result = server.complete(request.prompt, request.input, request.schema)
+                        .map_err(|error| error.to_string());
+                    let _ = send.send((index, result));
+                });
+            }
+            drop(send);
+            let mut results: Vec<_> = (0..keys.len()).map(|_| None).collect();
+            for (index, result) in receive {
+                results[index] = Some(result);
+            }
+            results.into_iter().map(|result| result.expect("each local request returns a result"))
+                .collect::<Vec<_>>()
+        });
+        for (index, answer) in results.iter().enumerate() {
+            if let Ok(answer) = answer {
+                self.save(keys[index].as_ref(), answer);
+            }
+        }
+        requests.into_iter().zip(results)
+            .map(|(request, answer)| self.finish(request, answer.map_err(Into::into)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -830,6 +1072,20 @@ mod tests {
                 assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), !cancel);
             });
         }
+    }
+
+    #[test]
+    fn splits_only_the_slot_context_for_parallel_analysis() {
+        let profile = LocalProfile::default();
+        let flags = LaunchFlags::parse("", &profile.cache).unwrap();
+        let mut command = Command::new("test");
+        model_args(&mut command, Path::new("model.gguf"), 40960, 4, None, &profile, &flags, false);
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args.windows(2).find(|pair| pair[0] == "--parallel").unwrap()[1], "4");
+        assert_eq!(args.windows(2).find(|pair| pair[0] == "--ctx-size").unwrap()[1], "40960");
+        assert_eq!(analysis_slots(4, 40960), 4);
+        assert_eq!(analysis_slots(4, 20480), 2);
+        assert_eq!(analysis_slots(4, 8192), 1);
     }
 
     #[test]
@@ -873,7 +1129,8 @@ mod tests {
             assert_eq!(result["ok"], true);
             assert!(server
                 .next_completion
-                .get()
+                .lock()
+                .unwrap()
                 .is_some_and(|at| at > Instant::now()));
         }
         #[cfg(windows)]
@@ -1053,6 +1310,32 @@ mod tests {
         assert!(written.records > 0);
         assert_eq!(archive.world(&project.id)?.records.len(), written.records);
         Ok(())
+    }
+
+    #[test]
+    fn planner_reserves_stage_output_and_rounds_context() {
+        let prompt = "short";
+        let input = json!({"scene":1});
+        let schema = json!({"type":"object"});
+        let request = |stage| InferenceRequest {
+            stage,
+            prompt,
+            input: &input,
+            schema: &schema,
+            index: 0,
+            total: 1,
+        };
+        let extraction = planned_context(&request(
+            writer_archive_core::analysis::PromptStage::Catalog,
+        ))
+        .unwrap();
+        let review = planned_context(&request(
+            writer_archive_core::analysis::PromptStage::Review,
+        ))
+        .unwrap();
+        assert_eq!(extraction - review, 3072);
+        assert_eq!(extraction % CONTEXT_STEP, 0);
+        assert!(review >= CONTEXT_MIN);
     }
 }
 mod advice;

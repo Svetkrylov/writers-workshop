@@ -12,13 +12,19 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::{BTreeMap, HashMap, HashSet}, ops::RangeInclusive};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 pub const MAX_INPUT_BYTES: usize = MAX_SOURCE_BYTES;
-pub const MAX_FRAGMENT_KIB: u16 = 12;
+pub const MAX_FRAGMENT_KIB: u16 = 16;
 const MAX_FRAGMENT_BYTES: usize = MAX_FRAGMENT_KIB as usize * 1024;
 const FULL_FRAGMENT_CONTEXT: u32 = 40 * 1024;
+const MIN_PARTIAL_MIDDLE_BYTES: usize = 640;
+const MAX_RESTORED_QUOTE_BYTES: usize = 1024;
 const SOURCE_KEY: &str = "source";
+pub(super) const UNVERIFIED_YEAR: &str = "Год не подтверждён цитатой";
 const LANGUAGE_RULE: &str = "Write descriptions, labels, and review notes in the language specified by the input field language. If language is source, write them in the language of the target paragraphs. Preserve the original spelling of proper names and copy evidence quotes verbatim in every language.";
 const PLACE_RULE: &str = "A named location that the text explicitly identifies as the setting, origin, or destination of an actual event belongs in cards with kind place. Give it a fact about its stated role and a literal evidence quote, even when the passage provides no description of the place itself.";
 const EVENT_KEY_RULE: &str = "Give each new event its own key, such as event-1. Refer to card keys in participants and relationship endpoints.";
@@ -46,10 +52,46 @@ impl AnalysisPreset {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FragmentationMode {
+    #[default]
+    Fixed,
+    Semantic,
+    SemanticDynamicProgramming,
+    SemanticEntities,
+    SemanticEnsemble,
+    SemanticBalanced,
+}
+
+impl FragmentationMode {
+    fn is_fixed(&self) -> bool {
+        *self == Self::Fixed
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnalysisOptions {
     pub preset: AnalysisPreset,
     pub fragment_kib: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fragment_limit_kib: Option<u16>,
+    #[serde(skip_serializing_if = "FragmentationMode::is_fixed")]
+    pub fragmentation: FragmentationMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_batch: Option<usize>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub review_mixed: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub relation_pass: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub relation_global: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_slots: Option<u8>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,14 +103,20 @@ pub struct AnalysisScope {
 pub fn request_json(input: &Value) -> serde_json::Result<String> {
     use serde::ser::SerializeMap;
 
-    let Some(fields) = input.as_object().filter(|fields| fields.contains_key("candidates")) else {
+    let Some(fields) = input
+        .as_object()
+        .filter(|fields| fields.contains_key("candidates"))
+    else {
         return serde_json::to_string(input);
     };
     // Review batches share the fragment. Put the varying suffix last so prefix caches can reuse it.
     let mut buffer = Vec::new();
     let mut serializer = serde_json::Serializer::new(&mut buffer);
     let mut map = serde::Serializer::serialize_map(&mut serializer, Some(fields.len()))?;
-    for (key, value) in fields.iter().filter(|(key, _)| key.as_str() != "candidates") {
+    for (key, value) in fields
+        .iter()
+        .filter(|(key, _)| key.as_str() != "candidates")
+    {
         map.serialize_entry(key, value)?;
     }
     map.serialize_entry("candidates", &fields["candidates"])?;
@@ -93,18 +141,50 @@ struct Quote {
 
 impl Quote {
     fn checked(self, passages: &[Passage<'_>]) -> Option<Excerpt> {
-        (self.source_id == SOURCE_KEY
-            && !self.quote.trim().is_empty()
-            && passages.iter().any(|entry| {
-                entry.paragraph == self.paragraph
-                    && entry.mode == "target"
-                    && entry.text.contains(&self.quote)
-            }))
-        .then_some(Excerpt {
+        if self.source_id != SOURCE_KEY || self.quote.trim().is_empty() {
+            return None;
+        }
+        let target = passages.iter().filter(|entry| {
+            entry.paragraph == self.paragraph && entry.mode == "target"
+        });
+        if target.clone().any(|entry| entry.text.contains(&self.quote)) {
+            return Some(Excerpt { paragraph: self.paragraph, quote: self.quote });
+        }
+        let mut restored = target.filter_map(|entry| restore_elliptical_quote(entry.text, &self.quote));
+        let quote = restored.next()?;
+        restored.next().is_none().then(|| Excerpt {
             paragraph: self.paragraph,
-            quote: self.quote,
+            quote: quote.into(),
         })
     }
+}
+
+fn restore_elliptical_quote<'a>(source: &'a str, quote: &str) -> Option<&'a str> {
+    if !quote.contains("...") && !quote.contains('…') {
+        return None;
+    }
+    let segments = quote.split('…').flat_map(|text| text.split("..."))
+        .map(str::trim).filter(|text| !text.is_empty());
+    let mut extent: Option<std::ops::Range<usize>> = None;
+    for segment in segments {
+        // A short common substring is too weak an anchor for restoring missing text.
+        if segment.chars().filter(|character| character.is_alphanumeric()).take(12).count() < 12 {
+            return None;
+        }
+        let mut matches = source.match_indices(segment);
+        let (start, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let end = start + segment.len();
+        match &mut extent {
+            Some(extent) if start >= extent.end => extent.end = end,
+            Some(_) => return None,
+            None => extent = Some(start..end),
+        }
+    }
+    let extent = extent?;
+    (extent.len() <= MAX_RESTORED_QUOTE_BYTES).then(|| &source[extent])
 }
 
 #[derive(Deserialize)]
@@ -119,6 +199,8 @@ struct Fact {
 
 #[derive(Deserialize)]
 struct Card {
+    #[serde(default)]
+    key: Option<String>,
     existing_id: Option<String>,
     kind: Kind,
     title: String,
@@ -147,13 +229,13 @@ struct Event {
     participants: Vec<String>,
     status: Option<ClaimStatus>,
     attributed_to: Option<String>,
-    time: EventTime,
+    time: Option<EventTime>,
     evidence: Vec<Quote>,
     #[serde(default)]
     tags: Vec<Tag>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct EventTime {
     calendar_year: Option<i32>,
     chapter: Option<u32>,
@@ -464,8 +546,14 @@ pub struct AnalysisDraft {
     reference_positions: HashMap<String, usize>,
 }
 
+impl Default for AnalysisDraft {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnalysisDraft {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             packet: ReviewedAnalysis {
                 records: Vec::new(),
@@ -492,7 +580,9 @@ impl AnalysisDraft {
     }
 
     fn reference(&self, key: &str) -> Option<&ReviewedReference> {
-        self.reference_positions.get(key).map(|&index| &self.packet.references[index])
+        self.reference_positions
+            .get(key)
+            .map(|&index| &self.packet.references[index])
     }
 
     /// Resolve cards added since analysis started, without changing their draft keys.
@@ -526,37 +616,81 @@ impl AnalysisDraft {
     }
 
     pub fn refresh_titles(&mut self, world: &World) {
-        self.used_titles = world.records.iter()
+        self.used_titles = world
+            .records
+            .iter()
             .map(|record| (record.kind.as_str().into(), catalog_key(&record.title)))
             .collect();
     }
 
-    pub fn ready_keys(&self, mut keys: HashSet<String>, resolved: &[ReviewedReference]) -> HashSet<String> {
-        let mut available: HashSet<_> = resolved.iter().map(|reference| reference.key.as_str())
-            .chain(self.packet.references.iter().filter(|reference| keys.contains(&reference.key)).map(|reference| reference.key.as_str()))
-            .chain(self.identity_choices.iter().filter(|(key, options)| (0..options.len())
-                .any(|index| keys.contains(&Self::choice_key(key, index))))
-                .map(|(key, _)| key.as_str())).collect();
+    pub fn ready_keys(
+        &self,
+        mut keys: HashSet<String>,
+        resolved: &[ReviewedReference],
+    ) -> HashSet<String> {
+        let mut available: HashSet<_> = resolved
+            .iter()
+            .map(|reference| reference.key.as_str())
+            .chain(
+                self.packet
+                    .references
+                    .iter()
+                    .filter(|reference| keys.contains(&reference.key))
+                    .map(|reference| reference.key.as_str()),
+            )
+            .chain(
+                self.identity_choices
+                    .iter()
+                    .filter(|(key, options)| {
+                        (0..options.len()).any(|index| keys.contains(&Self::choice_key(key, index)))
+                    })
+                    .map(|(key, _)| key.as_str()),
+            )
+            .collect();
         loop {
             let count = available.len();
             for record in &self.packet.records {
-                if keys.contains(&record.key) && record.relative.as_ref()
-                    .is_none_or(|anchor| available.contains(anchor.key.as_str())) {
+                if keys.contains(&record.key)
+                    && record
+                        .relative
+                        .as_ref()
+                        .is_none_or(|anchor| available.contains(anchor.key.as_str()))
+                {
                     available.insert(record.key.as_str());
                 }
             }
-            if count == available.len() { break; }
+            if count == available.len() {
+                break;
+            }
         }
         for record in &self.packet.records {
-            if !available.contains(record.key.as_str()) { keys.remove(&record.key); }
+            if !available.contains(record.key.as_str()) {
+                keys.remove(&record.key);
+            }
         }
-        for (key, subject) in self.packet.facts.iter().map(|item| (&item.key, &item.record_key))
-            .chain(self.packet.tags.iter().map(|item| (&item.key, &item.record_key))) {
-            if !available.contains(subject.as_str()) { keys.remove(key); }
+        for (key, subject) in self
+            .packet
+            .facts
+            .iter()
+            .map(|item| (&item.key, &item.record_key))
+            .chain(
+                self.packet
+                    .tags
+                    .iter()
+                    .map(|item| (&item.key, &item.record_key)),
+            )
+        {
+            if !available.contains(subject.as_str()) {
+                keys.remove(key);
+            }
         }
         for (index, edge) in self.packet.relations.iter().enumerate() {
-            if [&edge.from, &edge.to].into_iter().chain(edge.start.iter()).chain(edge.end.iter())
-                .any(|key| !available.contains(key.as_str())) {
+            if [&edge.from, &edge.to]
+                .into_iter()
+                .chain(edge.start.iter())
+                .chain(edge.end.iter())
+                .any(|key| !available.contains(key.as_str()))
+            {
                 keys.remove(&Self::relation_key(index));
             }
         }
@@ -627,18 +761,52 @@ impl AnalysisDraft {
                 references.push(reference.clone());
             }
         }
-        let needed: HashSet<_> = facts.iter().map(|fact| fact.record_key.as_str())
+        let needed: HashSet<_> = facts
+            .iter()
+            .map(|fact| fact.record_key.as_str())
             .chain(tags.iter().map(|tag| tag.record_key.as_str()))
-            .chain(self.packet.records.iter().filter(|record| keys.contains(&record.key))
-                .filter_map(|record| record.relative.as_ref().map(|relative| relative.key.as_str())))
-            .chain(self.packet.relations.iter().enumerate()
-                .filter(|(index, _)| keys.contains(&Self::relation_key(*index)))
-                .flat_map(|(_, edge)| [Some(&edge.from), Some(&edge.to), edge.start.as_ref(), edge.end.as_ref()]
-                    .into_iter().flatten().map(String::as_str)))
+            .chain(
+                self.packet
+                    .records
+                    .iter()
+                    .filter(|record| keys.contains(&record.key))
+                    .filter_map(|record| {
+                        record
+                            .relative
+                            .as_ref()
+                            .map(|relative| relative.key.as_str())
+                    }),
+            )
+            .chain(
+                self.packet
+                    .relations
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| keys.contains(&Self::relation_key(*index)))
+                    .flat_map(|(_, edge)| {
+                        [
+                            Some(&edge.from),
+                            Some(&edge.to),
+                            edge.start.as_ref(),
+                            edge.end.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str)
+                    }),
+            )
             .collect();
-        let mut selected_references: HashSet<_> = references.iter().map(|entry| entry.key.clone()).collect();
-        references.extend(resolved.iter().filter(|entry| needed.contains(entry.key.as_str())
-            && selected_references.insert(entry.key.clone())).cloned());
+        let mut selected_references: HashSet<_> =
+            references.iter().map(|entry| entry.key.clone()).collect();
+        references.extend(
+            resolved
+                .iter()
+                .filter(|entry| {
+                    needed.contains(entry.key.as_str())
+                        && selected_references.insert(entry.key.clone())
+                })
+                .cloned(),
+        );
         let mut available: HashSet<_> = references.iter().map(|entry| entry.key.as_str()).collect();
         let mut pending: Vec<_> = self
             .packet
@@ -761,7 +929,16 @@ pub fn analyze_with_options(
     options: AnalysisOptions,
     infer: impl FnMut(PromptStage, &str, &Value, &Value, usize, usize) -> Result<Value, String>,
 ) -> Result<AnalysisDraft, String> {
-    analyze_scoped(body, prompts, local_context, world, language, options, &AnalysisScope::default(), infer)
+    analyze_scoped(
+        body,
+        prompts,
+        local_context,
+        world,
+        language,
+        options,
+        &AnalysisScope::default(),
+        infer,
+    )
 }
 
 pub fn analyze_scoped(
@@ -816,6 +993,31 @@ pub trait AnalysisInference {
     fn complete_pair(&mut self, requests: [InferenceRequest<'_>; 2]) -> [Result<Value, String>; 2] {
         requests.map(|request| self.complete(request))
     }
+
+    fn parallel_slots(&self) -> usize {
+        if self.parallel_requests() {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn complete_group(
+        &mut self,
+        requests: Vec<InferenceRequest<'_>>,
+    ) -> Vec<Result<Value, String>> {
+        if requests.len() == 2 && self.parallel_requests() {
+            let requests: [InferenceRequest<'_>; 2] = match requests.try_into() {
+                Ok(requests) => requests,
+                Err(_) => unreachable!("two requests were checked"),
+            };
+            return self.complete_pair(requests).into_iter().collect();
+        }
+        requests
+            .into_iter()
+            .map(|request| self.complete(request))
+            .collect()
+    }
 }
 
 impl<F> AnalysisInference for F
@@ -830,7 +1032,13 @@ where
 struct StageTemplates(BTreeMap<PromptStage, (String, Value)>);
 
 impl StageTemplates {
-    fn new(prompts: &PromptOverrides, revisiting: bool) -> Self {
+    fn new(
+        prompts: &PromptOverrides,
+        revisiting: bool,
+        balanced_parts: bool,
+        preset: AnalysisPreset,
+    ) -> Self {
+        let quick = balanced_parts && preset == AnalysisPreset::Quick;
         Self(PromptStage::ALL.into_iter().map(|stage| {
             let mut instruction = format!("{}\n\n{LANGUAGE_RULE}", prompts.system_prompt(stage));
             let checks: &[&str] = match stage {
@@ -846,6 +1054,24 @@ impl StageTemplates {
                 instruction.push('\n');
                 instruction.push_str(rule);
             }
+            if balanced_parts && stage != PromptStage::Review {
+                if quick {
+                    instruction.push_str("\nScan each coverage_ranges interval in order through its final target paragraph. If no intervals are supplied, scan the whole target. Keep the concrete part of each significant development in the extracted text: the stated time, amount or limit of a report or instruction, what was first noticed at a new place before later discoveries, and the explicit risk, defect or condition reported alongside an action or identification. Preserve units even if expressed in words or inherited from the same statement. Retain speaker and uncertainty. Use short entries and a decisive contiguous quotation from the paragraph that states the detail.");
+                    instruction.push_str("\nCheck the [paragraph, quote] cues in interior_quotes, dialogue_quotes and boundary_quote against their full source paragraphs. Record concrete warnings, reports of actions, discoveries, failures and limitations in the fact value or event summary and cite the relevant text. Keep the specific action, goal or risk stated in dialogue. Preserve an observation at the cut even if it is only a clue to a later discovery. Include both sides of qualified results, e.g. ‘The witness recognized the voice, but most words were inaudible.’ A source citation alone does not record the detail.");
+                    instruction.push_str("\nUse compact JSON. Omit optional null fields and empty optional lists. Include event time only when the text gives temporal information. Prefer one short contiguous evidence quote per statement.");
+                    instruction.push('\n');
+                    instruction.push_str(match stage {
+                        PromptStage::Catalog => "Keep explicit, identifiable subjects' orders, warnings, quantitative conditions and discoveries as concrete facts if they materially change what is known. Omit filler and duplicate facts.",
+                        PromptStage::Chronology => "Preserve distinct milestones as events even when they lead to a larger event or also imply a relationship. Keep warnings and instructions with their reasons and limits in the title or summary. Use one concise sentence per summary. Use participants for mere participation and omit redundant links.",
+                        PromptStage::Review => unreachable!(),
+                    });
+                } else {
+                    instruction.push_str("\nWhen coverage_ranges is present, read its target paragraph ranges in order. Check each range separately for significant new information and retain evidence from the middle range as well as either end. Leave a range without an entry if it has no new information. Keep the existing output schema and never cite context as evidence.");
+                    if stage == PromptStage::Chronology {
+                        instruction.push_str("\nIf focus=coverage_gaps, recover significant events or changes from the target ranges that existing_events missed, including a material cause, condition, or result left out of an otherwise covered event. Do not restate an existing event. Read any context only to resolve references. Return at most two new events per target range, each with a short, contiguous literal quote from that range. Return empty relations. Keep uncertainty and attribution.");
+                    }
+                }
+            }
             if revisiting {
                 instruction.push('\n');
                 instruction.push_str(match stage {
@@ -853,7 +1079,7 @@ impl StageTemplates {
                     _ => REANALYSIS_RULE,
                 });
             }
-            (stage, (instruction, schema(stage)))
+            (stage, (instruction, schema(stage, quick)))
         }).collect())
     }
 
@@ -891,27 +1117,61 @@ pub fn analyze_scoped_with_inference(
     let budget = options.fragment_kib.map_or_else(
         || fragment_budget(local_context.unwrap_or(8192)),
         |kib| {
-            let limit = options.preset.max_fragment_kib(local_context.is_none());
+            let limit = options
+                .fragment_limit_kib
+                .unwrap_or_else(|| options.preset.max_fragment_kib(local_context.is_none()))
+                .clamp(1, 32);
             let requested = usize::from(kib.clamp(1, limit)) * 1024;
-            local_context.map_or(requested, |context| requested.min(fragment_budget(context)))
+            if options.fragment_limit_kib.is_some() {
+                requested
+            } else {
+                local_context.map_or(requested, |context| requested.min(fragment_budget(context)))
+            }
         },
     );
     let revisiting = scope.previous_source.is_some();
-    let review_batch = match (options.preset, revisiting) {
-        (AnalysisPreset::Quick, false) => usize::MAX,
-        (AnalysisPreset::Detailed, _) => 4,
+    let balanced_parts = options.fragmentation == FragmentationMode::SemanticBalanced;
+    let recover_coverage = balanced_parts && options.preset != AnalysisPreset::Quick;
+    let review_batch = match (options.preset, revisiting, options.review_batch) {
+        (AnalysisPreset::Quick, false, _) => usize::MAX,
+        (_, _, Some(size)) => size.clamp(1, 64),
+        (AnalysisPreset::Detailed, _, None) => 4,
         _ => 8,
     };
-    let chunks = scenes::split(body, budget, &scope.paragraphs);
+    let chunks = match options.fragmentation {
+        FragmentationMode::Fixed => scenes::split(body, budget, &scope.paragraphs),
+        FragmentationMode::Semantic => scenes::split_semantic(body, budget, &scope.paragraphs),
+        FragmentationMode::SemanticDynamicProgramming => scenes::split_semantic_with(
+            body,
+            budget,
+            &scope.paragraphs,
+            scenes::SemanticAlgorithm::DynamicProgramming,
+        ),
+        FragmentationMode::SemanticEntities => scenes::split_semantic_with(
+            body,
+            budget,
+            &scope.paragraphs,
+            scenes::SemanticAlgorithm::EntityDynamicProgramming,
+        ),
+        FragmentationMode::SemanticEnsemble => scenes::split_semantic_with(
+            body,
+            budget,
+            &scope.paragraphs,
+            scenes::SemanticAlgorithm::Ensemble,
+        ),
+        FragmentationMode::SemanticBalanced => scenes::split_balanced(body, budget, &scope.paragraphs),
+    };
     if chunks.iter().all(|part| part.passages.is_empty()) {
         return Err("В выбранных главах нет текста.".into());
     }
     let chapter_headings = scenes::chapter_headings(body);
     let project = world.map(ProjectContext::new);
     let compact = local_context.is_some_and(|context| context < 8192);
-    let templates = StageTemplates::new(prompts, revisiting);
+    let templates = StageTemplates::new(prompts, revisiting, balanced_parts, options.preset);
     let mut draft = AnalysisDraft::new();
     let mut names = HashMap::<(String, String, Option<u32>), usize>::new();
+    let mut local_aliases = HashMap::<String, String>::new();
+    let mut ambiguous_aliases = HashSet::<String>::new();
     let mut facts_by_owner = HashMap::<String, Vec<usize>>::new();
     let mut links = HashSet::new();
     let mut discarded = 0;
@@ -944,6 +1204,29 @@ pub fn analyze_scoped_with_inference(
         });
         let mut base = json!({"source_id": SOURCE_KEY, "paragraphs": passages, "language": language.label(),
                 "scene": part.scene, "ends_scene": part.ends_scene});
+        if balanced_parts {
+            let ranges = if options.preset == AnalysisPreset::Quick {
+                scenes::quick_coverage_ranges(passages)
+            } else {
+                scenes::coverage_ranges(passages).map(Vec::from)
+            };
+            if let Some(ranges) = ranges {
+                base["coverage_ranges"] = json!(ranges);
+            }
+            if options.preset == AnalysisPreset::Quick {
+                let interior_quotes = scenes::quick_interior_quotes(passages);
+                if !interior_quotes.is_empty() {
+                    base["interior_quotes"] = json!(interior_quotes);
+                }
+                if let Some(quote) = scenes::quick_boundary_quote(part) {
+                    base["boundary_quote"] = json!(quote);
+                }
+                let dialogue_quotes = scenes::quick_dialogue_quotes(passages);
+                if !dialogue_quotes.is_empty() {
+                    base["dialogue_quotes"] = json!(dialogue_quotes);
+                }
+            }
+        }
         if let Some(world) = world {
             let tags: Vec<_> = world
                 .tags
@@ -969,17 +1252,32 @@ pub fn analyze_scoped_with_inference(
         }
         (base, project_cards)
     };
-    let mut prefetched = None;
+    let mut prefetched_catalogs =
+        (options.preset == AnalysisPreset::Quick && !revisiting && infer.parallel_slots() > 2)
+            .then(std::collections::VecDeque::new);
+    let mut prefetched: Option<((Value, Vec<&ProjectCard>), Result<Value, String>)> = None;
     for (index, part) in chunks.iter().enumerate() {
         let passages = &part.passages;
         let fragment = (index + 1, chunks.len());
-        let ((base, project_cards), catalog) = match prefetched.take() {
-            Some((prepared, catalog)) => (prepared, catalog),
-            None => {
-                let prepared = prepare(part);
+        let (base, project_cards, catalog) = if let Some(queue) = prefetched_catalogs.as_mut() {
+            queue.pop_front().unwrap_or_else(|| {
+                let (base, project_cards) = prepare(part);
                 let catalog =
-                    infer.complete(templates.request(PromptStage::Catalog, &prepared.0, fragment));
-                (prepared, catalog)
+                    infer.complete(templates.request(PromptStage::Catalog, &base, fragment));
+                (base, project_cards, catalog)
+            })
+        } else {
+            match prefetched.take() {
+                Some((prepared, catalog)) => (prepared.0, prepared.1, catalog),
+                None => {
+                    let prepared = prepare(part);
+                    let catalog = infer.complete(templates.request(
+                        PromptStage::Catalog,
+                        &prepared.0,
+                        fragment,
+                    ));
+                    (prepared.0, prepared.1, catalog)
+                }
             }
         };
         let catalog = catalog?;
@@ -1051,6 +1349,9 @@ pub fn analyze_scoped_with_inference(
                 })
                 .take(8)
                 .collect();
+            entry
+                .aliases
+                .retain(|alias| !conflicting_project_alias(entry.kind, alias, &claims, world));
             let mut matches = project.as_ref().map_or_else(Vec::new, |project| {
                 project.matching(entry.kind, &entry.title, &entry.aliases)
             });
@@ -1086,12 +1387,27 @@ pub fn analyze_scoped_with_inference(
                 }
                 key
             };
+            if let Some(model_key) = card.key.filter(|key| fits(key, 120)) {
+                if local_aliases
+                    .get(&model_key)
+                    .is_some_and(|existing| existing != &key)
+                {
+                    local_aliases.remove(&model_key);
+                    ambiguous_aliases.insert(model_key);
+                } else if !ambiguous_aliases.contains(&model_key) {
+                    local_aliases.insert(model_key, key.clone());
+                }
+            }
             let owner_facts = facts_by_owner.entry(key.clone()).or_default();
             for claim in claims {
-                if revisiting && already_known_claim(&draft, owner_facts, &project_cards, &key, &claim) {
+                if revisiting
+                    && already_known_claim(&draft, owner_facts, &project_cards, &key, &claim)
+                {
                     continue;
                 }
-                if !owner_facts.iter().any(|&index| draft.packet.facts[index].claim == claim)
+                if !owner_facts
+                    .iter()
+                    .any(|&index| draft.packet.facts[index].claim == claim)
                 {
                     owner_facts.push(draft.packet.facts.len());
                     let fact_key = format!("fact-{}", draft.packet.facts.len() + 1);
@@ -1105,6 +1421,7 @@ pub fn analyze_scoped_with_inference(
             add_tags(&mut draft.packet.tags, &key, card.tags, passages, world);
             cards.push(key);
         }
+        discard_conflicting_aliases(&mut draft, world);
         let mut current = HashSet::new();
         let current_records = cards
             .iter()
@@ -1112,7 +1429,6 @@ pub fn analyze_scoped_with_inference(
             .filter(|&index| current.insert(index))
             .map(|index| &draft.packet.records[index])
             .collect::<Vec<_>>();
-        let searchable = std::cell::OnceCell::new();
         let prior_records = draft
             .packet
             .records
@@ -1121,17 +1437,26 @@ pub fn analyze_scoped_with_inference(
             .rev()
             .filter(|(index, entry)| {
                 !current.contains(index)
-                    && (entry.kind == Kind::Event || {
-                        let name = catalog_key(&entry.title);
-                        searchable.get_or_init(|| passages.iter().map(|line| catalog_key(line.text)).collect::<Vec<_>>())
-                            .iter().any(|line| line.contains(&name))
-                    })
+                    && (entry.kind == Kind::Event
+                        || std::iter::once(&entry.title)
+                            .chain(&entry.aliases)
+                            .any(|name| {
+                                passages.iter().any(|line| {
+                                    super::project_context::mentions_name_part(line.text, name)
+                                })
+                            }))
             })
             .map(|(_, entry)| entry);
         let references: Vec<_> = current_records.into_iter()
             .chain(prior_records)
             .take(20)
-            .map(|entry| json!({"key":entry.key,"title":entry.title,"kind":entry.kind}))
+            .map(|entry| {
+                let model_key = local_aliases
+                    .iter()
+                    .find(|(_, actual)| actual.as_str() == entry.key.as_str())
+                    .map(|(model, _)| model);
+                json!({"key":entry.key,"title":entry.title,"kind":entry.kind,"aliases":entry.aliases,"model_key":model_key})
+            })
             .chain(project_cards.iter().filter(|entry| {
                 !cards.iter().filter_map(|key| draft.identity_choices.get(key))
                     .flatten().any(|option| option.record_id == entry.record.id)
@@ -1145,10 +1470,32 @@ pub fn analyze_scoped_with_inference(
         let mut stage_input = base.clone();
         stage_input["cards"] = json!(references);
         let chronology = templates.request(PromptStage::Chronology, &stage_input, fragment);
-        let next_part = (review_batch == usize::MAX && infer.parallel_requests())
-            .then(|| chunks.get(index + 1))
-            .flatten();
-        let mut timeline = if let Some(next_part) = next_part {
+        let next_part = ((review_batch == usize::MAX || balanced_parts)
+            && infer.parallel_requests()
+            && prefetched_catalogs.is_none())
+        .then(|| chunks.get(index + 1))
+        .flatten();
+        let mut timeline = if let Some(queue) = prefetched_catalogs.as_mut() {
+            let slots = infer.parallel_slots().min(4);
+            let queued = queue.len();
+            let mut additional = Vec::new();
+            while queued + additional.len() < slots - 1
+                && index + 1 + queued + additional.len() < chunks.len()
+            {
+                let next_index = index + 1 + queued + additional.len();
+                additional.push((next_index, prepare(&chunks[next_index])));
+            }
+            let mut requests = vec![chronology];
+            requests.extend(additional.iter().map(|(next_index, (base, _))| {
+                templates.request(PromptStage::Catalog, base, (*next_index + 1, chunks.len()))
+            }));
+            let mut results = infer.complete_group(requests).into_iter();
+            let timeline = results.next().expect("the chronology request is first");
+            for ((_, (base, project_cards)), result) in additional.into_iter().zip(results) {
+                queue.push_back((base, project_cards, result));
+            }
+            timeline?
+        } else if let Some(next_part) = next_part {
             let prepared = prepare(next_part);
             let next_catalog =
                 templates.request(PromptStage::Catalog, &prepared.0, (index + 2, chunks.len()));
@@ -1158,31 +1505,66 @@ pub fn analyze_scoped_with_inference(
         } else {
             infer.complete(chronology)?
         };
-        if let Some((tail, end)) = (revisiting || options.preset != AnalysisPreset::Quick)
-            .then(|| uncovered_tail(part, &timeline))
-            .flatten()
-        {
+        let tail = (revisiting || options.preset != AnalysisPreset::Quick)
+            .then(|| uncovered_tail(part, &timeline)).flatten();
+        let mut gaps: Vec<_> = recover_coverage
+            .then(|| uncovered_middle(passages, &timeline)).flatten().into_iter().collect();
+        if let Some((first, last)) = tail {
+            gaps.push(first..=last);
+        }
+        if let Some(first_gap) = gaps.first() {
             let mut followup = stage_input.clone();
-            followup["focus"] = json!("scene_outcome");
+            followup["focus"] = json!(if recover_coverage { "coverage_gaps" } else { "scene_outcome" });
             followup["existing_events"] = json!(array(&timeline, "events")
                 .ok()
                 .into_iter()
                 .flatten()
                 .map(|event| json!({"title":event["title"],"summary":event["summary"]}))
                 .collect::<Vec<_>>());
-            followup["outcome_target_from"] = json!(tail);
-            for paragraph in followup["paragraphs"].as_array_mut().into_iter().flatten() {
-                if paragraph["paragraph"]
-                    .as_u64()
-                    .is_some_and(|number| !(u64::from(tail)..=u64::from(end)).contains(&number))
-                {
-                    paragraph["mode"] = json!("context");
+            followup["outcome_target_from"] = json!(first_gap.start());
+            let in_gap = |paragraph| gaps.iter().any(|gap| gap.contains(&paragraph));
+            let passages_for_followup: Vec<_> = passages.iter().filter_map(|line| {
+                if in_gap(line.paragraph) {
+                    return Some(*line);
                 }
+                if recover_coverage && !gaps.iter().any(|range| {
+                    (range.start().saturating_sub(2)..=range.end().saturating_add(2))
+                        .contains(&line.paragraph)
+                }) {
+                    return None;
+                }
+                Some(Passage { mode: "context", ..*line })
+            }).collect();
+            followup["paragraphs"] = json!(passages_for_followup);
+            if recover_coverage {
+                followup["coverage_ranges"] = json!(gaps.iter()
+                    .map(|gap| [*gap.start(), *gap.end()]).collect::<Vec<_>>());
             }
             match infer.complete(templates.request(PromptStage::Chronology, &followup, fragment)) {
-                Ok(recovery) => recover_outcome(&mut timeline, &recovery, passages, tail..=end),
+                Ok(recovery) => recover_outcome(&mut timeline, &recovery, passages, &gaps, recover_coverage),
                 Err(error) => draft.notes.push(format!(
-                    "Проверка итога сцены {} завершилась ошибкой. {error}",
+                    "Проверка пропусков в сцене {} завершилась ошибкой. {error}",
+                    part.scene
+                )),
+            }
+        }
+        if options.relation_pass {
+            let mut focused = stage_input.clone();
+            focused["focus"] = json!("relationships");
+            focused["existing_events"] = timeline["events"].clone();
+            focused["existing_relations"] = timeline["relations"].clone();
+            match infer.complete(templates.request(PromptStage::Chronology, &focused, fragment)) {
+                Ok(additional) => {
+                    for field in ["relations", "review_notes"] {
+                        if let (Some(target), Some(source)) =
+                            (timeline[field].as_array_mut(), additional[field].as_array())
+                        {
+                            target.extend(source.iter().cloned());
+                        }
+                    }
+                }
+                Err(error) => draft.notes.push(format!(
+                    "Дополнительный разбор связей сцены {} завершился ошибкой. {error}",
                     part.scene
                 )),
             }
@@ -1193,9 +1575,20 @@ pub fn analyze_scoped_with_inference(
             .filter_map(|value| {
                 let key = value["key"].as_str()?.to_owned();
                 let kind = serde_json::from_value(value["kind"].clone()).ok()?;
-                Some((key.clone(), (key, kind)))
+                let mut mappings = vec![(key.clone(), (key.clone(), kind))];
+                if let Some(alias) = value["model_key"]
+                    .as_str()
+                    .filter(|alias| !ambiguous_aliases.contains(*alias))
+                {
+                    mappings.push((alias.to_owned(), (key, kind)));
+                }
+                Some(mappings)
             })
-            .collect();
+            .flatten()
+            .fold(HashMap::new(), |mut known, (key, value)| {
+                known.entry(key).or_insert(value);
+                known
+            });
         let mut anchors = Vec::new();
         let mut event_participants = HashMap::new();
         let mut participant_evidence = Vec::new();
@@ -1216,7 +1609,28 @@ pub fn analyze_scoped_with_inference(
                 discarded += 1;
                 continue;
             }
+            let time = event.time.unwrap_or_default();
+            let time_order = time
+                .order
+                .or_else(|| match time.label.as_deref() {
+                    Some(label) => super::temporal::relative_order(label),
+                    None => super::temporal::relative_order(&event.summary),
+                });
             let mut entry = entry(Kind::Event, event.title.trim(), event.summary, evidence);
+            if options.preset == AnalysisPreset::Quick
+                && !tentative(&entry.summary)
+                && !reported_qualification(&entry.summary)
+            {
+                if let Some(excerpt) = entry
+                    .evidence
+                    .iter()
+                    .find(|excerpt| reported_qualification(&excerpt.quote))
+                {
+                    entry
+                        .properties
+                        .insert("Оговорка в источнике".into(), excerpt.quote.clone());
+                }
+            }
             if let Some(status) = event.status.filter(|scope| *scope != ClaimStatus::Stated) {
                 entry
                     .properties
@@ -1227,7 +1641,7 @@ pub fn analyze_scoped_with_inference(
                     .properties
                     .insert("Источник сообщения".into(), speaker.clone());
             }
-            entry.year = event.time.calendar_year.filter(|year| {
+            entry.year = time.calendar_year.filter(|year| {
                 entry
                     .evidence
                     .iter()
@@ -1237,27 +1651,40 @@ pub fn analyze_scoped_with_inference(
                 .range(..=entry.evidence[0].paragraph)
                 .next_back()
                 .map(|(_, chapter)| *chapter);
-            if entry.year != event.time.calendar_year
-                || event
-                    .time
-                    .chapter
-                    .is_some_and(|chapter| entry.chapter != Some(chapter))
+            if entry.year != time.calendar_year
+                || time.chapter.is_some_and(|chapter| entry.chapter != Some(chapter))
             {
                 draft.notes.push(format!(
                     "«{}» — предложенный год или номер главы не виден в приведённых цитатах.",
                     entry.title
                 ));
             }
-            entry.time_label = event
-                .time
+            entry.time_label = time
                 .label
                 .filter(|label| fits(label, 240))
                 .unwrap_or_default();
+            let unsupported_year = time
+                .calendar_year
+                .or_else(|| super::temporal::years(&entry.time_label).map(|(year, _, _)| year));
+            if let Some(year) = unsupported_year.filter(|year| {
+                !entry
+                    .evidence
+                    .iter()
+                    .any(|proof| has_number(&proof.quote, *year as i64))
+            }) {
+                entry
+                    .properties
+                    .insert(UNVERIFIED_YEAR.into(), year.to_string());
+            }
             let proof = entry.evidence[0].clone();
             if let Some(prior) = project_cards.iter().find(|saved| {
-                revisiting && saved.record.kind == Kind::Event
+                revisiting
+                    && saved.record.kind == Kind::Event
                     && saved.record.source_id == scope.previous_source
-                    && entry.evidence.iter().any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
+                    && entry
+                        .evidence
+                        .iter()
+                        .any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
                     && catalog_key(&saved.record.title) == catalog_key(&entry.title)
             }) {
                 register_reference(&mut draft, prior, &proof);
@@ -1277,7 +1704,11 @@ pub fn analyze_scoped_with_inference(
                     {
                         owner_facts.push(draft.packet.facts.len());
                         let fact_key = format!("fact-{}", draft.packet.facts.len() + 1);
-                        draft.packet.facts.push(ReviewedFact { key: fact_key, record_key: key.clone(), claim });
+                        draft.packet.facts.push(ReviewedFact {
+                            key: fact_key,
+                            record_key: key.clone(),
+                            claim,
+                        });
                     }
                 }
                 add_tags(&mut draft.packet.tags, &key, event.tags, passages, world);
@@ -1285,10 +1716,14 @@ pub fn analyze_scoped_with_inference(
                 continue;
             }
             let possible_match = project_cards.iter().copied().find(|saved| {
-                revisiting && saved.record.kind == Kind::Event
+                revisiting
+                    && saved.record.kind == Kind::Event
                     && event.existing_id.as_deref() == Some(saved.key.as_str())
                     && saved.record.source_id == scope.previous_source
-                    && entry.evidence.iter().any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
+                    && entry
+                        .evidence
+                        .iter()
+                        .any(|excerpt| Some(excerpt.paragraph) == saved.record.source_paragraph)
             });
             let key = remember(entry, true, &mut draft, &mut names);
             if let Some(prior) = possible_match {
@@ -1302,7 +1737,7 @@ pub fn analyze_scoped_with_inference(
             }
             add_tags(&mut draft.packet.tags, &key, event.tags, passages, world);
             event_participants.insert(key.clone(), event.participants);
-            if let Some((relative, order)) = event.time.relative_to.zip(event.time.order) {
+            if let Some((relative, order)) = time.relative_to.zip(time_order) {
                 anchors.push((key.clone(), relative, order));
             }
             known.insert(event.key, (key.clone(), Kind::Event));
@@ -1459,11 +1894,16 @@ pub fn analyze_scoped_with_inference(
                 });
             }
         }
-        let title = |key: &str| proposal_index(key, "card-")
-            .and_then(|index| draft.packet.records.get(index))
-            .map(|record| record.title.as_str())
-            .or_else(|| draft.reference(key).map(|record| record.title.as_str()));
-        let mut card_indices: Vec<_> = cards.iter().filter_map(|key| proposal_index(key, "card-")).collect();
+        let title = |key: &str| {
+            proposal_index(key, "card-")
+                .and_then(|index| draft.packet.records.get(index))
+                .map(|record| record.title.as_str())
+                .or_else(|| draft.reference(key).map(|record| record.title.as_str()))
+        };
+        let mut card_indices: Vec<_> = cards
+            .iter()
+            .filter_map(|key| proposal_index(key, "card-"))
+            .collect();
         card_indices.sort_unstable();
         card_indices.dedup();
         let candidates: Vec<_> = draft.packet.facts[fact_start..].iter()
@@ -1567,11 +2007,35 @@ pub fn analyze_scoped_with_inference(
                 BTreeMap::new()
             };
         let mut review_base = base;
+        if let Some(input) = review_base.as_object_mut() {
+            input.remove("coverage_ranges");
+            input.remove("interior_quotes");
+            input.remove("boundary_quote");
+            input.remove("dialogue_quotes");
+        }
         if !review_subjects.is_empty() {
             review_base["review_subjects"] = json!(review_subjects);
         }
         let mut repairs = Vec::new();
-        let mut batches = candidates.chunks(review_batch);
+        let batches: Vec<Vec<Value>> = if options.review_mixed && review_batch != usize::MAX {
+            let mut ordinary = Vec::new();
+            let mut sensitive = Vec::new();
+            for candidate in &candidates {
+                if matches!(candidate["kind"].as_str(), Some("relation" | "tag")) {
+                    sensitive.push(candidate.clone());
+                } else {
+                    ordinary.push(candidate.clone());
+                }
+            }
+            ordinary
+                .chunks(review_batch.saturating_mul(2))
+                .map(<[_]>::to_vec)
+                .chain(sensitive.chunks(review_batch).map(<[_]>::to_vec))
+                .collect()
+        } else {
+            candidates.chunks(review_batch).map(<[_]>::to_vec).collect()
+        };
+        let mut batches = batches.iter();
         while let Some(batch) = batches.next() {
             if review_batch == usize::MAX {
                 for candidate in batch {
@@ -1586,21 +2050,25 @@ pub fn analyze_scoped_with_inference(
                 }
                 continue;
             }
-            let mut input = review_base.clone();
-            input["candidates"] = json!(batch);
-            let first = templates.request(PromptStage::Review, &input, fragment);
-            let (result, second) = if let Some(next_batch) =
-                infer.parallel_requests().then(|| batches.next()).flatten()
-            {
-                let mut next_input = review_base.clone();
-                next_input["candidates"] = json!(next_batch);
-                let next = templates.request(PromptStage::Review, &next_input, fragment);
-                let [result, next_result] = infer.complete_pair([first, next]);
-                (result, Some((next_batch, next_result)))
-            } else {
-                (infer.complete(first), None)
-            };
-            for (batch, result) in std::iter::once((batch, result)).chain(second) {
+            let mut group = vec![batch];
+            let slots = infer.parallel_slots().min(4);
+            if slots > 1 {
+                group.extend(batches.by_ref().take(slots - 1));
+            }
+            let inputs: Vec<_> = group
+                .iter()
+                .map(|batch| {
+                    let mut input = review_base.clone();
+                    input["candidates"] = json!(batch);
+                    input
+                })
+                .collect();
+            let requests: Vec<_> = inputs
+                .iter()
+                .map(|input| templates.request(PromptStage::Review, input, fragment))
+                .collect();
+            let results = infer.complete_group(requests);
+            for (batch, result) in group.into_iter().zip(results) {
                 let output = match result {
                     Ok(review) => review,
                     Err(error) => {
@@ -1716,6 +2184,23 @@ pub fn analyze_scoped_with_inference(
             }
         }
     }
+    if options.relation_global {
+        super::graph::reconcile(
+            &mut draft,
+            &chunks,
+            language,
+            |stage, prompt, input, schema, index, total| {
+                infer.complete(InferenceRequest {
+                    stage,
+                    prompt,
+                    input,
+                    schema,
+                    index,
+                    total,
+                })
+            },
+        );
+    }
     if discarded > 0 {
         draft.notes.push(format!("Число пропущенных предложений с неполной структурой, цитатой или участниками — {discarded}."));
     }
@@ -1731,6 +2216,35 @@ pub fn analyze_scoped_with_inference(
         draft.match_project(world);
     }
     Ok(draft)
+}
+
+pub fn reconcile_graph_with_inference(
+    body: &str,
+    language: AnalysisLanguage,
+    scope: &AnalysisScope,
+    draft: &mut AnalysisDraft,
+    infer: &mut impl AnalysisInference,
+) -> Result<(), String> {
+    let chunks = scenes::split(body, MAX_FRAGMENT_BYTES, &scope.paragraphs);
+    if chunks.iter().all(|part| part.passages.is_empty()) {
+        return Err("В выбранных главах нет текста.".into());
+    }
+    super::graph::reconcile(
+        draft,
+        &chunks,
+        language,
+        |stage, prompt, input, schema, index, total| {
+            infer.complete(InferenceRequest {
+                stage,
+                prompt,
+                input,
+                schema,
+                index,
+                total,
+            })
+        },
+    );
+    Ok(())
 }
 
 fn add_tags(
@@ -1770,6 +2284,33 @@ fn add_tags(
             evidence,
         });
     }
+}
+
+fn uncovered_middle(passages: &[Passage<'_>], timeline: &Value) -> Option<RangeInclusive<u32>> {
+    let [_, [first, last], _] = scenes::coverage_ranges(passages)?;
+    let width = last - first + 1;
+    let margin = width / 5;
+    let has_outcome = |range: RangeInclusive<u32>| {
+        array(timeline, "events").ok().into_iter().flatten()
+            .any(|event| scene_outcome(event, passages, &range))
+    };
+    if !has_outcome(first + margin..=last - margin) {
+        return Some(first..=last);
+    }
+    if width < 6 {
+        return None;
+    }
+    let midpoint = first + width / 2 - 1;
+    // Evidence from one side of a long middle does not establish coverage of its other side.
+    [(first..=midpoint, first + margin..=midpoint),
+     (midpoint + 1..=last, midpoint + 1..=last - margin)]
+        .into_iter()
+        .find_map(|(gap, interior)| {
+            let substantial = passages.iter()
+                .filter(|line| line.mode == "target" && gap.contains(&line.paragraph))
+                .map(|line| line.text.len()).sum::<usize>() >= MIN_PARTIAL_MIDDLE_BYTES;
+            (substantial && !has_outcome(interior)).then_some(gap)
+        })
 }
 
 fn uncovered_tail(part: &ScenePart<'_>, timeline: &Value) -> Option<(u32, u32)> {
@@ -1841,18 +2382,17 @@ fn recover_outcome(
     timeline: &mut Value,
     recovery: &Value,
     passages: &[Passage<'_>],
-    outcome: std::ops::RangeInclusive<u32>,
+    gaps: &[RangeInclusive<u32>],
+    keep_source_order: bool,
 ) {
     let Some(events) = timeline["events"].as_array_mut() else {
         return;
     };
-    for event in array(recovery, "events")
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter(|event| scene_outcome(event, passages, &outcome))
-        .take(2)
-    {
+    let mut remaining = vec![2; gaps.len()];
+    for event in array(recovery, "events").ok().into_iter().flatten() {
+        let Some(index) = gaps.iter().enumerate().position(|(index, gap)| {
+            remaining[index] > 0 && scene_outcome(event, passages, gap)
+        }) else { continue };
         let Some(key) = event["key"].as_str() else {
             continue;
         };
@@ -1863,7 +2403,25 @@ fn recover_outcome(
             time.remove("relative_to");
             time.remove("order");
         }
-        events.push(addition);
+        if keep_source_order {
+            let gap = &gaps[index];
+            if let Some(evidence) = addition["evidence"].as_array_mut() {
+                evidence.retain(|value| {
+                    serde_json::from_value::<Quote>(value.clone()).is_ok_and(|quote| {
+                        gap.contains(&quote.paragraph) && quote.checked(passages).is_some()
+                    })
+                });
+            }
+            let start = quotes(&addition, passages).map(|quote| quote.paragraph).min();
+            let insert_at = events.iter().position(|event| {
+                quotes(event, passages).map(|quote| quote.paragraph).min()
+                    .zip(start).is_some_and(|(existing, recovered)| existing > recovered)
+            }).unwrap_or(events.len());
+            events.insert(insert_at, addition);
+        } else {
+            events.push(addition);
+        }
+        remaining[index] -= 1;
     }
 }
 
@@ -1882,7 +2440,7 @@ fn review_evidence(evidence: &[Excerpt], passages: &[Passage<'_>]) -> Vec<Value>
         .collect()
 }
 
-fn decision_for<'a>(output: &'a Value, key: &str) -> Option<&'a Value> {
+pub(super) fn decision_for<'a>(output: &'a Value, key: &str) -> Option<&'a Value> {
     let mut decisions = output
         .get("decisions")?
         .as_array()?
@@ -1891,7 +2449,11 @@ fn decision_for<'a>(output: &'a Value, key: &str) -> Option<&'a Value> {
     decisions.next().filter(|_| decisions.next().is_none())
 }
 
-fn verified(candidate: &Value, decision: Option<&Value>, passages: &[Passage<'_>]) -> bool {
+pub(super) fn verified(
+    candidate: &Value,
+    decision: Option<&Value>,
+    passages: &[Passage<'_>],
+) -> bool {
     decision.is_some_and(|entry| {
         entry["decision"] == "accept"
             && !wrong_subject(candidate, Some(entry))
@@ -1975,6 +2537,16 @@ fn tentative(text: &str) -> bool {
             })
 }
 
+fn reported_qualification(text: &str) -> bool {
+    let text = catalog_key(text);
+    [
+        "мне показалось", "мне кажется", "я предположил", "я предположила",
+        "it seemed to me", "it seems to me", "my impression was", "i guessed",
+    ]
+    .into_iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 fn tentative_context(text: &str, quote: &str) -> bool {
     const BOUNDARY: [char; 6] = ['.', '!', '?', '…', ';', '\n'];
     text.match_indices(quote).any(|(start, _)| {
@@ -1998,7 +2570,9 @@ fn apply_review(
         let decision = decision_for(output, key);
         let status = match decision.and_then(|entry| entry["decision"].as_str()) {
             Some("accept") if verified(item, decision, passages) => "Модель подтвердила",
-            Some("accept") if wrong_subject(item, decision) => "Модель указала, что сведение относится к другой карточке",
+            Some("accept") if wrong_subject(item, decision) => {
+                "Модель указала, что сведение относится к другой карточке"
+            }
             Some("accept") => stated_fact_issue(item, passages)
                 .unwrap_or("В решении модели нет проверяемой цитаты. Нужна проверка автором"),
             Some("reject") => "Модель предлагает отклонить",
@@ -2112,6 +2686,7 @@ fn contains_name(text: &str, name: &str) -> bool {
 fn has_number(text: &str, expected: i64) -> bool {
     text.split(|character: char| !character.is_ascii_digit() && character != '-')
         .any(|token| token.parse::<i64>() == Ok(expected))
+        || super::temporal::spelled_number(text).is_some_and(|year| year == expected)
 }
 
 fn entry(kind: Kind, title: &str, summary: String, evidence: Vec<Excerpt>) -> ReviewedRecord {
@@ -2129,6 +2704,131 @@ fn entry(kind: Kind, title: &str, summary: String, evidence: Vec<Excerpt>) -> Re
         chapter: None,
         relative: None,
         evidence,
+    }
+}
+
+fn conflicting_project_alias(
+    kind: Kind,
+    alias: &str,
+    claims: &[Claim],
+    world: Option<&World>,
+) -> bool {
+    let alias = super::maintenance::name_key(alias);
+    world.is_some_and(|world| {
+        world
+            .records
+            .iter()
+            .filter(|record| {
+                !record.archived
+                    && record.kind == kind
+                    && super::maintenance::name_key(&record.title) == alias
+            })
+            .any(|record| {
+                conflicting_claims(claims.iter(), record.facts.iter().map(|fact| &fact.claim))
+            })
+    })
+}
+
+fn conflicting_claims<'a>(
+    left: impl IntoIterator<Item = &'a Claim>,
+    right: impl IntoIterator<Item = &'a Claim>,
+) -> bool {
+    let right: Vec<_> = right.into_iter().collect();
+    left.into_iter().any(|left| {
+        right
+            .iter()
+            .any(|right| super::maintenance::invariant_claim_conflict(left, right))
+    })
+}
+
+pub fn discard_conflicting_aliases(draft: &mut AnalysisDraft, world: Option<&World>) {
+    let mut by_name = HashMap::<(String, String), Vec<usize>>::new();
+    for (index, record) in draft.packet.records.iter().enumerate() {
+        by_name
+            .entry((
+                record.kind.as_str().into(),
+                super::maintenance::name_key(&record.title),
+            ))
+            .or_default()
+            .push(index);
+    }
+    let mut facts = HashMap::<&str, Vec<&Claim>>::new();
+    for fact in &draft.packet.facts {
+        facts
+            .entry(fact.record_key.as_str())
+            .or_default()
+            .push(&fact.claim);
+    }
+    let mut conflicts = Vec::new();
+    for (index, record) in draft.packet.records.iter().enumerate() {
+        let own = facts
+            .get(record.key.as_str())
+            .map_or(&[][..], Vec::as_slice);
+        for alias in &record.aliases {
+            let name = (
+                record.kind.as_str().into(),
+                super::maintenance::name_key(alias),
+            );
+            let draft_conflict = by_name.get(&name).is_some_and(|matches| {
+                matches.iter().any(|other| {
+                    *other != index
+                        && conflicting_claims(
+                            own.iter().copied(),
+                            facts
+                                .get(draft.packet.records[*other].key.as_str())
+                                .map_or(&[][..], Vec::as_slice)
+                                .iter()
+                                .copied(),
+                        )
+                })
+            });
+            let project_conflict = world.and_then(|world| {
+                world
+                    .records
+                    .iter()
+                    .filter(|candidate| {
+                        !candidate.archived
+                            && candidate.kind == record.kind
+                            && super::maintenance::name_key(&candidate.title) == name.1
+                    })
+                    .find(|candidate| {
+                        conflicting_claims(
+                            own.iter().copied(),
+                            candidate.facts.iter().map(|fact| &fact.claim),
+                        )
+                    })
+            });
+            if draft_conflict || project_conflict.is_some() {
+                conflicts.push((
+                    record.key.clone(),
+                    alias.clone(),
+                    project_conflict.map(|candidate| candidate.id.clone()),
+                ));
+            }
+        }
+    }
+    for (key, alias, project_id) in conflicts {
+        if let Some(record) = draft
+            .packet
+            .records
+            .iter_mut()
+            .find(|record| record.key == key)
+        {
+            record.aliases.retain(|name| {
+                super::maintenance::name_key(name) != super::maintenance::name_key(&alias)
+            });
+        }
+        if let Some(project_id) = project_id {
+            if let Some(choices) = draft.identity_choices.get_mut(&key) {
+                choices.retain(|choice| choice.record_id != project_id);
+            }
+        }
+        if let Some(record) = draft.packet.records.iter().find(|record| record.key == key) {
+            draft.notes.push(format!(
+                "Псевдоним «{alias}» карточки «{}» исключён: подтверждённые свойства сущностей конфликтуют.",
+                record.title
+            ));
+        }
     }
 }
 
@@ -2227,7 +2927,7 @@ fn list(items: Value, limit: usize) -> Value {
     json!({"type":"array","items":items,"maxItems":limit})
 }
 
-fn schema(stage: PromptStage) -> Value {
+fn schema(stage: PromptStage, quick: bool) -> Value {
     let string = json!({"type":"string"});
     let nullable = json!({"type":["string","null"]});
     let integer = json!({"type":["integer","null"]});
@@ -2275,12 +2975,17 @@ fn schema(stage: PromptStage) -> Value {
             let time = object(
                 json!({"calendar_year":integer,"chapter":integer,"label":nullable,"relative_to":nullable,
                 "order":{"enum":["before","after",null]}}),
-                &[],
+                &["order"],
             );
+            let required: &[&str] = if quick {
+                &["key", "title", "summary", "evidence"]
+            } else {
+                &["key", "title", "summary", "time", "evidence"]
+            };
             let event = object(
                 json!({"key":string,"existing_id":nullable,"clarification":nullable,"title":string,"summary":string,"participants":list(string.clone(), 8),
                 "time":time,"status":status,"attributed_to":nullable,"evidence":evidence,"tags":tags}),
-                &["key", "title", "summary", "time", "evidence"],
+                required,
             );
             let edge = object(
                 json!({"from":string,"to":string,"label":string,"directed":{"type":"boolean"},
@@ -2328,8 +3033,132 @@ mod tests {
     use crate::model::{Project, Record, Relation, Timing};
 
     #[test]
+    fn chronology_schema_requires_an_explicit_order_field() {
+        let chronology_schema = schema(PromptStage::Chronology, false);
+        let required = chronology_schema["properties"]["events"]["items"]["properties"]["time"]
+            ["required"]
+            .as_array()
+            .unwrap();
+        assert!(required.contains(&json!("order")), "{required:?}");
+    }
+
+    #[test]
+    fn default_analysis_options_keep_the_checkpoint_payload_stable() {
+        assert_eq!(
+            serde_json::to_value(AnalysisOptions::default()).unwrap(),
+            json!({"preset":"balanced","fragment_kib":null})
+        );
+        let legacy: AnalysisOptions = serde_json::from_value(
+            json!({"preset":"balanced","fragment_kib":null}),
+        ).unwrap();
+        assert_eq!(legacy.fragmentation, FragmentationMode::Fixed);
+        let enabled = AnalysisOptions {
+            fragment_limit_kib: Some(24),
+            fragmentation: FragmentationMode::SemanticDynamicProgramming,
+            review_batch: Some(16),
+            review_mixed: true,
+            relation_pass: true,
+            parallel_slots: Some(4),
+            ..AnalysisOptions::default()
+        };
+        let value = serde_json::to_value(enabled).unwrap();
+        assert_eq!(value["fragment_limit_kib"], 24);
+        assert_eq!(value["fragmentation"], "semantic_dynamic_programming");
+        assert_eq!(value["review_batch"], 16);
+        assert_eq!(value["review_mixed"], true);
+        assert_eq!(value["relation_pass"], true);
+        assert_eq!(value["parallel_slots"], 4);
+    }
+
+    #[test]
+    fn accepts_a_spelled_year_but_does_not_invent_the_next_calendar_year() {
+        let arrival = "В тысяча девятьсот девяносто девятом году Мира приехала в город.";
+        let letter = "На следующий год Мира получила письмо.";
+        let draft = analyze_with_options(
+            &format!("{arrival}\n{letter}"),
+            &PromptOverrides::default(),
+            None,
+            None,
+            AnalysisLanguage::Russian,
+            AnalysisOptions {
+                preset: AnalysisPreset::Quick,
+                ..AnalysisOptions::default()
+            },
+            |stage, _, _, _, _, _| {
+                Ok(match stage {
+                    PromptStage::Catalog => json!({"cards":[]}),
+                    PromptStage::Chronology => json!({"events":[
+                        {"key":"arrival","title":"Приезд","summary":"Мира приехала в город.",
+                            "time":{"calendar_year":1999,"label":"тысяча девятьсот девяносто девятый год","order":null},
+                            "evidence":[{"source_id":"source","paragraph":1,"quote":arrival}]},
+                        {"key":"letter","title":"Письмо","summary":"Мира получила письмо.",
+                            "time":{"label":"2000 год","order":null},
+                            "evidence":[{"source_id":"source","paragraph":2,"quote":letter}]}
+                    ],"relations":[]}),
+                    PromptStage::Review => panic!("quick analysis made a review request"),
+                })
+            },
+        )
+        .unwrap();
+        let arrival = draft
+            .packet
+            .records
+            .iter()
+            .find(|record| record.title == "Приезд")
+            .unwrap();
+        assert_eq!(arrival.year, Some(1999));
+        assert!(!arrival.properties.contains_key(UNVERIFIED_YEAR));
+        let letter = draft
+            .packet
+            .records
+            .iter()
+            .find(|record| record.title == "Письмо")
+            .unwrap();
+        assert_eq!(letter.year, None);
+        assert_eq!(
+            letter.properties.get(UNVERIFIED_YEAR).map(String::as_str),
+            Some("2000")
+        );
+    }
+
+    #[test]
+    fn conflicting_aliases_are_removed_without_losing_entities_or_facts() {
+        let body = "Sugar drink contains sugar. Herbal drink contains herbs.";
+        let proof = json!({"source_id":"source","paragraph":1,"quote":body});
+        let draft = analyze(
+            body,
+            &PromptOverrides::default(),
+            8192,
+            None,
+            |stage, _, _, _, _, _| {
+                Ok(match stage {
+                    PromptStage::Catalog => json!({"cards":[
+                    {"kind":"lore","title":"Sugar drink","aliases":["Herbal drink"],"facts":[
+                        {"field":"composition","value":"sugar","status":"stated","evidence":[proof]}
+                    ]},
+                    {"kind":"lore","title":"Herbal drink","aliases":[],"facts":[
+                        {"field":"composition","value":"herbs","status":"stated","evidence":[proof]}
+                    ]}
+                ],"review_notes":[]}),
+                    PromptStage::Chronology => {
+                        json!({"events":[],"relations":[],"review_notes":[]})
+                    }
+                    PromptStage::Review => json!({"decisions":[],"unresolved":[]}),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(draft.packet.records.len(), 2);
+        assert_eq!(draft.packet.facts.len(), 2);
+        assert!(draft.packet.records[0].aliases.is_empty());
+        assert!(draft.packet.records[1].aliases.is_empty());
+        assert!(draft.notes.iter().any(|note| note.contains("конфликт")));
+    }
+
+    #[test]
     fn keeps_shared_review_text_before_the_varying_candidates() {
-        let payload = json!({"paragraphs":[{"text":"An archived letter."}], "candidates":[{"key":"fact-1"}]});
+        let payload =
+            json!({"paragraphs":[{"text":"An archived letter."}], "candidates":[{"key":"fact-1"}]});
         let mut next = payload.clone();
         next["candidates"][0]["key"] = json!("fact-2");
         let first = request_json(&payload).unwrap();
@@ -2342,11 +3171,40 @@ mod tests {
     }
 
     #[test]
+    fn quick_preserves_a_report_qualification_from_verified_event_evidence() {
+        let qualification = "It seemed to me that the gate was locked.";
+        let body = format!("The keeper turned the lamp off.\n{qualification}");
+        let draft = analyze_with_options(
+            &body,
+            &PromptOverrides::default(),
+            None,
+            None,
+            AnalysisLanguage::English,
+            AnalysisOptions { preset: AnalysisPreset::Quick, ..AnalysisOptions::default() },
+            |stage, _, _, _, _, _| match stage {
+                PromptStage::Catalog => Ok(json!({"cards":[]})),
+                PromptStage::Chronology => Ok(json!({"events":[{
+                    "key":"gate", "title":"The keeper reports that the gate is locked",
+                    "summary":"The keeper turns off the lamp and says that the gate is locked.",
+                    "evidence":[
+                        {"source_id":"source","paragraph":1,"quote":"The keeper turned the lamp off."},
+                        {"source_id":"source","paragraph":2,"quote":qualification}
+                    ]
+                }],"relations":[]})),
+                PromptStage::Review => panic!("quick analysis made a review request"),
+            },
+        ).unwrap();
+        let event = &draft.packet.records[0];
+        assert_eq!(event.properties["Оговорка в источнике"], qualification);
+        assert!(!event.properties.contains_key("Статус сведений"));
+    }
+
+    #[test]
     fn warns_about_tentative_citations_without_a_review_request_in_quick() {
         let body = "Perrin suspected that Iona Reed sold the map. Iona Reed works at the archive.";
         let draft = analyze_with_options(
             body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
-            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None, ..AnalysisOptions::default() },
             |stage, _, _, _, _, _| match stage {
                 PromptStage::Catalog => Ok(json!({"cards":[{
                     "kind":"character","title":"Iona Reed","aliases":[],
@@ -2375,12 +3233,45 @@ mod tests {
         #[derive(Default)]
         struct TestInference {
             pairs: Vec<[(PromptStage, usize); 2]>,
+            groups: Vec<Vec<(PromptStage, usize)>>,
             parallel: bool,
+            slots: usize,
         }
 
         impl AnalysisInference for TestInference {
             fn parallel_requests(&self) -> bool {
                 self.parallel
+            }
+
+            fn parallel_slots(&self) -> usize {
+                if self.parallel {
+                    self.slots.max(2)
+                } else {
+                    1
+                }
+            }
+
+            fn complete_group(
+                &mut self,
+                requests: Vec<InferenceRequest<'_>>,
+            ) -> Vec<Result<Value, String>> {
+                if requests.len() == 2 {
+                    let requests: [InferenceRequest<'_>; 2] = match requests.try_into() {
+                        Ok(requests) => requests,
+                        Err(_) => unreachable!(),
+                    };
+                    return self.complete_pair(requests).into_iter().collect();
+                }
+                self.groups.push(
+                    requests
+                        .iter()
+                        .map(|request| (request.stage, request.index))
+                        .collect(),
+                );
+                requests
+                    .into_iter()
+                    .map(|request| self.complete(request))
+                    .collect()
             }
 
             fn complete_pair(
@@ -2434,6 +3325,7 @@ mod tests {
                 AnalysisOptions {
                     preset: AnalysisPreset::Quick,
                     fragment_kib: None,
+                    ..AnalysisOptions::default()
                 },
                 &AnalysisScope::default(),
                 infer,
@@ -2454,17 +3346,40 @@ mod tests {
             ]
         );
         assert_eq!(json!(draft.packet), json!(serial.packet));
+        let mut grouped = TestInference {
+            parallel: true,
+            slots: 4,
+            ..Default::default()
+        };
+        let grouped_draft = run(&mut grouped);
+        assert_eq!(
+            grouped.groups,
+            [
+                vec![(Chronology, 1), (Catalog, 2), (Catalog, 3)],
+                vec![(Chronology, 2)],
+                vec![(Chronology, 3)],
+            ]
+        );
+        assert!(grouped.pairs.is_empty());
+        assert_eq!(json!(grouped_draft.packet), json!(serial.packet));
     }
 
     #[test]
     fn keeps_a_returning_character_available_after_twenty_other_events() {
-        let body = (1..=24).map(|chapter| {
-            let subject = if matches!(chapter, 1 | 24) { "Iona Reed" } else { "The clerk" };
-            format!("Chapter {chapter}\n{subject} sealed the report.")
-        }).collect::<Vec<_>>().join("\n");
+        let body = (1..=24)
+            .map(|chapter| {
+                let subject = if matches!(chapter, 1 | 24) {
+                    "Iona Reed"
+                } else {
+                    "The clerk"
+                };
+                format!("Chapter {chapter}\n{subject} sealed the report.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let draft = analyze_with_options(
             &body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
-            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None, ..AnalysisOptions::default() },
             |stage, _, input, _, index, _| {
                 let iona = matches!(index, 1 | 24);
                 let proof = json!({"source_id":"source","paragraph":index * 2,
@@ -2512,16 +3427,33 @@ mod tests {
         assert!(book.len() > 8 * 1024 * 1024);
         let folder = tempfile::tempdir().unwrap();
         let archive = crate::storage::Archive::new(folder.path().to_owned()).unwrap();
-        let project = archive.create("Long book".into(), String::new(), false).unwrap();
-        let source = archive.import_source(&project.id, "Three hundred chapters".into(), book).unwrap();
+        let project = archive
+            .create("Long book".into(), String::new(), false)
+            .unwrap();
+        let source = archive
+            .import_source(&project.id, "Three hundred chapters".into(), book)
+            .unwrap();
         let source = archive.source(&project.id, &source.id).unwrap();
-        let chapter = super::super::chapters::select(&super::super::chapters::find(&source.body), "300").unwrap();
+        let chapter =
+            super::super::chapters::select(&super::super::chapters::find(&source.body), "300")
+                .unwrap();
         let final_paragraph = 299 * 33 + 2;
         assert_eq!(chapter, [final_paragraph - 1..=final_paragraph]);
         let draft = analyze_scoped(
-            &source.body, &PromptOverrides::default(), None, None, AnalysisLanguage::English,
-            AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
-            &AnalysisScope { paragraphs: chapter, previous_source: None },
+            &source.body,
+            &PromptOverrides::default(),
+            None,
+            None,
+            AnalysisLanguage::English,
+            AnalysisOptions {
+                preset: AnalysisPreset::Quick,
+                fragment_kib: None,
+                ..AnalysisOptions::default()
+            },
+            &AnalysisScope {
+                paragraphs: chapter,
+                previous_source: None,
+            },
             |stage, _, input, _, index, total| {
                 assert_eq!((index, total), (1, 1));
                 assert_eq!(input["paragraphs"].as_array().unwrap().len(), 2);
@@ -2534,18 +3466,25 @@ mod tests {
                     PromptStage::Review => panic!("quick analysis made a review request"),
                 })
             },
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(draft.packet.records[0].chapter, Some(300));
-        assert_eq!(draft.packet.records[0].evidence[0].paragraph, final_paragraph);
+        assert_eq!(
+            draft.packet.records[0].evidence[0].paragraph,
+            final_paragraph
+        );
     }
 
     #[test]
     fn revisits_the_selected_chapter_and_appends_corrections_to_the_same_source() {
         let temp = tempfile::tempdir().unwrap();
         let archive = crate::storage::Archive::new(temp.path().to_owned()).unwrap();
-        let project = archive.create("Liren".into(), String::new(), false).unwrap();
+        let project = archive
+            .create("Liren".into(), String::new(), false)
+            .unwrap();
         let body = "Глава первая. Ворота\nМира ждала у ворот.\n\nГлава вторая. Весть\nМира Вейл сообщила, что гонец, возможно, исчез.\nОна узнала о гонце от Тарена.";
-        let proof = json!({"paragraph":4,"quote":"Мира Вейл сообщила, что гонец, возможно, исчез."});
+        let proof =
+            json!({"paragraph":4,"quote":"Мира Вейл сообщила, что гонец, возможно, исчез."});
         let old: ReviewedAnalysis = serde_json::from_value(json!({
             "records":[
                 {"key":"mira","kind":"character","title":"Мира Вейл","summary":"","subcategory":"Герои","evidence":[proof]},
@@ -2556,7 +3495,9 @@ mod tests {
             }}],
             "relations":[]
         })).unwrap();
-        let source = archive.apply_reviewed_analysis(&project.id, "Том".into(), body.into(), old).unwrap();
+        let source = archive
+            .apply_reviewed_analysis(&project.id, "Том".into(), body.into(), old)
+            .unwrap();
         let world = archive.world(&project.id).unwrap();
         let mut reviewed = false;
         let draft = analyze_scoped(
@@ -2595,16 +3536,81 @@ mod tests {
         assert!(reviewed);
         assert!(draft.packet.records.is_empty());
         assert_eq!(draft.packet.facts.len(), 2);
-        let selected = draft.selected(&HashSet::from(["fact-1".into(), "fact-2".into()])).unwrap();
-        let applied = archive.append_reviewed_analysis_to_source(
-            &project.id, &source.source_id, body.into(), selected,
-        ).unwrap();
+        let selected = draft
+            .selected(&HashSet::from(["fact-1".into(), "fact-2".into()]))
+            .unwrap();
+        let applied = archive
+            .append_reviewed_analysis_to_source(
+                &project.id,
+                &source.source_id,
+                body.into(),
+                selected,
+            )
+            .unwrap();
         assert_eq!(applied.source_id, source.source_id);
         let updated = archive.world(&project.id).unwrap();
         assert_eq!(updated.sources.len(), 1);
         assert_eq!(updated.records.len(), 2);
-        assert_eq!(updated.records.iter().map(|record| record.facts.len()).sum::<usize>(), 3);
-        assert!(updated.records.iter().flat_map(|record| &record.facts).all(|fact| fact.claim.evidence[0].paragraph == 4));
+        assert_eq!(
+            updated
+                .records
+                .iter()
+                .map(|record| record.facts.len())
+                .sum::<usize>(),
+            3
+        );
+        assert!(updated
+            .records
+            .iter()
+            .flat_map(|record| &record.facts)
+            .all(|fact| fact.claim.evidence[0].paragraph == 4));
+    }
+
+    #[test]
+    fn restores_relative_order_from_explicit_label_when_order_is_missing() {
+        let body = "Мира появилась через час после падения башни.";
+        let draft = analyze(body, &PromptOverrides::default(), 8192, None, |stage, _, _, _, _, _| {
+            Ok(match stage {
+                PromptStage::Catalog => json!({"cards":[],"review_notes":[]}),
+                PromptStage::Chronology => json!({
+                    "events":[
+                        {"key":"fall","title":"Падение башни","summary":"Башня упала","time":{},"evidence":[{"source_id":"source","paragraph":1,"quote":body}]},
+                        {"key":"return","title":"Возвращение Миры","summary":"Мира появилась через час после падения башни","time":{"label":"через час после падения башни","relative_to":"fall"},"evidence":[{"source_id":"source","paragraph":1,"quote":body}]},
+                        {"key":"aftermath","title":"Последствия падения башни","summary":"Мира вернулась через час после падения башни","time":{"relative_to":"fall"},"evidence":[{"source_id":"source","paragraph":1,"quote":body}]}
+                    ],
+                    "relations":[],
+                    "review_notes":[]
+                }),
+                PromptStage::Review => json!({"decisions":[],"unresolved":[]}),
+            })
+        }).unwrap();
+        assert_eq!(draft.packet.records.len(), 3);
+        for event in &draft.packet.records[1..] {
+            let relative = event.relative.as_ref().unwrap();
+            assert_eq!(relative.key, "card-1");
+            assert_eq!(relative.order, RelativeOrder::After);
+        }
+    }
+
+    #[test]
+    fn does_not_infer_relative_order_from_anchor_alone() {
+        let body = "Костя вышел из квартиры 25 июня 2026 года.";
+        let draft = analyze(body, &PromptOverrides::default(), 8192, None, |stage, _, _, _, _, _| {
+            Ok(match stage {
+                PromptStage::Catalog => json!({"cards":[],"review_notes":[]}),
+                PromptStage::Chronology => json!({
+                    "events":[
+                        {"key":"fall","title":"Падение башни","summary":"Башня упала","time":{},"evidence":[{"source_id":"source","paragraph":1,"quote":body}]},
+                        {"key":"return","title":"Выход из квартиры","summary":"Костя вышел из квартиры","time":{"label":"25 июня 2026 года","relative_to":"fall"},"evidence":[{"source_id":"source","paragraph":1,"quote":body}]}
+                    ],
+                    "relations":[],
+                    "review_notes":[]
+                }),
+                PromptStage::Review => json!({"decisions":[],"unresolved":[]}),
+            })
+        }).unwrap();
+        assert_eq!(draft.packet.records.len(), 2);
+        assert!(draft.packet.records[1].relative.is_none());
     }
 
     #[test]
@@ -2688,46 +3694,87 @@ mod tests {
         let archive = Archive::new(root.clone()).unwrap();
         let project = archive.create("World".into(), "".into(), false).unwrap();
         let mut item = SavedDraft {
-            id: "analysis-1".into(), title: "Chapter one".into(), body: body.into(), source_id: None,
-            draft, excluded: HashSet::new(), saved: HashSet::new(), resolved: HashMap::new(),
+            id: "analysis-1".into(),
+            title: "Chapter one".into(),
+            body: body.into(),
+            source_id: None,
+            draft,
+            excluded: HashSet::new(),
+            saved: HashSet::new(),
+            resolved: HashMap::new(),
         };
         assert_eq!(item.draft.packet.records.len(), 2);
         assert_eq!(item.draft.packet.relations.len(), 1);
         item.draft.notes.push("Keep these review notes".into());
         archive.create_analysis_draft(&project.id, &item).unwrap();
         let excluded = HashSet::from(["card-2".into()]);
-        archive.set_analysis_excluded(&project.id, &item.id, &excluded).unwrap();
-        let keys = item.draft.ready_keys(HashSet::from(["card-1".into(), "link-1".into()]), &[]);
+        archive
+            .set_analysis_excluded(&project.id, &item.id, &excluded)
+            .unwrap();
+        let keys = item
+            .draft
+            .ready_keys(HashSet::from(["card-1".into(), "link-1".into()]), &[]);
         assert_eq!(keys, HashSet::from(["card-1".into()]));
         let reviewed = item.draft.selected(&keys).unwrap();
-        let first = archive.apply_analysis_draft(&project.id, &item, reviewed.clone(), &keys).unwrap();
-        assert!(archive.apply_analysis_draft(&project.id, &item, reviewed, &keys).is_err());
+        let first = archive
+            .apply_analysis_draft(&project.id, &item, reviewed.clone(), &keys)
+            .unwrap();
+        assert!(archive
+            .apply_analysis_draft(&project.id, &item, reviewed, &keys)
+            .is_err());
         drop(archive);
         let archive = Archive::new(root).unwrap();
         let item = archive.analysis_draft(&project.id, &item.id).unwrap();
         assert_eq!(item.excluded, excluded);
         assert_eq!(item.saved, keys);
         assert_eq!(item.source_id.as_deref(), Some(first.source_id.as_str()));
-        assert!(item.draft.notes.iter().any(|note| note == "Keep these review notes"));
+        assert!(item
+            .draft
+            .notes
+            .iter()
+            .any(|note| note == "Keep these review notes"));
         let saved_card = &item.draft.packet.records[0];
         let resolved = [ReviewedReference {
-            key: saved_card.key.clone(), record_id: item.resolved[&saved_card.key].clone(),
-            kind: saved_card.kind, title: saved_card.title.clone(), evidence: saved_card.evidence[0].clone(),
+            key: saved_card.key.clone(),
+            record_id: item.resolved[&saved_card.key].clone(),
+            kind: saved_card.kind,
+            title: saved_card.title.clone(),
+            evidence: saved_card.evidence[0].clone(),
         }];
-        let keys = item.draft.ready_keys(HashSet::from(["card-2".into(), "link-1".into()]), &resolved);
+        let keys = item
+            .draft
+            .ready_keys(HashSet::from(["card-2".into(), "link-1".into()]), &resolved);
         let reviewed = item.draft.selected_with_resolved(&keys, &resolved).unwrap();
-        let second = archive.apply_analysis_draft(&project.id, &item, reviewed, &keys).unwrap();
+        let second = archive
+            .apply_analysis_draft(&project.id, &item, reviewed, &keys)
+            .unwrap();
         assert_eq!(first.source_id, second.source_id);
         let world = archive.world(&project.id).unwrap();
-        assert_eq!((world.records.len(), world.relations.len(), world.sources.len()), (2, 1, 1));
+        assert_eq!(
+            (
+                world.records.len(),
+                world.relations.len(),
+                world.sources.len()
+            ),
+            (2, 1, 1)
+        );
         let package = folder.path().join("with-draft.writerproj");
-        archive.export_package(&project.id, &package, serde_json::Value::Null).unwrap();
+        archive
+            .export_package(&project.id, &package, serde_json::Value::Null)
+            .unwrap();
         let target = Archive::new(folder.path().join("recipient")).unwrap();
         let imported = target.import_project(&package).unwrap();
-        let item = target.analysis_draft(&imported.project.id, &item.id).unwrap();
+        let item = target
+            .analysis_draft(&imported.project.id, &item.id)
+            .unwrap();
         assert_eq!(item.saved.len(), 3);
-        target.delete_analysis_draft(&imported.project.id, &item.id).unwrap();
-        assert!(target.analysis_drafts(&imported.project.id).unwrap().is_empty());
+        target
+            .delete_analysis_draft(&imported.project.id, &item.id)
+            .unwrap();
+        assert!(target
+            .analysis_drafts(&imported.project.id)
+            .unwrap()
+            .is_empty());
         assert_eq!(target.world(&imported.project.id).unwrap().records.len(), 2);
     }
 
@@ -2747,12 +3794,96 @@ mod tests {
     }
 
     #[test]
-    fn uses_twelve_kib_fragments_from_40k_context() {
+    fn prior_card_remains_available_by_a_shortened_name() {
+        let body = format!(
+            "Чёрный куб поглощает страх.\n\n{}\n\nКуб передан Игорю.",
+            "Другой разговор. ".repeat(80)
+        );
+        let scope = AnalysisScope {
+            paragraphs: vec![1..=1, 3..=3],
+            previous_source: None,
+        };
+        let mut checked = false;
+        analyze_scoped(
+            &body,
+            &PromptOverrides::default(),
+            Some(40960),
+            None,
+            AnalysisLanguage::Source,
+            AnalysisOptions {
+                preset: AnalysisPreset::Quick,
+                fragment_kib: Some(12),
+                parallel_slots: Some(1),
+                ..AnalysisOptions::default()
+            },
+            &scope,
+            |stage, _, input, _, index, _| {
+                match stage {
+                    PromptStage::Catalog => {
+                        if input["paragraphs"][0]["paragraph"] == 1 {
+                            Ok(json!({"cards":[{
+                                "kind":"lore","title":"Чёрный куб","aliases":[],
+                                "facts":[{"field":"Способность","value":"поглощает страх","status":"stated",
+                                    "evidence":[{"source_id":"source","paragraph":1,"quote":"Чёрный куб поглощает страх."}]
+                                }]
+                            }],"review_notes":[]}))
+                        } else {
+                            Ok(json!({"cards":[],"review_notes":[]}))
+                        }
+                    }
+                    PromptStage::Chronology => {
+                        if index == 2 {
+                            checked = true;
+                            let cards = input["cards"].as_array().unwrap();
+                            assert!(cards.iter().any(|card| card["key"] == "card-1"));
+                            assert!(cards.iter().any(|card| card["title"] == "Чёрный куб"));
+                        }
+                        Ok(json!({"events":[],"relations":[],"review_notes":[]}))
+                    }
+                    PromptStage::Review => Ok(json!({"decisions":[],"unresolved":[]})),
+                }
+            },
+        )
+        .unwrap();
+        assert!(checked);
+    }
+
+    #[test]
+    fn model_card_keys_resolve_only_when_unambiguous() {
+        let body = "Рассказчик передал Игорю куб.";
+        let run = |first: &str, second: &str| {
+            let proof = json!({"source_id":"source","paragraph":1,"quote":body});
+            analyze(body, &PromptOverrides::default(), 8192, None, |stage, _, _, _, _, _| {
+                let card = |key, title| {
+                    json!({"key":key,"kind":"character","title":title,"aliases":[],"facts":[{
+                        "field":"Действие","value":"передаёт куб","status":"stated","evidence":[proof.clone()]
+                    }]})
+                };
+                Ok(match stage {
+                    PromptStage::Catalog => json!({"cards":[card(first, "Рассказчик"), card(second, "Игорь")],"review_notes":[]}),
+                    PromptStage::Chronology => json!({"events":[],"relations":[{
+                        "from":first,"to":second,"label":"передаёт куб","directed":true,
+                        "end_status":"unknown","evidence":[proof]
+                    }],"review_notes":[]}),
+                    PromptStage::Review => json!({"decisions":[],"unresolved":[]}),
+                })
+            }).unwrap()
+        };
+        let draft = run("narrator", "igor");
+        assert_eq!(draft.packet.relations.len(), 1);
+        assert_eq!(draft.packet.relations[0].from, "card-1");
+        assert_eq!(draft.packet.relations[0].to, "card-2");
+        assert!(run("shared", "shared").packet.relations.is_empty());
+    }
+
+    #[test]
+    fn uses_sixteen_kib_fragments_from_40k_context() {
         for (context, repetitions, expected_parts) in [
             (32 * 1024, 512, 2),
             (40 * 1024, 512, 1),
-            (40 * 1024, 700, 2),
-            (64 * 1024, 700, 2),
+            (40 * 1024, 700, 1),
+            (40 * 1024, 1000, 2),
+            (64 * 1024, 1000, 2),
         ] {
             let body = "Картограф ".repeat(repetitions);
             let mut catalog_parts = 0;
@@ -2800,6 +3931,7 @@ mod tests {
                 AnalysisOptions {
                     preset: AnalysisPreset::Quick,
                     fragment_kib: Some(fragment_kib),
+                    ..AnalysisOptions::default()
                 },
                 |stage, _, input, _, _, total| match stage {
                     PromptStage::Catalog => {
@@ -2825,12 +3957,13 @@ mod tests {
     }
 
     #[test]
-    fn allows_larger_fragments_only_for_quick_api_analysis() {
-        let body = "Картограф ".repeat(800);
-        for (context, preset, parts) in [
-            (None, AnalysisPreset::Quick, 1),
-            (None, AnalysisPreset::Balanced, 2),
-            (Some(65536), AnalysisPreset::Quick, 2),
+    fn allows_larger_fragments_only_for_api_or_explicit_override() {
+        let body = "Картограф ".repeat(1100);
+        for (context, preset, parts, fragment_limit) in [
+            (None, AnalysisPreset::Quick, 1, None),
+            (None, AnalysisPreset::Balanced, 2, None),
+            (Some(65536), AnalysisPreset::Quick, 2, None),
+            (Some(65536), AnalysisPreset::Quick, 1, Some(24)),
         ] {
             let mut observed = 0;
             analyze_with_options(
@@ -2839,7 +3972,12 @@ mod tests {
                 context,
                 None,
                 AnalysisLanguage::Source,
-                AnalysisOptions { preset, fragment_kib: Some(24) },
+                AnalysisOptions {
+                    preset,
+                    fragment_kib: Some(24),
+                    fragment_limit_kib: fragment_limit,
+                    ..AnalysisOptions::default()
+                },
                 |stage, _, _, _, _, _| match stage {
                     PromptStage::Catalog => {
                         observed += 1;
@@ -2848,7 +3986,8 @@ mod tests {
                     PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
                     PromptStage::Review => unreachable!(),
                 },
-            ).unwrap();
+            )
+            .unwrap();
             assert_eq!(observed, parts);
         }
     }
@@ -2856,10 +3995,13 @@ mod tests {
     #[test]
     fn presets_control_the_number_and_size_of_review_requests() {
         let body = "Iona is a courier in Lanmere.";
-        for (preset, expected_batches) in [
-            (AnalysisPreset::Quick, vec![]),
-            (AnalysisPreset::Balanced, vec![6]),
-            (AnalysisPreset::Detailed, vec![4, 2]),
+        for (preset, review_batch, review_mixed, expected_batches) in [
+            (AnalysisPreset::Quick, None, false, vec![]),
+            (AnalysisPreset::Balanced, None, false, vec![8, 6]),
+            (AnalysisPreset::Detailed, None, false, vec![4, 4, 4, 2]),
+            (AnalysisPreset::Balanced, Some(16), false, vec![14]),
+            (AnalysisPreset::Balanced, None, true, vec![12, 2]),
+            (AnalysisPreset::Detailed, None, true, vec![8, 4, 2]),
         ] {
             let mut batches = Vec::new();
             analyze_with_options(
@@ -2868,14 +4010,18 @@ mod tests {
                 None,
                 None,
                 AnalysisLanguage::English,
-                AnalysisOptions { preset, ..AnalysisOptions::default() },
+                AnalysisOptions { preset, review_batch, review_mixed, ..AnalysisOptions::default() },
                 |stage, _, input, _, _, _| match stage {
                     PromptStage::Catalog => {
                         let facts: Vec<_> = (1..=5).map(|id| json!({
                             "field": format!("Field {id}"), "value":"Courier", "status":"stated",
                             "evidence":[{"source_id":"source","paragraph":1,"quote":body}]
                         })).collect();
-                        Ok(json!({"cards":[{"kind":"character","title":"Iona","aliases":[],"facts":facts}]}))
+                        let tags = json!([{"name":"topic","evidence":[{"source_id":"source","paragraph":1,"quote":body}]}]);
+                        Ok(json!({"cards":[
+                            {"kind":"character","title":"Iona","aliases":[],"facts":facts.clone(),"tags":tags.clone()},
+                            {"kind":"character","title":"Perrin","aliases":[],"facts":facts,"tags":tags}
+                        ]}))
                     }
                     PromptStage::Chronology => Ok(json!({"events":[],"relations":[]})),
                     PromptStage::Review => {
@@ -2885,6 +4031,58 @@ mod tests {
                 },
             ).unwrap();
             assert_eq!(batches, expected_batches, "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn optional_relation_pass_runs_after_events_and_is_off_by_default() {
+        let body = "Iona met Perrin in Lanmere.";
+        for (enabled, expected_calls, expected_links) in [(false, 1, 0), (true, 2, 1)] {
+            let mut chronology_calls = 0;
+            let draft = analyze_with_options(
+                body,
+                &PromptOverrides::default(),
+                Some(8192),
+                None,
+                AnalysisLanguage::English,
+                AnalysisOptions {
+                    preset: AnalysisPreset::Quick,
+                    relation_pass: enabled,
+                    ..AnalysisOptions::default()
+                },
+                |stage, _, input, _, _, _| {
+                    let proof = json!({"source_id":"source","paragraph":1,"quote":body});
+                    match stage {
+                        PromptStage::Catalog => Ok(json!({"cards":[
+                            {"kind":"character","title":"Iona","aliases":[],"facts":[
+                                {"field":"Role","value":"Courier","status":"stated","evidence":[proof.clone()]}
+                            ]},
+                            {"kind":"character","title":"Perrin","aliases":[],"facts":[
+                                {"field":"Role","value":"Clerk","status":"stated","evidence":[proof]}
+                            ]}
+                        ]})),
+                        PromptStage::Chronology => {
+                            chronology_calls += 1;
+                            if input["focus"] == "relationships" {
+                                assert_eq!(input["existing_events"].as_array().unwrap().len(), 1);
+                                let cards = input["cards"].as_array().unwrap();
+                                Ok(json!({"events":[],"relations":[{
+                                    "from":cards[0]["key"],"to":"meeting","label":"attends","directed":true,
+                                    "end_status":"unknown","evidence":[{"source_id":"source","paragraph":1,"quote":body}]
+                                }]}))
+                            } else {
+                                Ok(json!({"events":[{
+                                    "key":"meeting","title":"Meeting","summary":body,"participants":[],"time":{},
+                                    "evidence":[{"source_id":"source","paragraph":1,"quote":body}]
+                                }],"relations":[]}))
+                            }
+                        }
+                        PromptStage::Review => unreachable!(),
+                    }
+                },
+            ).unwrap();
+            assert_eq!(chronology_calls, expected_calls);
+            assert_eq!(draft.packet.relations.len(), expected_links);
         }
     }
 
@@ -3044,6 +4242,134 @@ mod tests {
     }
 
     #[test]
+    fn recovers_middle_events_in_source_order_with_only_target_evidence() {
+        let body = concat!(
+            "Дина вышла на площадь.\nОна прошла под аркой.\nВетра не было.\n",
+            "Камни ещё хранили тепло.\nФонарь горел над аркой.\nПлощадь затопило светом.\n",
+            "На балкон поднялся староста.\nЗазвонил колокол.\nТолпа затихла.\n",
+            "Дверь ратуши закрылась.\nДина отошла от толпы.\nОна направилась к мосту.\n",
+            "Стража осталась у входа.\nНа набережной потемнело.\nДина вернулась домой."
+        );
+        let quote = |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
+        let draft = analyze_with_options(
+            body, &PromptOverrides::default(), Some(40960), None, AnalysisLanguage::Source,
+            AnalysisOptions { fragmentation: FragmentationMode::SemanticBalanced, ..AnalysisOptions::default() },
+            |stage, _, input, _, _, _| Ok(match stage {
+                PromptStage::Catalog => {
+                    assert_eq!(input["coverage_ranges"], json!([[1, 5], [6, 10], [11, 15]]));
+                    json!({"cards":[]})
+                }
+                PromptStage::Chronology if input["focus"] == "coverage_gaps" => {
+                    assert_eq!(input["coverage_ranges"], json!([[6, 10]]));
+                    assert!(input["paragraphs"].as_array().unwrap().iter().any(|row| {
+                        row["paragraph"] == 11 && row["mode"] == "context"
+                    }));
+                    json!({"events":[
+                        {"key":"bell","title":"Звон","summary":"Зазвонил колокол.","time":null,
+                            "evidence":[quote(8,"Зазвонил колокол."),quote(11,"Дина отошла от толпы.")]},
+                        {"key":"other","title":"Уход","summary":"Дина отошла от толпы.","time":{},
+                            "evidence":[quote(11,"Дина отошла от толпы.")]}
+                    ],"relations":[]})
+                }
+                PromptStage::Chronology => json!({"events":[
+                    {"key":"square","title":"Площадь","summary":"Дина вышла на площадь.","time":{},
+                        "evidence":[quote(1,"Дина вышла на площадь.")]},
+                    {"key":"lights","title":"Освещение","summary":"Площадь затопило светом.",
+                        "evidence":[quote(6,"Площадь затопило светом.")]},
+                    {"key":"home","title":"Возвращение","summary":"Дина вернулась домой.","time":{},
+                        "evidence":[quote(15,"Дина вернулась домой.")]}
+                ],"relations":[]}),
+                PromptStage::Review => json!({"decisions":[]}),
+            }),
+        ).unwrap();
+        let recovered = &draft.packet.records[2];
+        assert_eq!(draft.packet.records.len(), 4);
+        assert_eq!(recovered.title, "Звон");
+        assert_eq!(recovered.year, None);
+        assert!(recovered.time_label.is_empty());
+        assert_eq!(recovered.evidence.len(), 1);
+        assert_eq!(recovered.evidence[0].paragraph, 8);
+    }
+
+    #[test]
+    fn a_late_anchor_does_not_cover_a_substantial_earlier_middle() {
+        let body = (1..=18).map(|paragraph| {
+            format!("Paragraph {paragraph}. {}", "The crowd waited outside the town hall as more people arrived. ".repeat(5))
+        }).collect::<Vec<_>>().join("\n");
+        let parts = scenes::split_balanced(&body, 12288, &[]);
+        assert_eq!(parts.len(), 1);
+        let event = |paragraph| json!({
+            "key": format!("event-{paragraph}"), "title": "Town hall", "summary": "The crowd waited.",
+            "time": null, "evidence": [{"source_id":"source", "paragraph":paragraph,
+                "quote": format!("Paragraph {paragraph}.")}],
+        });
+        assert_eq!(uncovered_middle(&parts[0].passages, &json!({"events":[event(11)]})), Some(7..=9));
+        assert_eq!(uncovered_middle(&parts[0].passages, &json!({"events":[event(8), event(11)]})), None);
+    }
+
+    #[test]
+    fn quick_semantic_parts_check_the_middle_in_existing_requests() {
+        let detail = "The gate was locked even though the lamp indicated it was open.";
+        let description = "Several travellers crossed the square and waited near the gate without seeing another person. ".repeat(3);
+        let body = (1..=33)
+            .map(|paragraph| {
+                if paragraph == 16 {
+                    format!("{description}{detail} {description}")
+                } else {
+                    format!("Paragraph {paragraph} in the manuscript.")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut stages = Vec::new();
+        analyze_with_options(
+            &body, &PromptOverrides::default(), Some(40960), None, AnalysisLanguage::Source,
+            AnalysisOptions { preset: AnalysisPreset::Quick, fragmentation: FragmentationMode::SemanticBalanced,
+                ..AnalysisOptions::default() },
+            |stage, prompt, input, schema, _, _| {
+                stages.push(stage);
+                assert_eq!(input["coverage_ranges"], json!([[1, 6], [7, 13], [14, 19], [20, 26], [27, 33]]));
+                assert_eq!(input["interior_quotes"], json!([[16, detail]]));
+                assert!(input.get("focus").is_none());
+                assert!(prompt.contains("stated time, amount or limit"));
+                if stage == PromptStage::Chronology {
+                    let required = schema["properties"]["events"]["items"]["required"]
+                        .as_array().unwrap();
+                    assert!(!required.contains(&json!("time")));
+                }
+                Ok(match stage {
+                    PromptStage::Catalog => json!({"cards":[]}),
+                    PromptStage::Chronology => json!({"events":[],"relations":[]}),
+                    PromptStage::Review => panic!("a new quick pass needs no model review"),
+                })
+            },
+        ).unwrap();
+        assert_eq!(stages, [PromptStage::Catalog, PromptStage::Chronology]);
+    }
+
+    #[test]
+    fn restores_an_elliptical_quote_only_from_unique_target_anchors() {
+        let text = "Сторож открыл ворота. Снаружи уже стемнело. Последний караван въехал во двор.";
+        let passage = Passage { paragraph: 4, text, mode: "target" };
+        let check = |quote: &str, passages: &[Passage<'_>]| Quote {
+            source_id: SOURCE_KEY.into(), paragraph: 4, quote: quote.into(),
+        }.checked(passages).map(|excerpt| excerpt.quote);
+        assert_eq!(check("Сторож открыл ворота… Последний караван въехал во двор.", &[passage]), Some(text.into()));
+        assert_eq!(check("Сторож открыл ворота...", &[passage]), Some("Сторож открыл ворота".into()));
+        assert_eq!(check("Сторож открыл ворота... Несуществующая часть цитаты.", &[passage]), None);
+        assert_eq!(check("Последний караван въехал во двор... Сторож открыл ворота", &[passage]), None);
+        assert_eq!(check("Сторож открыл ворота... Последний караван въехал во двор.",
+            &[Passage { mode: "context", ..passage }]), None);
+        assert_eq!(check("Сторож открыл ворота... Последний караван въехал во двор.", &[
+            Passage { text: "Сторож открыл ворота.", ..passage },
+            Passage { paragraph: 5, text: "Последний караван въехал во двор.", ..passage },
+        ]), None);
+        let repeated = format!("Сторож открыл ворота. Затем {text}");
+        assert_eq!(check("Сторож открыл ворота... Последний караван въехал во двор.",
+            &[Passage { text: &repeated, ..passage }]), None);
+    }
+
+    #[test]
     fn overlapping_aliases_require_an_explicit_choice_and_each_fact_is_reviewed() {
         let record = |id: &str, title: &str| Record {
             id: id.into(),
@@ -3139,11 +4465,24 @@ mod tests {
     #[test]
     fn indexed_review_requires_an_actual_target_quote_and_preserves_uncertainty() {
         let passages = [
-            Passage { paragraph: 1, text: "Дина заперла ворота.", mode: "target" },
-            Passage { paragraph: 2, text: "Снаружи ждал проводник.", mode: "context" },
-            Passage { paragraph: 3, text: "Возможно, Дина забрала ключ.", mode: "target" },
+            Passage {
+                paragraph: 1,
+                text: "Дина заперла ворота.",
+                mode: "target",
+            },
+            Passage {
+                paragraph: 2,
+                text: "Снаружи ждал проводник.",
+                mode: "context",
+            },
+            Passage {
+                paragraph: 3,
+                text: "Возможно, Дина забрала ключ.",
+                mode: "target",
+            },
         ];
-        let quote = |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
+        let quote =
+            |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
         let candidate = json!({"kind":"fact","status":"stated","value":"Заперла ворота","evidence":[
             quote(2, passages[1].text), quote(1, passages[0].text), quote(1, "Цитата выдумана.")
         ]});
@@ -3164,13 +4503,14 @@ mod tests {
             "Рассказчик сообщил: 165-й уровень. Теперь Зулуса не так просто одолеть.\n",
             "Рассказчик запер ворота. У Зулуса есть ключ от склада."
         );
-        let quote = |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
+        let quote =
+            |paragraph, quote| json!({"source_id":"source","paragraph":paragraph,"quote":quote});
         let fact = |field, value, evidence| json!({"field":field,"value":value,"status":"stated","evidence":[evidence]});
         let mut reviews = 0;
         let mut rechecks = 0;
         let draft = analyze_with_options(
             body, &PromptOverrides::default(), Some(8192), None, AnalysisLanguage::Russian,
-            AnalysisOptions { preset: AnalysisPreset::Detailed, fragment_kib: None },
+            AnalysisOptions { preset: AnalysisPreset::Detailed, fragment_kib: None, ..AnalysisOptions::default() },
             |stage, _, input, _, _, _| match stage {
                 PromptStage::Catalog => Ok(json!({"cards":[
                     {"title":"Рассказчик","kind":"character","aliases":[],"facts":[
@@ -3231,7 +4571,9 @@ mod tests {
         assert_eq!(draft.packet.facts[0].claim.evidence.len(), 2);
         assert_eq!(draft.packet.facts[4].record_key, "card-1");
         assert!(draft.rejected.contains("fact-2"));
-        assert!(draft.selected(&HashSet::from(["card-1".into(), "fact-2".into()])).is_err());
+        assert!(draft
+            .selected(&HashSet::from(["card-1".into(), "fact-2".into()]))
+            .is_err());
         let chosen = HashSet::from(["card-2".into(), "fact-1".into()]);
         let selected = draft.selected(&chosen).unwrap();
         assert_eq!(selected.records[0].title, "Зулус");

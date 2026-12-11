@@ -1,6 +1,11 @@
 import { LineEdit } from "inputs.slint";
 import { ScrollView } from "scroll.slint";
-import { ActionButton, Style, Surface } from "style.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, Style, Surface } from "style.slint";
+
+export global ListSearch {
+    pure callback filter([string], string) -> [int];
+}
 
 export component RibbonTab inherits ActionButton {
     fill: Style.background;
@@ -27,8 +32,12 @@ export component ComboBox inherits Rectangle {
         ? root.model[root.current-index] : "";
     callback selected(string);
     private property <bool> open;
+    private property <bool> searchable: root.model.length >= 20;
+    private property <[int]> matches;
+    private property <int> option-count: root.searchable ? root.matches.length : root.model.length;
     private property <int> highlighted;
     private property <length> row-height: root.compact ? Style.compact-control-height : max(Style.button-size, Style.text-size + 12) * 1px;
+    private property <length> search-height: root.searchable ? root.row-height + 3px : 0px;
     min-width: 90px;
     preferred-width: min(320px, trigger.preferred-width);
     max-width: 360px;
@@ -42,9 +51,14 @@ export component ComboBox inherits Rectangle {
     accessible-action-expand => { root.show-options(); }
     forward-focus: trigger;
 
+    function option-index(position: int) -> int {
+        return root.searchable ? root.matches[position] : position;
+    }
+
     function show-options() {
         if root.enabled && root.model.length > 0 {
-            root.highlighted = clamp(root.current-index, 0, root.model.length - 1);
+            root.matches = root.searchable ? ListSearch.filter(root.model, "") : [];
+            root.highlighted = root.searchable ? 0 : clamp(root.current-index, 0, root.model.length - 1);
             choices.show();
         }
     }
@@ -76,24 +90,18 @@ export component ComboBox inherits Rectangle {
         x: min(0px, root.width - self.width);
         y: root.height + 4px;
         width: max(root.width, root.popup-min-width);
-        height: min(6, root.model.length) * (root.row-height + 3px) + 10px;
+        height: root.search-height + max(1, min(6, root.option-count)) * (root.row-height + 3px) + 10px;
         close-policy: close-on-click-outside;
         forward-focus: keys;
 
         keys := FocusScope {
-            focus-changed-event => {
-                root.open = self.has-focus;
-                if self.has-focus {
-                    options.content-y = -max(0, root.highlighted - 5) * (root.row-height + 3px);
-                }
-            }
-            key-pressed(event) => {
+            function navigate(event: KeyEvent) -> EventResult {
                 if event.text == Key.Escape {
                     choices.close();
-                } else if event.text == Key.Return || event.text == Key.Space {
-                    root.choose(root.highlighted);
-                } else if event.text == Key.UpArrow || event.text == Key.DownArrow {
-                    root.highlighted = clamp(root.highlighted + (event.text == Key.UpArrow ? -1 : 1), 0, root.model.length - 1);
+                } else if (event.text == Key.Return || (event.text == Key.Space && !root.searchable)) && root.option-count > 0 {
+                    root.choose(root.option-index(root.highlighted));
+                } else if (event.text == Key.UpArrow || event.text == Key.DownArrow) && root.option-count > 0 {
+                    root.highlighted = clamp(root.highlighted + (event.text == Key.UpArrow ? -1 : 1), 0, root.option-count - 1);
                     let top = root.highlighted * (root.row-height + 3px);
                     options.content-y = clamp(options.content-y, min(0px, -top), min(0px, options.visible-height - top - root.row-height - 10px));
                 } else {
@@ -101,33 +109,71 @@ export component ComboBox inherits Rectangle {
                 }
                 return accept;
             }
+            focus-changed-event => {
+                root.open = self.has-focus;
+                if self.has-focus {
+                    options.content-y = -max(0, root.highlighted - 5) * (root.row-height + 3px);
+                    if root.searchable { search.focus(); }
+                } else if root.searchable {
+                    search.text = "";
+                }
+            }
+            key-pressed(event) => { return self.navigate(event); }
             Surface {
                 border-radius: Style.dropdown-radius * 1px;
                 background: Style.dropdown-background;
                 clip: true;
+                search := LineEdit {
+                    x: 5px; y: 5px;
+                    width: parent.width - 10px;
+                    height: root.row-height;
+                    visible: root.searchable;
+                    enabled: root.searchable;
+                    compact: root.compact;
+                    clear-button: false;
+                    placeholder-text: I18n.tr("Поиск по списку");
+                    accessible-label: self.placeholder-text;
+                    edited => {
+                        root.matches = ListSearch.filter(root.model, self.text);
+                        root.highlighted = 0;
+                        options.content-y = 0px;
+                    }
+                    key-pressed(event) => { return keys.navigate(event); }
+                }
                 options := ScrollView {
+                    y: root.search-height;
+                    height: parent.height - self.y;
                     horizontal-scrollbar-policy: always-off;
                     content-width: self.visible-width;
-                    content-height: 7px + root.model.length * self.pitch;
+                    content-height: 7px + root.option-count * self.pitch;
                     property <length> pitch: root.row-height + 3px;
                     property <int> first: max(0, floor((-self.content-y - 5px) / self.pitch) - 1);
-                    property <int> count: max(0, min(root.model.length - self.first, ceil(self.visible-height / self.pitch) + 3));
+                    property <int> count: max(0, min(root.option-count - self.first, ceil(self.visible-height / self.pitch) + 3));
                     for slot in options.count : ActionButton {
-                            property <int> index: options.first + slot;
-                            x: 5px; y: 5px + self.index * options.pitch;
-                            width: options.visible-width - 10px;
-                            compact: root.compact;
-                            text: root.model[self.index];
-                            text-alignment: left;
-                            wrap-label: false;
-                            height: root.row-height;
-                            border-radius: max(0, Style.dropdown-radius - 3) * 1px;
-                            fill: Style.dropdown-background;
-                            foreground: root.entry-ink;
-                            highlight: Style.dropdown-selected;
-                            selected: root.highlighted == self.index;
-                            clicked => { root.choose(self.index); }
+                        property <int> position: options.first + slot;
+                        property <int> index: root.option-index(self.position);
+                        x: 5px; y: 5px + self.position * options.pitch;
+                        width: options.visible-width - 10px;
+                        compact: root.compact;
+                        text: root.model[self.index];
+                        text-alignment: left;
+                        wrap-label: false;
+                        height: root.row-height;
+                        border-radius: max(0, Style.dropdown-radius - 3) * 1px;
+                        fill: Style.dropdown-background;
+                        foreground: root.entry-ink;
+                        highlight: Style.dropdown-selected;
+                        selected: root.highlighted == self.position;
+                        clicked => { root.choose(self.index); }
                     }
+                }
+                if root.option-count == 0 : Caption {
+                    y: root.search-height;
+                    width: parent.width;
+                    height: root.row-height + 10px;
+                    text: I18n.tr("Ничего не найдено");
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
                 }
             }
         }

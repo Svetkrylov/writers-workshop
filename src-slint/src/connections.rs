@@ -71,11 +71,16 @@ fn api_route(mut url: Url, route: &str) -> Url {
     url
 }
 
-fn credential(service: Service, url: &Url, account: &str) -> Result<keyring::Entry> {
-    let name = format!("{} · {} · {}", service.name(), url, account);
-    Ok(keyring::Entry::new("Archive.Writer.Slint", &name)?)
+fn secret_name(service: Service, url: &Url, account: &str) -> String {
+    format!("{} · {} · {}", service.name(), url, account)
 }
 
+#[cfg(not(target_os = "android"))]
+fn credential(service: Service, url: &Url, account: &str) -> Result<keyring::Entry> {
+    Ok(keyring::Entry::new("Archive.Writer.Slint", &secret_name(service, url, account))?)
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn remember_secret(service: Service, url: &Url, account: &str, secret: &str) -> Result<()> {
     if !secret.is_empty() {
         credential(service, url, account)?
@@ -85,6 +90,15 @@ pub fn remember_secret(service: Service, url: &Url, account: &str, secret: &str)
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub fn remember_secret(service: Service, url: &Url, account: &str, secret: &str) -> Result<()> {
+    if !secret.is_empty() {
+        crate::android::write_secret(&secret_name(service, url, account), secret)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn forget_secret(service: Service, url: &Url, account: &str) -> Result<()> {
     match credential(service, url, account)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -92,6 +106,12 @@ pub fn forget_secret(service: Service, url: &Url, account: &str) -> Result<()> {
     }
 }
 
+#[cfg(target_os = "android")]
+pub fn forget_secret(service: Service, url: &Url, account: &str) -> Result<()> {
+    crate::android::delete_secret(&secret_name(service, url, account))
+}
+
+#[cfg(not(target_os = "android"))]
 fn saved_secret(service: Service, url: &Url, account: &str) -> Result<String> {
     match credential(service, url, account)?.get_password() {
         Ok(value) => Ok(value),
@@ -100,6 +120,11 @@ fn saved_secret(service: Service, url: &Url, account: &str) -> Result<String> {
             Err("Системное хранилище ключей недоступно. Проверьте сохранённое подключение.".into())
         }
     }
+}
+
+#[cfg(target_os = "android")]
+fn saved_secret(service: Service, url: &Url, account: &str) -> Result<String> {
+    crate::android::read_secret(&secret_name(service, url, account))
 }
 
 pub fn probe(
@@ -854,7 +879,7 @@ mod tests {
             AnalysisRequest {
                 checkpoint: Some(checkpoint), body: &body, prompts: &prompts, world: None,
                 language: AnalysisLanguage::English,
-                options: AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None },
+                options: AnalysisOptions { preset: AnalysisPreset::Quick, fragment_kib: None, ..AnalysisOptions::default() },
                 scope: &scope, max_tokens: None,
             },
             &control, |_| {},
@@ -1004,6 +1029,7 @@ mod tests {
                 AnalysisOptions {
                     preset: AnalysisPreset::Detailed,
                     fragment_kib: None,
+                    ..AnalysisOptions::default()
                 },
                 &AnalysisScope::default(),
                 api,
@@ -1208,6 +1234,7 @@ mod tests {
                                 options: AnalysisOptions {
                                     preset,
                                     fragment_kib: Some(size),
+                                    ..AnalysisOptions::default()
                                 },
                                 scope: &AnalysisScope::default(),
                                 max_tokens: None,

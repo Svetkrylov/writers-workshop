@@ -2,11 +2,14 @@ use crate::model::{Kind, RelativeOrder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub mod pipeline;
 pub mod chapters;
+mod graph;
+pub mod maintenance;
+pub mod pipeline;
 mod project_context;
 mod quality;
 mod scenes;
+mod temporal;
 
 /// Language of the analysis prose. Names and evidence always retain the source spelling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

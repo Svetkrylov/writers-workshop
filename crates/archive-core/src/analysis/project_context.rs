@@ -3,7 +3,10 @@ use crate::{
     storage::catalog_key,
 };
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, ops::RangeInclusive};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 pub(super) struct ProjectContext<'a> {
     world: &'a World,
@@ -70,12 +73,23 @@ impl<'a> ProjectContext<'a> {
                 let anchored = anchor.as_ref().is_some_and(|(source, paragraphs)| {
                     let record = entry.record;
                     (record.source_id.as_deref() == Some(source)
-                        && record.source_paragraph.is_some_and(|p| paragraphs.contains(&p)))
+                        && record
+                            .source_paragraph
+                            .is_some_and(|p| paragraphs.contains(&p)))
                         || record.facts.iter().any(|fact| {
-                            fact.source_id == *source && fact.claim.evidence.iter().any(|quote| paragraphs.contains(&quote.paragraph))
+                            fact.source_id == *source
+                                && fact
+                                    .claim
+                                    .evidence
+                                    .iter()
+                                    .any(|quote| paragraphs.contains(&quote.paragraph))
                         })
                 });
-                let score = if anchored { 200 + score.unwrap_or_default() } else { score? };
+                let score = if anchored {
+                    200 + score.unwrap_or_default()
+                } else {
+                    score?
+                };
                 Some((score, entry))
             })
             .collect();
@@ -182,6 +196,17 @@ pub(super) fn mentions_name(text: &str, name: &str) -> bool {
     !tokens.is_empty() && name_score(&tokens, &words(text)).is_some()
 }
 
+pub(super) fn mentions_name_part(text: &str, name: &str) -> bool {
+    let tokens = words(text);
+    let name = words(name);
+    !name.is_empty()
+        && (name_score(&name, &tokens).is_some()
+            || name.iter().any(|part| {
+                part.chars().count() >= 3
+                    && name_score(std::slice::from_ref(part), &tokens).is_some()
+            }))
+}
+
 fn words(text: &str) -> Vec<String> {
     catalog_key(text)
         .split(|character: char| !character.is_alphanumeric())
@@ -226,4 +251,18 @@ fn name_score(name: &[String], query: &[String]) -> Option<usize> {
             all_match.then_some(60 + length)
         })
         .max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortened_names_are_found_only_as_context_candidates() {
+        assert!(mentions_name_part("Куб передан Игорю.", "Чёрный куб"));
+        assert!(mentions_name_part("Мира вернулась.", "Мира Вейл"));
+        assert!(mentions_name_part("Вернулась Мира Вейл.", "Мира Вейл"));
+        assert!(!mentions_name_part("Кубик передан.", "Чёрный куб"));
+        assert!(!mentions_name_part("Другой предмет.", "Чёрный куб"));
+    }
 }

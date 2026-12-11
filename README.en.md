@@ -24,6 +24,8 @@ A desktop workspace for writing and source-based research. Draft a manuscript, b
 - **Text analysis.** The optional analysis tool suggests cards, facts, events, and relationships with quotations you can check. Analyze an entire source, individual chapters, or chapter ranges. A second pass can use existing catalog records. Save selected suggestions in batches and return to the rest under **Analysis drafts**. Use a local GGUF model via `llama-server` or connect an OpenAI-compatible API. When you select an external API, the app sends the selected text and relevant project information to that server. API keys and passwords are stored in the operating system's credential store.
 - **Project transfer and management.** Export a `.writerproj` archive and open it on another computer through **New project → Import project…**. Customize keyboard shortcuts and remove projects from the list in Settings. Databases for removed projects stay in the storage folder under `.deleted-projects`.
 
+- **Catalog review.** Under **Settings → Analysis → Pipelines and review**, find possible duplicates, check relationships, and refine the timeline. Review runs on your computer, and changes are applied after you confirm them.
+
 ## Who it's for
 
 - **Writers.** Keep character profiles and worldbuilding notes alongside your draft. Check when a character learned a key fact, where they were in a chapter, and how their relationships have changed.

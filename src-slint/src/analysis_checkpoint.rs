@@ -227,4 +227,47 @@ mod tests {
             .is_err());
         Ok(())
     }
+
+    #[test]
+    fn prompt_overrides_change_the_cached_job() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        let stage = PromptStage::Catalog;
+        let data = json!({"paragraphs":["First paragraph."]});
+        let schema = json!({"type":"object"});
+        let old_answer = json!({"cards":[{"title":"old"}]});
+        let old_checkpoint = AnalysisCheckpoint::open(
+            path,
+            "project",
+            "book",
+            &json!({"model":"same", "prompt_overrides":{"catalog":"old prompt"}}),
+        )?;
+        old_checkpoint.complete(stage, "prompt", &data, &schema, || Ok(old_answer.clone()))?;
+        drop(old_checkpoint);
+
+        let new_answer = json!({"cards":[{"title":"new"}]});
+        let new_checkpoint = AnalysisCheckpoint::open(
+            path,
+            "project",
+            "book",
+            &json!({"model":"same", "prompt_overrides":{"catalog":"new prompt"}}),
+        )?;
+        assert_eq!(
+            new_checkpoint.complete(stage, "prompt", &data, &schema, || Ok(new_answer.clone()))?,
+            new_answer
+        );
+        drop(new_checkpoint);
+
+        let replay = AnalysisCheckpoint::open(
+            path,
+            "project",
+            "book",
+            &json!({"model":"same", "prompt_overrides":{"catalog":"new prompt"}}),
+        )?;
+        assert_eq!(
+            replay.complete(stage, "prompt", &data, &schema, || panic!("unexpected recompute"))?,
+            new_answer
+        );
+        Ok(())
+    }
 }

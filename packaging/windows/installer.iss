@@ -1,7 +1,9 @@
-﻿#define AppName "Writer's Workshop"
+#define AppName "Writer's Workshop"
 #define AppExe "Writer's Workshop.exe"
 #define AppAuthor "Светозар Крылов"
-#define Version "0.3.14"
+#define Version "0.3.15"
+#define ProjectExtension ".writerproj"
+#define ProjectProgId "WriterWorkshop.Project"
 #define MainIcon "branding\workshop.ico"
 #ifdef SignedApplication
   #define AppSource SignedApplication
@@ -57,6 +59,7 @@ ShowLanguageDialog=yes
 CloseApplications=yes
 RestartApplications=no
 SetupLogging=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -96,8 +99,15 @@ Source: "{#VCRuntime}"; DestDir: "{app}"; DestName: "vcruntime140.dll"
 Source: "{#DependencyNotices}\*"; DestDir: "{app}\Licenses"; Flags: ignoreversion recursesubdirs
 
 [INI]
-Filename: "{app}\workshop-setup.ini"; Section: "Setup"; Key: "Language"; String: "{code:WorkshopLanguage}"; Flags: uninsdeletesection
-Filename: "{app}\workshop-setup.ini"; Section: "Setup"; Key: "ChoiceId"; String: "{code:LanguageChoiceId}"; Flags: uninsdeletesection
+Filename: "{app}\workshop-setup.ini"; Section: "Setup"; Key: "Language"; String: "{code:WorkshopLanguage}"; Flags: uninsdeletesection; Check: IsNewInstallation
+Filename: "{app}\workshop-setup.ini"; Section: "Setup"; Key: "ChoiceId"; String: "{code:LanguageChoiceId}"; Flags: uninsdeletesection; Check: IsNewInstallation
+
+[Registry]
+Root: HKA; Subkey: "Software\Classes\{#ProjectExtension}"; ValueType: string; ValueData: "{#ProjectProgId}"; Check: ProjectAssociationIsFree
+Root: HKA; Subkey: "Software\Classes\{#ProjectExtension}\OpenWithProgids"; ValueType: string; ValueName: "{#ProjectProgId}"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKA; Subkey: "Software\Classes\{#ProjectProgId}"; ValueType: string; ValueData: "Writer's Workshop Project"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\{#ProjectProgId}\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe},0"
+Root: HKA; Subkey: "Software\Classes\{#ProjectProgId}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
@@ -114,6 +124,36 @@ Type: files; Name: "{app}\workshop-setup.ini"
 [Code]
 var
   AppLanguagePage: TInputOptionWizardPage;
+  ExistingInstallation: Boolean;
+
+function ProjectAssociationIsFree: Boolean;
+begin
+  Result := not RegValueExists(HKCR, '{#ProjectExtension}', '');
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Association: String;
+begin
+  if (CurUninstallStep = usPostUninstall) and
+     RegQueryStringValue(HKCU, 'Software\Classes\{#ProjectExtension}', '', Association) and
+     (CompareText(Association, '{#ProjectProgId}') = 0) then
+  begin
+    RegDeleteValue(HKCU, 'Software\Classes\{#ProjectExtension}', '');
+    RegDeleteKeyIfEmpty(HKCU, 'Software\Classes\{#ProjectExtension}');
+  end;
+end;
+
+function IsNewInstallation: Boolean;
+begin
+  Result := not ExistingInstallation;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+    ExistingInstallation := FileExists(ExpandConstant('{app}\Writer''s Workshop.exe'));
+end;
 
 #ifndef VCRuntime
 function ReplacingWorkshopRuntime: Boolean;

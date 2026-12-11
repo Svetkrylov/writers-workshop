@@ -1,8 +1,8 @@
 import { ComboBox } from "controls.slint";
-import { LineEdit } from "inputs.slint";
+import { CheckBox, LineEdit } from "inputs.slint";
 import { I18n } from "i18n.slint";
 import { ScrollView } from "scroll.slint";
-import { ActionButton, Caption, SectionTitle, Surface } from "style.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
 
 export struct AnalysisFragments {
     quick: string,
@@ -10,22 +10,39 @@ export struct AnalysisFragments {
     detailed: string,
 }
 
+export struct AnalysisParallel {
+    quick: int,
+    balanced: int,
+    detailed: int,
+}
+
 export struct AnalysisConfig {
     via-api: bool,
     language: int,
     preset: int,
+    parallel: AnalysisParallel,
     local: AnalysisFragments,
     remote: AnalysisFragments,
 }
 
+export struct MaintenanceConfig {
+    duplicates: bool,
+    relations: bool,
+    chronology: bool,
+    preset: int,
+}
+
 export component AnalysisSettings inherits PopupWindow {
     in-out property <AnalysisConfig> config;
+    in-out property <MaintenanceConfig> maintenance-config;
     in-out property <string> error;
-    callback save(AnalysisConfig) -> string;
+    callback save(AnalysisConfig, MaintenanceConfig) -> string;
     callback configure-engine(bool);
 
     private property <AnalysisFragments> sizes: root.config.via-api ? root.config.remote : root.config.local;
     private property <bool> large: root.config.via-api && root.config.preset == 0;
+    private property <string> suggested-size: root.config.preset == 0
+        || (!root.config.via-api && root.config.preset == 2) ? "16" : "12";
     private property <string> size: root.config.preset == 0 ? root.sizes.quick
         : root.config.preset == 2 ? root.sizes.detailed : root.sizes.balanced;
 
@@ -42,6 +59,19 @@ export component AnalysisSettings inherits PopupWindow {
         else { root.config.local = next; }
     }
 
+    private property <int> slots: root.config.preset == 0 ? root.config.parallel.quick
+        : root.config.preset == 2 ? root.config.parallel.detailed : root.config.parallel.balanced;
+    private property <int> slots-index: root.slots == 1 ? 0 : root.slots == 2 ? 1 : 2;
+
+    function set-slots(index: int) {
+        let value = index == 0 ? 1 : index == 1 ? 2 : 4;
+        root.config.parallel = {
+            quick: root.config.preset == 0 ? value : root.config.parallel.quick,
+            balanced: root.config.preset == 1 ? value : root.config.parallel.balanced,
+            detailed: root.config.preset == 2 ? value : root.config.parallel.detailed,
+        };
+    }
+
     Surface {
         VerticalLayout {
             padding: 18px;
@@ -55,7 +85,12 @@ export component AnalysisSettings inherits PopupWindow {
                     alignment: start;
                     spacing: 9px;
                     Caption { text: I18n.tr("Движок анализа"); }
-                    HorizontalLayout {
+                    if Style.mobile-build : HorizontalLayout {
+                        spacing: 8px;
+                        Caption { text: I18n.tr("Внешний API"); vertical-alignment: center; horizontal-stretch: 1; }
+                        ActionButton { text: I18n.tr("Настроить API"); clicked => { root.close(); root.configure-engine(true); } }
+                    }
+                    if !Style.mobile-build : HorizontalLayout {
                         spacing: 8px;
                         backend := ComboBox {
                             model: [I18n.tr("Локальная модель"), I18n.tr("Внешний API")];
@@ -79,9 +114,16 @@ export component AnalysisSettings inherits PopupWindow {
                         current-index: root.config.preset;
                         selected => { root.config.preset = preset.current-index; }
                     }
+                    Caption {
+                        text: root.config.preset == 0
+                            ? I18n.tr("Первичный разбор с вниманием к деталям из середины фрагмента.")
+                            : root.config.preset == 2
+                            ? I18n.tr("Динамическое разбиение по смене содержания, отдельный разбор связей и сверка небольшими группами. Для сложных глав.")
+                            : I18n.tr("Смысловая нарезка с проверкой середины и итогов сцен. Для основного разбора книги.");
+                    }
                     HorizontalLayout {
                         spacing: 8px;
-                        Caption { text: I18n.tr(root.large ? "Фрагмент, 1–24 КиБ" : "Фрагмент, 1–12 КиБ"); vertical-alignment: center; }
+                        Caption { text: I18n.tr(root.large ? "Фрагмент, 1–24 КиБ" : "Фрагмент, 1–16 КиБ"); vertical-alignment: center; }
                         LineEdit {
                             preferred-width: 76px;
                             text: root.size;
@@ -91,11 +133,43 @@ export component AnalysisSettings inherits PopupWindow {
                         }
                         ActionButton {
                             compact: true;
-                            text: I18n.tr("Рекомендуемый размер") + " · " + (root.large ? "24" : "12");
-                            clicked => { root.set-size(root.large ? "24" : "12"); }
+                            text: I18n.tr("Рекомендуемый размер") + " · " + root.suggested-size;
+                            clicked => { root.set-size(root.suggested-size); }
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
+                    Caption { text: I18n.tr("Размер ограничивает объём исходного текста в запросе. Фрагмент может быть короче из-за границы сцены или доступного контекста локальной модели."); }
+                    if !root.config.via-api && !Style.mobile-build : VerticalLayout {
+                        spacing: 9px;
+                        Caption { text: I18n.tr("Параллельные слоты"); }
+                        ComboBox {
+                            model: [I18n.tr("1 — последовательно"), "2", "4"];
+                            current-index: root.slots-index;
+                            selected => { root.set-slots(self.current-index); }
+                        }
+                        Caption { text: I18n.tr("Независимые запросы к локальной модели. Общий контекст делится между слотами: рекомендуется 2 для быстрого и 4 для остальных пресетов. При нехватке контекста число слотов уменьшается."); }
+                    }
+                    SectionTitle { text: I18n.tr("Проверка картотеки"); }
+                    Caption { text: I18n.tr("Эти проверки выполняются на устройстве и не отправляют картотеку в API."); }
+                    Caption { text: I18n.tr("Режим проверки"); }
+                    maintenance-preset := ComboBox {
+                        model: [I18n.tr("Быстрый"), I18n.tr("Сбалансированный"), I18n.tr("Подробный")];
+                        current-index: root.maintenance-config.preset;
+                        selected => { root.maintenance-config.preset = maintenance-preset.current-index; }
+                    }
+                    Caption {
+                        text: root.maintenance-config.preset == 0
+                            ? I18n.tr("Точные дубли и проверка существующих связей и дат, без новых предположений.")
+                            : root.maintenance-config.preset == 2
+                            ? I18n.tr("Добавляет нечёткие совпадения имён, одиночные совместные цитаты и порядок событий по главам.")
+                            : I18n.tr("Ищет дубли по псевдонимам и предлагает связи только при нескольких совместных упоминаниях.");
+                    }
+                    CheckBox { text: I18n.tr("Дедупликация карточек"); checked <=> root.maintenance-config.duplicates; }
+                    Caption { text: I18n.tr("Группирует совпадения по типу, имени и псевдонимам. Дубль архивируется только после вашего подтверждения. Разные номера и подтверждённые различия не объединяются автоматически: сомнительные совпадения остаются замечаниями для ручной проверки."); }
+                    CheckBox { text: I18n.tr("Проверка и построение связей"); checked <=> root.maintenance-config.relations; }
+                    Caption { text: I18n.tr("Находит повторы, проверяет начало, окончание и изменение связи во времени, сохраняет разные исторические периоды и предлагает нейтральные связи по цитатам."); }
+                    CheckBox { text: I18n.tr("Уточнение хронологии"); checked <=> root.maintenance-config.chronology; }
+                    Caption { text: I18n.tr("Проверяет циклы и историю связей, распознаёт реальные и вымышленные календари, эры, века, десятилетия и однозначный относительный порядок."); }
                 }
             }
             if root.error != "" : Caption { text: root.error; }
@@ -110,7 +184,7 @@ export component AnalysisSettings inherits PopupWindow {
                     text: I18n.tr("Сохранить");
                     primary: true;
                     clicked => {
-                        root.error = root.save(root.config);
+                        root.error = root.save(root.config, root.maintenance-config);
                         if root.error == "" { root.close(); }
                     }
                 }
@@ -137,7 +211,8 @@ export component AnalysisHelp inherits PopupWindow {
                     spacing: 10px;
                     Caption { text: I18n.tr("Выберите источник или вставьте текст. Для источника с заголовками можно выбрать главу, диапазон или список, например 1, 3–5."); }
                     Caption { text: I18n.tr("Повторный анализ сопоставляет цитаты с картотекой. Уточнения появятся в черновике, где можно выбрать, что сохранить."); }
-                    Caption { text: I18n.tr("Быстрый подходит для первого разбора текста. Сбалансированный проверяет финалы сцен и сверяет предложения группами до восьми. Подробный сверяет их группами до четырёх и подходит для сложных сцен."); }
+                    Caption { text: I18n.tr("Быстрый подходит для первого прохода. Сбалансированный уточняет итоги сцен и сверяет предложения группами. Для сложных глав выберите Подробный с динамическим разбиением и дополнительным проходом связей."); }
+                    Caption { text: I18n.tr("Независимые запросы к локальной модели. Общий контекст делится между слотами: рекомендуется 2 для быстрого и 4 для остальных пресетов. При нехватке контекста число слотов уменьшается."); }
                     Caption { text: I18n.tr("При паузе отправленные запросы завершаются. Возобновить анализ можно в том же сеансе."); }
                     Caption { text: I18n.tr("Внешний API получает текст и относящиеся к нему карточки и связи проекта. Перед сохранением проверьте предложения по цитатам."); }
                 }

@@ -9,7 +9,8 @@ use std::{
     time::Duration,
 };
 use writer_archive_core::analysis::{
-    pipeline::{AnalysisOptions, AnalysisPreset},
+    maintenance::MaintenanceOptions,
+    pipeline::{AnalysisOptions, AnalysisPreset, FragmentationMode},
     PromptOverrides,
 };
 
@@ -505,8 +506,23 @@ impl GraphPreferences {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AndroidPreferences {
+    pub layout_mode: i32,
+    pub large_touch: bool,
+    pub keep_screen_on: bool,
+}
+
+impl AndroidPreferences {
+    fn normalize(&mut self) {
+        self.layout_mode = self.layout_mode.clamp(0, 2);
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preferences {
     pub appearance: Appearance,
+    pub android: AndroidPreferences,
     pub interface_language: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     applied_language_choice: String,
@@ -562,6 +578,8 @@ pub struct AnalysisPreferences {
     fragment_kib: Option<u16>,
     pub local_fragments: [Option<u16>; 3],
     pub api_fragments: [Option<u16>; 3],
+    pub local_parallel: [u8; 3],
+    pub maintenance: MaintenanceOptions,
 }
 
 impl AnalysisPreferences {
@@ -577,12 +595,38 @@ impl AnalysisPreferences {
         }
     }
 
+    pub fn recommended_parallel(preset: AnalysisPreset) -> u8 {
+        if preset == AnalysisPreset::Quick { 2 } else { 4 }
+    }
+
+    pub fn parallel_at(&self, index: usize) -> u8 {
+        self.local_parallel.get(index).copied()
+            .filter(|slots| matches!(slots, 1 | 2 | 4))
+            .unwrap_or_else(|| Self::recommended_parallel(AnalysisPreset::ALL[index]))
+    }
+
     pub fn options(&self, index: i32, via_api: bool) -> AnalysisOptions {
         let preset = Self::preset_at(index);
-        let fragments = if via_api { self.api_fragments } else { self.local_fragments };
+        let index = Self::preset_index(preset);
+        let (fragmentation, local_size) = match preset {
+            AnalysisPreset::Quick => (FragmentationMode::SemanticBalanced, 16),
+            AnalysisPreset::Balanced => (FragmentationMode::SemanticBalanced, 12),
+            AnalysisPreset::Detailed => (FragmentationMode::SemanticDynamicProgramming, 16),
+        };
         AnalysisOptions {
             preset,
-            fragment_kib: fragments[Self::preset_index(preset)],
+            fragment_kib: if via_api {
+                self.api_fragments[index]
+            } else {
+                self.local_fragments[index].or(Some(local_size))
+            },
+            fragment_limit_kib: None,
+            fragmentation,
+            review_batch: (preset == AnalysisPreset::Detailed).then_some(2),
+            review_mixed: preset != AnalysisPreset::Quick,
+            relation_pass: preset == AnalysisPreset::Detailed,
+            relation_global: false,
+            parallel_slots: (!via_api).then(|| self.parallel_at(index)),
         }
     }
 
@@ -598,6 +642,10 @@ impl AnalysisPreferences {
                 .filter(|value| (1..=preset.max_fragment_kib(false)).contains(value));
             self.api_fragments[index] = self.api_fragments[index]
                 .filter(|value| (1..=preset.max_fragment_kib(true)).contains(value));
+            self.local_parallel[index] = match self.local_parallel[index] {
+                1 | 2 | 4 => self.local_parallel[index],
+                _ => 0,
+            };
         }
     }
 }
@@ -705,6 +753,44 @@ mod analysis_preferences_tests {
         assert_eq!(settings.api_fragments, [None, None, Some(7)]);
         assert!(serde_json::to_value(settings).unwrap().get("fragment_kib").is_none());
     }
+
+    #[test]
+    fn sets_fragmentation_and_review_for_each_analysis_preset() {
+        let mut settings = AnalysisPreferences::default();
+        settings.local_parallel[0] = 3;
+        settings.normalize();
+        assert_eq!(settings.local_parallel[0], 0);
+        for (index, (mode, size, slots)) in [
+            (FragmentationMode::SemanticBalanced, 16, 2),
+            (FragmentationMode::SemanticBalanced, 12, 4),
+            (FragmentationMode::SemanticDynamicProgramming, 16, 4),
+        ].into_iter().enumerate() {
+            let options = settings.options(index as i32, false);
+            assert_eq!(options.fragmentation, mode);
+            assert_eq!(options.fragment_kib, Some(size));
+            assert_eq!(options.parallel_slots, Some(slots));
+            assert_eq!(options.review_mixed, index != 0);
+            assert_eq!(options.relation_pass, index == 2);
+            assert_eq!(options.review_batch, (index == 2).then_some(2));
+            let api_options = settings.options(index as i32, true);
+            assert_eq!(api_options.fragmentation, mode);
+            assert_eq!(api_options.fragment_kib, None);
+            assert_eq!(api_options.parallel_slots, None);
+        }
+        settings.local_fragments[1] = Some(8);
+        settings.api_fragments[1] = Some(10);
+        assert_eq!(settings.options(1, false).fragment_kib, Some(8));
+        assert_eq!(settings.options(1, true).fragment_kib, Some(10));
+    }
+
+    #[test]
+    fn enables_balanced_maintenance_for_existing_settings() {
+        let settings: AnalysisPreferences = serde_json::from_str("{}").unwrap();
+        assert!(settings.maintenance.enabled());
+        assert_eq!(settings.maintenance.preset, AnalysisPreset::Balanced);
+        assert_eq!(serde_json::from_str::<AnalysisPreferences>(r#"{"maintenance":{"duplicates":false}}"#)
+            .unwrap().maintenance.duplicates, false);
+    }
 }
 
 #[cfg(test)]
@@ -758,6 +844,7 @@ impl SettingsStore {
             None => Preferences::default(),
         };
         settings.appearance.normalize();
+        settings.android.normalize();
         settings.graph.normalize();
         settings.writing.normalize();
         settings.analysis.normalize();

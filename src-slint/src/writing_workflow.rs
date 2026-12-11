@@ -7,6 +7,7 @@ use crate::{
     App, ArchiveWindow, Style, WritingAppearance, WritingDraft, WritingMarks, WritingOptions,
     WritingPrompt, WritingRow, WritingSelection,
 };
+use std::path::PathBuf;
 
 pub(super) fn writing_prompt_text(prompt: &RevisionPrompt, system: bool) -> String {
     let value = if system { &prompt.system } else { &prompt.name };
@@ -274,15 +275,12 @@ impl App {
     }
 
     pub fn import_writing(&mut self, window: &ArchiveWindow) -> Result<()> {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                crate::i18n::text("Текст или книга"),
-                &["txt", "md", "epub", "fb2", "fbz"],
-            )
-            .pick_file()
-        else {
-            return Ok(());
-        };
+        crate::files::pick_file(self, window, &crate::i18n::text("Текст или книга"), &["txt", "md", "epub", "fb2", "fbz"], |app, window, path| {
+            app.import_writing_file(window, path)
+        })
+    }
+
+    fn import_writing_file(&mut self, window: &ArchiveWindow, path: PathBuf) -> Result<()> {
         let mut bytes = Vec::new();
         fs::File::open(&path)?
             .take(ebooks::MAX_BOOK_BYTES as u64 + 1)
@@ -422,25 +420,19 @@ impl App {
                 }
             })
             .collect();
-        let mut dialog = rfd::FileDialog::new()
-            .add_filter(extension.to_uppercase(), &[extension])
-            .set_file_name(format!("{name}.{extension}"));
-        if let Some(directory) = &self.preferences.export.folder {
-            dialog = dialog.set_directory(directory);
-        }
-        let Some(path) = dialog.save_file() else {
-            return Ok(());
-        };
-        if !path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|value| value.eq_ignore_ascii_case(extension))
-        {
-            return Err(format!("Для этого экспорта используйте расширение .{extension}.").into());
-        }
-        manuscript_export::save(&path, extension, &doc)?;
-        window.set_writing_status(format!("Экспортировано в {}", extension.to_uppercase()).into());
-        Ok(())
+        let folder = self.preferences.export.folder.clone();
+        crate::files::save_file(self, window, &extension.to_uppercase(), &format!("{name}.{extension}"), folder.as_deref(), extension, move |_app, window, path| {
+            if !path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+            {
+                return Err(format!("Для этого экспорта используйте расширение .{extension}.").into());
+            }
+            manuscript_export::save(path, extension, &doc)?;
+            window.set_writing_status(format!("Экспортировано в {}", extension.to_uppercase()).into());
+            Ok(())
+        })
     }
 
     pub fn flush_writing(&mut self, window: &ArchiveWindow) -> Result<()> {

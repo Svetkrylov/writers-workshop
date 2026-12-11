@@ -39,19 +39,12 @@ pub(crate) struct Job {
 impl App {
     pub(crate) fn import_project(&mut self, window: &ArchiveWindow) -> Result<()> {
         self.ensure_transfer_idle()?;
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                crate::i18n::text("Файлы проектов"),
-                &[PACKAGE_EXTENSION, "json", "sqlite3", "sqlite", "db"],
-            )
-            .pick_file()
-        {
-            self.import_project_from(window, path)?;
-        }
-        Ok(())
+        crate::files::pick_file(self, window, &crate::i18n::text("Файлы проектов"), &[PACKAGE_EXTENSION, "json", "sqlite3", "sqlite", "db"], |app, window, path| {
+            app.import_project_from(window, path)
+        })
     }
 
-    fn import_project_from(&mut self, window: &ArchiveWindow, path: PathBuf) -> Result<()> {
+    pub(crate) fn import_project_from(&mut self, window: &ArchiveWindow, path: PathBuf) -> Result<()> {
         self.ensure_transfer_idle()?;
         self.flush_writing(window)?;
         let archive = self.archive.clone();
@@ -84,13 +77,9 @@ impl App {
                 }
             })
             .collect();
-        let mut dialog = rfd::FileDialog::new()
-            .set_file_name(format!("{title} — project.{extension}"))
-            .add_filter(crate::i18n::text(label), &[extension]);
-        if let Some(folder) = &options.folder {
-            dialog = dialog.set_directory(folder);
-        }
-        if let Some(mut path) = dialog.save_file() {
+        let folder = options.folder.clone();
+        crate::files::save_file(self, window, &crate::i18n::text(label), &format!("{title} — project.{extension}"), folder.as_deref(), extension, move |app, window, path| {
+            let mut path = path.to_path_buf();
             if !path
                 .extension()
                 .and_then(|value| value.to_str())
@@ -100,9 +89,8 @@ impl App {
                 filename.push(format!(".{extension}"));
                 path = PathBuf::from(filename);
             }
-            self.export_project_to(window, path)?;
-        }
-        Ok(())
+            app.export_project_to(window, path)
+        })
     }
 
     fn export_project_to(&mut self, window: &ArchiveWindow, path: PathBuf) -> Result<()> {

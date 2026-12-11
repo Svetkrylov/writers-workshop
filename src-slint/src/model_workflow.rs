@@ -91,6 +91,9 @@ pub fn start_polling(window: &ArchiveWindow, app: &Rc<RefCell<App>>) {
                     state.poll_local(&window);
                     state.poll_writing(&window);
                     state.poll_project_transfer(&window);
+                    state.poll_updates(&window);
+                    #[cfg(target_os = "android")]
+                    state.poll_android_files(&window);
                 }
             }
         });
@@ -170,6 +173,12 @@ impl App {
     }
 
     pub fn setup_map_renderer(&self, window: &ArchiveWindow) {
+        if cfg!(target_os = "android") {
+            window.set_map_render_config(MapRenderConfig::default());
+            window.set_map_generator_options(view::rows(Vec::new()));
+            window.set_map_engine_options(view::rows(Vec::new()));
+            return;
+        }
         let config = &self.preferences.map_renderer;
         let index = config.model.min(map_renderer::MODELS.len() - 1);
         let model = &map_renderer::MODELS[index];
@@ -276,6 +285,12 @@ impl App {
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    pub fn browse_map_engine(&mut self, _window: &ArchiveWindow) -> Result<()> {
+        Err("Локальная генерация изображений недоступна в Android-сборке.".into())
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn browse_map_engine(&mut self, window: &ArchiveWindow) -> Result<()> {
         let dialog = rfd::FileDialog::new().set_title(crate::i18n::text("Выберите sd-cli"));
         let dialog = if cfg!(windows) {
@@ -398,6 +413,12 @@ impl App {
         );
     }
 
+    #[cfg(target_os = "android")]
+    pub fn choose_local_file(&self, _window: &ArchiveWindow, _engine: bool) -> Result<()> {
+        Err("Локальные языковые модели недоступны в Android-сборке.".into())
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn choose_local_file(&self, window: &ArchiveWindow, engine: bool) -> Result<()> {
         let mut dialog = rfd::FileDialog::new();
         if engine && cfg!(windows) {
@@ -620,7 +641,7 @@ impl App {
                     let error = if limit == 24 {
                         "Укажите размер фрагмента от 1 до 24 КиБ или оставьте поле пустым."
                     } else {
-                        "Укажите размер фрагмента от 1 до 12 КиБ или оставьте поле пустым."
+                        "Укажите размер фрагмента от 1 до 16 КиБ или оставьте поле пустым."
                     };
                     format!("{} · {}", crate::i18n::text(name), crate::i18n::text(error))
                 })?);
@@ -632,7 +653,9 @@ impl App {
         let mut preferences = self.preferences.clone();
         preferences.analysis.local_fragments = Self::analysis_fragment_sizes(false, config.local)?;
         preferences.analysis.api_fragments = Self::analysis_fragment_sizes(true, config.remote)?;
-        preferences.analysis.via_api = config.via_api;
+        preferences.analysis.local_parallel = [config.parallel.quick, config.parallel.balanced, config.parallel.detailed]
+            .map(|slots| u8::try_from(slots).ok().filter(|slots| matches!(slots, 1 | 2 | 4)).unwrap_or(0));
+        preferences.analysis.via_api = cfg!(target_os = "android") || config.via_api;
         preferences.analysis.language = config.language.clamp(0, 2);
         preferences.analysis.preset = AnalysisPreferences::preset_at(config.preset);
         if preferences.analysis != self.preferences.analysis {
@@ -643,6 +666,7 @@ impl App {
         window.set_analysis_via_api(self.preferences.analysis.via_api);
         window.set_analysis_language(self.preferences.analysis.language);
         window.set_analysis_preset(AnalysisPreferences::preset_index(self.preferences.analysis.preset) as i32);
+        self.show_analysis_pipeline_settings(window);
         Ok(())
     }
 
@@ -712,6 +736,7 @@ impl App {
         english: bool,
         via_api: bool,
     ) -> Result<()> {
+        let via_api = cfg!(target_os = "android") || via_api;
         let language = if english {
             AnalysisLanguage::English
         } else {
@@ -751,6 +776,7 @@ impl App {
             language,
             via_api,
         } = input;
+        let via_api = cfg!(target_os = "android") || via_api;
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
         if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
             return Err("Вставьте текст или выберите источник объёмом до 32 МиБ.".into());
@@ -930,9 +956,22 @@ impl App {
         let anchor = if mode == 1 {
             self.analysis_selection_anchor.unwrap_or(window.get_analysis_row_index().max(0) as usize)
         } else { index };
+        let range = (mode == 1).then(|| {
+            let visible = window.get_analysis_visible_items();
+            let position = |target| visible.iter().position(|value| value as usize == target);
+            let Some(end) = position(index) else { return HashSet::new() };
+            let start = position(anchor).unwrap_or(end);
+            visible.iter().skip(start.min(end)).take(start.max(end) - start.min(end) + 1)
+                .map(|value| value as usize).collect::<HashSet<_>>()
+        });
         let mut excluded = pending.item.excluded.clone();
         for (row_index, row) in rows.iter().enumerate() {
-            if !row.selectable || (mode < 2 && !(anchor.min(index)..=anchor.max(index)).contains(&row_index)) {
+            let affected = match mode {
+                2 => true,
+                1 => range.as_ref().is_some_and(|range| range.contains(&row_index)),
+                _ => row_index == index,
+            };
+            if !row.selectable || !affected {
                 continue;
             }
             let key = row.key.as_str();
@@ -1294,9 +1333,14 @@ impl App {
                 .map_or_else(Default::default, |item| item.detail.clone()),
         );
         window.set_analysis_marked(rows.iter().filter(|item| item.checked).count() as i32);
+        window.set_analysis_item_query("".into());
+        window.set_analysis_item_texts(view::strings(rows.iter().map(|item| {
+            format!("{} {} {}", item.title, item.category, item.detail)
+        })));
+        let has_rows = !rows.is_empty();
         window.set_analysis_items(view::rows(rows));
         window.set_analysis_notes(notes.into());
-        window.set_analysis_row_index(0);
+        window.set_analysis_row_index(if has_rows { 0 } else { -1 });
     }
 }
 

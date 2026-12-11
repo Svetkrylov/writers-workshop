@@ -205,6 +205,83 @@ fn opens_about_and_reads_notices_from_main_sidebar() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires an interactive Windows desktop and queries GitHub"]
+fn searches_long_lists_and_checks_updates_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (window, _) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+    let titles = view::strings((0..25).map(|index| format!("Запись {index}")));
+    window.set_analysis_item_texts(titles.clone());
+    window.set_analysis_item_query("зАпИсь 24".into());
+    assert_eq!(window.get_analysis_visible_items().iter().collect::<Vec<_>>(), vec![24]);
+    window.set_source_titles(titles.clone());
+    window.set_source_query("запись 24".into());
+    assert_eq!(window.get_source_visible().iter().collect::<Vec<_>>(), vec![24]);
+    window.set_has_project(true);
+    window.set_analysis_history(true);
+    window.set_analysis_has_draft(true);
+    window.set_analysis_history_titles(titles);
+    window.set_analysis_history_index(0);
+    window.set_analysis_items(view::rows((0..25).map(|index| AnalysisItem {
+        title: format!("Запись {index}").into(),
+        category: "Тест".into(),
+        detail: format!("Описание {index}").into(),
+        checked: true,
+        selectable: true,
+        ..Default::default()
+    }).collect()));
+    window.set_analysis_item_query("".into());
+    window.set_page(5);
+    snapshot(&window, "analysis-long-list.png")?;
+    drag(&window, &[(400.0, 145.0)]);
+    snapshot(&window, "analysis-combobox-search.png")?;
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: "Запись 24".into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: "Запись 24".into() });
+    snapshot(&window, "analysis-combobox-filtered.png")?;
+    window.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Return.into() });
+    window.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Return.into() });
+    assert_eq!(window.get_analysis_history_index(), 24);
+    window.set_page(4);
+    window.set_settings_tab(19);
+    snapshot(&window, "updates-before-check.png")?;
+    window.invoke_check_update();
+    assert!(window.get_update_busy());
+    snapshot(&window, "updates-checking.png")?;
+
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    let timer = Rc::new(slint::Timer::default());
+    let timer_handle = timer.clone();
+    let attempts = Rc::new(std::cell::Cell::new(0));
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+        attempts.set(attempts.get() + 1);
+        let Some(window) = weak.upgrade() else { return };
+        if window.get_update_busy() && attempts.get() < 350 {
+            return;
+        }
+        output.replace(Some((|| -> Result<()> {
+            assert!(!window.get_update_busy(), "GitHub update check timed out");
+            assert!(!window.get_update_status().is_empty());
+            if window.get_update_available() {
+                assert_ne!(window.get_update_version(), env!("CARGO_PKG_VERSION"));
+                assert!(!window.get_update_notes().is_empty());
+                snapshot(&window, "updates-available.png")?;
+            } else {
+                snapshot(&window, "updates-none.png")?;
+            }
+            Ok(())
+        })()));
+        timer_handle.stop();
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the update verification")
+}
+
+#[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn centers_the_directional_graph_and_pans_when_it_fits() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1657,6 +1734,174 @@ fn settings_navigation_and_button_layout() -> Result<()> {
 
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
+fn maintenance_pipelines_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().to_owned();
+    let (window, app) = open_window(root.join("appdata"), &root.join("config"))?;
+    window.set_onboarding_open(false);
+    window.invoke_begin_edit(1);
+    window.set_draft(Draft { title: "Проверка конвейеров".into(), ..Default::default() });
+    window.invoke_save_draft();
+    let (archive, project) = {
+        let state = app.borrow();
+        (state.archive.clone(), state.world.as_ref().unwrap().project.clone())
+    };
+    let record = |title: &str| Record {
+        id: String::new(), kind: Kind::Character, custom_type_id: None, title: title.into(),
+        summary: String::new(), aliases: Vec::new(), tags: Vec::new(), subcategory_id: None,
+        properties: Default::default(), facts: Vec::new(), timing: Timing::default(),
+        source_id: None, source_paragraph: None, archived: false, updated_at: String::new(),
+    };
+    archive.save_record(&project.id, record("Саша"))?;
+    let mut full = record("Александр");
+    full.aliases.push("Саша".into());
+    archive.save_record(&project.id, full)?;
+    let source = archive.import_source(
+        &project.id,
+        "Evidence".into(),
+        "Sugar and herbs.".into(),
+    )?;
+    let fact = |title: &str, value: &str| {
+        let mut entry = record(title);
+        entry.kind = Kind::Lore;
+        entry.facts.push(writer_archive_core::analysis::RecordFact {
+            source_id: source.id.clone(),
+            claim: writer_archive_core::analysis::Claim {
+                field: "composition".into(),
+                value: value.into(),
+                status: writer_archive_core::analysis::ClaimStatus::Stated,
+                attributed_to: None,
+                time: None,
+                evidence: vec![writer_archive_core::analysis::Excerpt {
+                    paragraph: 1,
+                    quote: "Sugar and herbs.".into(),
+                }],
+            },
+        });
+        entry
+    };
+    let mut sugar = fact("Sugar drink", "sugar");
+    sugar.aliases.push("Herbal drink".into());
+    let herbal = fact("Herbal drink", "herbs");
+    let sugar_claim = sugar.facts[0].claim.clone();
+    let herbal_claim = herbal.facts[0].claim.clone();
+    let sugar = archive.save_record(&project.id, sugar)?;
+    let herbal = archive.save_record(&project.id, herbal)?;
+    let reference = |key: &str, record: &Record| writer_archive_core::analysis::ReviewedReference {
+        key: key.into(),
+        record_id: record.id.clone(),
+        kind: record.kind,
+        title: record.title.clone(),
+        evidence: writer_archive_core::analysis::Excerpt {
+            paragraph: 1,
+            quote: "Sugar and herbs.".into(),
+        },
+    };
+    archive.append_reviewed_analysis_to_source(
+        &project.id,
+        &source.id,
+        "Sugar and herbs.".into(),
+        writer_archive_core::analysis::ReviewedAnalysis {
+            records: Vec::new(),
+            relations: Vec::new(),
+            references: vec![reference("sugar", &sugar), reference("herbal", &herbal)],
+            facts: vec![
+                writer_archive_core::analysis::ReviewedFact {
+                    key: "sugar-fact".into(),
+                    record_key: "sugar".into(),
+                    claim: sugar_claim,
+                },
+                writer_archive_core::analysis::ReviewedFact {
+                    key: "herbal-fact".into(),
+                    record_key: "herbal".into(),
+                    claim: herbal_claim,
+                },
+            ],
+            tags: Vec::new(),
+        },
+    )?;
+    app.borrow_mut().reload(&window)?;
+    window.set_page(4);
+    window.set_settings_tab(18);
+    let mut text = window.get_analysis_pipeline_config();
+    text.via_api = true;
+    text.preset = 0;
+    text.remote.quick = "24".into();
+    window.set_analysis_pipeline_config(text);
+    window.set_maintenance_config(MaintenanceConfig {
+        duplicates: true, relations: false, chronology: true, preset: 1,
+    });
+    window.invoke_save_analysis_pipelines();
+    let saved = app.borrow().store.load()?;
+    assert!(saved.analysis.via_api);
+    assert!(!saved.analysis.maintenance.relations);
+    assert_eq!(saved.analysis.api_fragments[0], Some(24));
+    window.invoke_run_maintenance();
+    assert_eq!(window.get_maintenance_items().row_count(), 2);
+    assert_eq!(
+        window.get_maintenance_marked(),
+        1,
+        "{:?}",
+        window
+            .get_maintenance_items()
+            .iter()
+            .map(|row| format!("{}: checked={}, selectable={}, {}", row.title, row.checked, row.selectable, row.detail))
+            .collect::<Vec<_>>()
+    );
+    assert!(window.get_maintenance_items().iter().any(|row| {
+        !row.selectable && !row.checked && row.detail.contains("ручн")
+    }));
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(1200.0, 800.0));
+    window.invoke_open_analysis_settings();
+    assert!(window.get_analysis_settings_open());
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(50), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some((|| -> Result<()> {
+                snapshot(&window, "analysis-settings-modal.png")?;
+                window.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(600.0, 450.0),
+                    delta_x: 0.0,
+                    delta_y: -600.0,
+                });
+                snapshot(&window, "analysis-settings-modal-maintenance.png")?;
+                assert!(window.invoke_save_analysis_settings(
+                    window.get_analysis_pipeline_config(),
+                    window.get_maintenance_config(),
+                ).is_empty());
+                snapshot(&window, "analysis-pipelines.png")?;
+                window.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(900.0, 700.0),
+                    delta_x: 0.0,
+                    delta_y: -700.0,
+                });
+                snapshot(&window, "analysis-maintenance-results.png")?;
+                window.invoke_apply_maintenance();
+                let world = archive.world(&project.id)?;
+                assert_eq!(world.records.iter().filter(|record| !record.archived).count(), 3);
+                assert_eq!(world.records.iter().filter(|record| record.archived).count(), 1);
+                assert_eq!(window.get_maintenance_items().row_count(), 0);
+                window.invoke_run_maintenance();
+                assert_eq!(window.get_maintenance_items().row_count(), 1);
+                assert_eq!(window.get_maintenance_marked(), 0);
+                let (fresh, _) = open_window(root.join("appdata"), &root.join("config"))?;
+                assert!(fresh.get_analysis_pipeline_config().via_api);
+                assert!(!fresh.get_maintenance_config().relations);
+                assert_eq!(fresh.get_analysis_pipeline_config().remote.quick, "24");
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
 fn settings_round_trip_in_native_window() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().to_owned();
@@ -1889,7 +2134,7 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
         preset: 2,
         local: AnalysisFragments { detailed: "13".into(), ..Default::default() },
         ..Default::default()
-    }).is_empty());
+    }, window.get_maintenance_config()).is_empty());
     assert!(!window.get_local_busy());
     assert!(window.get_analysis_fragment().is_empty());
     let local = AnalysisFragments { detailed: "2".into(), ..Default::default() };
@@ -1898,8 +2143,20 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
         local: local.clone(),
         remote: AnalysisFragments { quick: "24".into(), ..Default::default() },
         ..Default::default()
-    }).is_empty());
+    }, window.get_maintenance_config()).is_empty());
     snapshot(window, "local-analysis.png")?;
+    assert_eq!(window.get_analysis_pipeline_config().parallel.quick, 2);
+    assert_eq!(window.get_analysis_pipeline_config().parallel.detailed, 4);
+    window.invoke_open_analysis_settings();
+    snapshot(window, "local-analysis-settings.png")?;
+    window.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(560.0, 500.0),
+        delta_x: 0.0,
+        delta_y: -420.0,
+    });
+    snapshot(window, "local-analysis-settings-slots.png")?;
+    drag(window, &[(60.0, 50.0)]);
+    assert!(!window.get_analysis_settings_open());
     window.set_analysis_via_api(true);
     window.set_analysis_preset(0);
     assert_eq!(window.get_analysis_fragment(), "24");
@@ -1907,6 +2164,12 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     window.invoke_open_analysis_settings();
     assert!(window.get_analysis_settings_open());
     snapshot(window, "analysis-settings.png")?;
+    window.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(560.0, 500.0),
+        delta_x: 0.0,
+        delta_y: -520.0,
+    });
+    snapshot(window, "analysis-settings-maintenance.png")?;
     drag(window, &[(60.0, 50.0)]);
     assert!(!window.get_analysis_settings_open());
     window.invoke_open_analysis_help();

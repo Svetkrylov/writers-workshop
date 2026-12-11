@@ -88,20 +88,16 @@ impl App {
         Ok(())
     }
 
-    pub fn export_diagnostics(&self, window: &ArchiveWindow) -> Result<()> {
+    pub fn export_diagnostics(&mut self, window: &ArchiveWindow) -> Result<()> {
         if !self.diagnostics.status()?.accepted {
             return Err("Для экспорта отчёта необходимо согласие.".into());
         }
-        let file = rfd::FileDialog::new()
-            .set_title(crate::i18n::text("Сохранить отчёт диагностики"))
-            .add_filter("JSON", &["json"])
-            .set_file_name(crate::i18n::text("Диагностика Архива писателя.json"))
-            .save_file();
-        if let Some(path) = file {
-            self.diagnostics.export(&path)?;
+        let diagnostics = self.diagnostics.clone();
+        crate::files::save_file(self, window, &crate::i18n::text("Сохранить отчёт диагностики"), &crate::i18n::text("Диагностика Архива писателя.json"), None, "json", move |_app, window, path| {
+            diagnostics.export(path)?;
             window.set_diagnostics_status("Отчёт сохранён. Его можно передать вручную.".into());
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn clear_diagnostics(&self, window: &ArchiveWindow) -> Result<()> {
