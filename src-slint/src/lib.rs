@@ -1536,7 +1536,7 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
         let shared = Rc::clone(&app);
         move || {
             if let Some(ui) = weak.upgrade() {
-                shared.borrow_mut().check_updates(&ui);
+                shared.borrow_mut().check_updates(&ui, false);
             }
         }
     });
@@ -2467,6 +2467,8 @@ pub fn run() -> Result<()> {
         panic_logger.panic();
         previous_hook(info);
     }));
+    #[cfg(any(windows, target_os = "android"))]
+    state.borrow_mut().check_updates(&window, true);
     let result = window.run();
     logger.finish(if result.is_ok() {
         diagnostics::Outcome::Ok

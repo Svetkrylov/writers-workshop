@@ -152,7 +152,10 @@ fn parse_release(payload: &str, current: &str) -> Result<Option<Release>> {
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map_or_else(|| format!("Writer's Workshop {version}"), str::to_owned),
-        notes: response.body.unwrap_or_default().trim().to_owned(),
+        notes: crate::manuscript_projection::Projection::new(response.body.as_deref().unwrap_or(""))
+            .text
+            .trim()
+            .to_owned(),
         version,
         asset,
     }))
@@ -267,17 +270,21 @@ pub struct UpdateJob {
 }
 
 enum UpdateEvent {
-    Checked(std::result::Result<Option<Release>, String>),
+    Checked {
+        result: std::result::Result<Option<Release>, String>,
+        notify: bool,
+    },
     Downloaded(std::result::Result<PathBuf, String>),
     Progress(u64),
 }
 
 impl crate::App {
-    pub fn check_updates(&mut self, window: &crate::ArchiveWindow) {
+    pub fn check_updates(&mut self, window: &crate::ArchiveWindow, notify: bool) {
         if window.get_update_busy() {
             return;
         }
         self.available_update = None;
+        window.set_update_notification_open(false);
         window.set_update_available(false);
         window.set_update_busy(true);
         window.set_update_installing(false);
@@ -287,7 +294,7 @@ impl crate::App {
         self.update_job = Some(UpdateJob { receiver });
         std::thread::spawn(move || {
             let result = latest(env!("CARGO_PKG_VERSION")).map_err(|error| error.to_string());
-            let _ = sender.send(UpdateEvent::Checked(result));
+            let _ = sender.send(UpdateEvent::Checked { result, notify });
         });
     }
 
@@ -346,7 +353,7 @@ impl crate::App {
                         crate::i18n::text(&format!("Загрузка обновления · {percent}%")).into(),
                     );
                 }
-                UpdateEvent::Checked(result) => {
+                UpdateEvent::Checked { result, notify } => {
                     self.update_job = None;
                     window.set_update_busy(false);
                     match result {
@@ -370,6 +377,7 @@ impl crate::App {
                                 .into(),
                             );
                             self.available_update = Some(release);
+                            window.set_update_notification_open(notify);
                         }
                         Ok(None) => {
                             window.set_update_available(false);
@@ -452,7 +460,7 @@ mod tests {
         serde_json::json!({
             "tag_name": version,
             "name": "Новая версия",
-            "body": "Добавлен поиск и обновления.",
+            "body": "- **Добавлен поиск**\n- Улучшены обновления.",
             "html_url": "https://github.com/Svetkrylov/writers-workshop/releases",
             "assets": [{"name": asset, "browser_download_url": format!("https://github.com/Svetkrylov/writers-workshop/releases/download/{version}/{asset}"), "size": 1024, "digest": null}]
         }).to_string()
@@ -481,6 +489,8 @@ mod tests {
         assert_eq!(release.version, "0.4.0");
         assert_eq!(release.title, "Новая версия");
         assert!(release.notes.contains("поиск"));
+        assert!(release.notes.contains("• Добавлен поиск"));
+        assert!(!release.notes.contains("**"));
         assert!(parse_release(
             &payload("0.3.14", "Writer-Workshop-0.3.14-Windows-x64-Setup.exe"),
             "0.3.14"
@@ -499,6 +509,48 @@ mod tests {
             let error = download_installer(&release, |_| {}).unwrap_err();
             assert!(error.to_string().contains("SHA-256"));
         }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop"]
+    fn shows_and_dismisses_startup_update_notice() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (window, app) = crate::open_window(temp.path().join("data"), &temp.path().join("config"))?;
+        window.show()?;
+        window.window().set_size(slint::LogicalSize::new(1000.0, 700.0));
+        let release = parse_release(
+            &payload("v0.4.0", "Writer-Workshop-0.4.0-Windows-x64-Setup.exe"),
+            env!("CARGO_PKG_VERSION"),
+        )?
+        .unwrap();
+        let check = |notify, result| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender.send(UpdateEvent::Checked { result, notify }).unwrap();
+            let mut app = app.borrow_mut();
+            app.update_job = Some(UpdateJob { receiver });
+            app.poll_updates(&window);
+        };
+        check(true, Err("offline".to_owned()));
+        assert!(!window.get_update_notification_open());
+        check(false, Ok(Some(release.clone())));
+        assert!(window.get_update_available());
+        assert!(!window.get_update_notification_open());
+        check(true, Ok(Some(release)));
+        assert!(window.get_update_notification_open());
+        assert_eq!(window.get_update_version(), "0.4.0");
+        crate::desktop_test::snapshot(&window, "update-notice-short.png")?;
+
+        let long_notes = (1..=24)
+            .map(|index| format!("• Изменение {index} с подробным описанием."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        window.set_update_notes(long_notes.into());
+        crate::desktop_test::snapshot(&window, "update-notice-long.png")?;
+        crate::desktop_test::drag(&window, &[(955.0, 319.0)]);
+        assert!(!window.get_update_notification_open());
+        assert!(window.get_update_available());
         Ok(())
     }
 

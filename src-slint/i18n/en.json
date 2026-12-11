@@ -18,6 +18,8 @@
     "Поиск источника": "Search sources",
     "Поиск по предложениям": "Search proposals",
     "Обновления": "Updates",
+    "Есть обновление": "Update available",
+    "Новая версия": "New version",
     "Текущая версия": "Current version",
     "Проверяется последний стабильный релиз Writer's Workshop на GitHub. Обновление устанавливается поверх текущей версии; настройки и проекты сохраняются.": "Checks the latest stable Writer's Workshop release on GitHub. The update installs over the current version; settings and projects are preserved.",
     "Загрузка и установка…": "Downloading and installing…",

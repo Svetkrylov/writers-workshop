@@ -50,12 +50,15 @@ impl PromptStage {
     }
 
     pub fn default_prompt(self) -> &'static str {
-        match self {
-            Self::Catalog => include_str!("analysis/catalog.txt"),
-            Self::Chronology => include_str!("analysis/chronology.txt"),
-            Self::Review => include_str!("analysis/review.txt"),
-        }
-        .trim_end()
+        static PROMPTS: std::sync::LazyLock<[String; 3]> = std::sync::LazyLock::new(|| {
+            [
+                include_str!("analysis/catalog.txt"),
+                include_str!("analysis/chronology.txt"),
+                include_str!("analysis/review.txt"),
+            ]
+            .map(|prompt| prompt.trim_end().replace("\r\n", "\n"))
+        });
+        &PROMPTS[self as usize]
     }
 }
 

@@ -26,6 +26,7 @@ export { CanvasSelection, WritingCanvasFrame, WritingCanvasRequest }
 import { AnalysisItem, AnalysisView, LocalAdvice, LocalConfig } from "local_model.slint";
 import { AnalysisConfig, AnalysisFragments, AnalysisHelp, AnalysisSettings, MaintenanceConfig } from "analysis_settings.slint";
 import { RemovalDialog } from "removal_dialog.slint";
+import { UpdateNotice } from "update_notice.slint";
 export { Style, ColourField, TagChoice, AnalysisItem, LocalAdvice, LocalConfig }
 export { AnalysisConfig, AnalysisFragments, MaintenanceConfig }
 export { GraphBand, GraphBoard, GraphColour, GraphDisplay, GraphEdge, GraphFilterState, GraphNode }
@@ -97,6 +98,7 @@ export component ArchiveWindow inherits Window {
     in property <bool> update-busy;
     in property <bool> update-installing;
     in property <bool> update-available;
+    in-out property <bool> update-notification-open;
     in property <string> update-version;
     in property <string> update-title;
     in property <string> update-notes;
@@ -1493,6 +1495,20 @@ export component ArchiveWindow inherits Window {
         maximum: root.sidebar-max;
         resize(next) => { root.sidebar-preferred = round(next / 1px); }
         commit => { root.save-panel-widths(); }
+    }
+
+    if root.update-notification-open && root.update-available && !root.onboarding-open : UpdateNotice {
+        width: min(390px, root.width - 32px);
+        height-limit: min(395px, root.height - 32px);
+        x: root.width - self.width - 16px;
+        y: root.height - self.height - 16px;
+        version: root.update-version;
+        notes: root.update-notes;
+        status: root.update-status;
+        busy: root.update-busy;
+        installing: root.update-installing;
+        install => { root.install-update(); }
+        dismiss => { root.update-notification-open = false; }
     }
 
     remove-analysis := RemovalDialog {

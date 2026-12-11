@@ -7,14 +7,14 @@
 - **Анализ текста.** Улучшены деление на сцены, привязка цитат и сверка событий и связей. Обычный лимит фрагмента увеличен до 16 КиБ, а для локальной модели можно настроить параллельные слоты с учётом доступного контекста.
 - **Проверка картотеки.** Новый локальный разбор находит возможные дубли, проверяет связи и хронологию, распознаёт реальные и вымышленные календари. Отмеченные исправления применяются после подтверждения.
 - **Интерфейс.** Добавлен поиск в длинных списках, в том числе по источникам и предложениям анализа. В редакторе можно анализировать выделенный текст. Уточнено отображение связей на графе.
-- **Windows.** Архивы `.writerproj` можно открывать из Проводника. В настройках можно проверить наличие обновления на GitHub, скачать установщик и запустить его после проверки SHA-256.
+- **Windows.** Архивы `.writerproj` можно открывать из Проводника. Приложение проверяет обновления при запуске и показывает версию, кнопку обновления и список изменений. Ручная проверка также доступна в настройках. Перед запуском установщика проверяется SHA-256.
 
 ### English
 
 - **Text analysis.** Improved scene splitting, quotation matching, and verification of events and relationships. The standard fragment limit is now 16 KiB, and local model slots can be configured within the available context.
 - **Catalog review.** A new local review finds possible duplicates, checks relationships and chronology, and recognizes real and fictional calendars. Selected corrections are applied after confirmation.
 - **Interface.** Added search to long lists, including sources and analysis proposals. The editor can analyze selected text. Improved how relationships are shown in the graph.
-- **Windows.** Open `.writerproj` archives from File Explorer. Check for GitHub updates in Settings, then download and launch Setup after SHA-256 verification.
+- **Windows.** Open `.writerproj` archives from File Explorer. The app checks for updates on startup and shows the version, an Update button, and release notes. Manual checks are also available in Settings. Setup runs after SHA-256 verification.
 
 ## 0.3.14 — 2026-12-06
 

@@ -1,0 +1,83 @@
+import { I18n } from "i18n.slint";
+import { ScrollView } from "scroll.slint";
+import { ActionButton, Caption, SectionTitle, Style, Surface } from "style.slint";
+
+export component UpdateNotice inherits Surface {
+    in property <string> version;
+    in property <string> notes;
+    in property <string> status;
+    in property <bool> busy;
+    in property <bool> installing;
+    in property <length> height-limit;
+    callback install();
+    callback dismiss();
+
+    private property <bool> install-requested;
+    private property <length> inset: 14px;
+    private property <length> gap: 9px;
+
+    height: 2 * root.inset + header.preferred-height + root.gap + changes.height;
+    border-color: Style.accent;
+    drop-shadow-color: #0005;
+    drop-shadow-blur: 14px;
+    drop-shadow-offset-y: 3px;
+    accessible-role: groupbox;
+    accessible-label: I18n.tr("Есть обновление");
+
+    TouchArea {}
+    header := VerticalLayout {
+        x: root.inset;
+        y: root.inset;
+        width: root.width - 2 * root.inset;
+        height: self.preferred-height;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            SectionTitle {
+                text: I18n.tr("Есть обновление");
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            ActionButton {
+                width: Style.compact-control-height;
+                compact: true;
+                text: "×";
+                accessible-label: I18n.tr("Закрыть");
+                clicked => { root.dismiss(); }
+            }
+        }
+        Caption { text: I18n.tr("Новая версия") + " " + root.version; }
+        HorizontalLayout {
+            ActionButton {
+                text: root.installing ? I18n.tr("Загрузка и установка…") : I18n.tr("Обновить");
+                primary: true;
+                enabled: !root.busy;
+                clicked => { root.install-requested = true; root.install(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        if root.install-requested && root.status != "" : Caption { text: root.status; }
+    }
+
+    changes := ScrollView {
+        x: root.inset;
+        y: root.inset + header.height + root.gap;
+        width: root.width - 2 * root.inset;
+        min-height: 0px;
+        height: min(notes-label.preferred-height, max(0px, root.height-limit - changes.y - root.inset));
+        horizontal-scrollbar-policy: always-off;
+        mouse-drag-pan-enabled: true;
+        content-width: self.visible-width;
+        content-height: notes-label.preferred-height;
+
+        notes-label := Text {
+            width: changes.visible-width;
+            height: self.preferred-height;
+            text: root.notes;
+            color: Style.ink;
+            font-size: Style.text-size * 1px;
+            wrap: word-wrap;
+        }
+    }
+}
