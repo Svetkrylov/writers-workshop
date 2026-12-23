@@ -14,8 +14,9 @@ export { I18n }
 import { Palette } from "std-widgets.slint";
 import { AboutDialog, AboutNotice } from "about.slint";
 export { AboutNotice }
-import { ActionButton, Caption, HeaderButton, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
+import { ActionButton, Caption, CardPicture, HeaderButton, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
 import { ColourField, SettingsView, ShortcutRow } from "settings.slint";
+import { DesktopProjectBar, DesktopSideNavigation } from "desktop_navigation.slint";
 export { ShortcutRow }
 import { WelcomeWizard } from "onboarding.slint";
 import { CardTags, CatalogManager, TagChoice } from "catalog.slint";
@@ -50,6 +51,43 @@ export struct Draft {
     date-label: string,
 }
 
+component CatalogDesignEntry inherits ActionButton {
+    in property <Item> item;
+    accessible-label: root.item.title + " · " + root.item.category;
+    compact: Style.editorial;
+    min-width: 0px;
+    min-height: Style.atlas ? 61px : max(Style.compact-control-height, 32px);
+    max-width: 10000px;
+    border-radius: Style.surface-radius;
+    HorizontalLayout {
+        padding: 6px;
+        spacing: 5px;
+        if root.item.picture.width > 0 : CardPicture {
+            picture: root.item.picture; tile-size: Style.atlas ? 32px : 22px;
+            cross-axis-self-alignment: center;
+        }
+        if root.item.picture.width == 0 : Rectangle {
+            width: 3px; border-radius: 1.5px; background: root.item.tint;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title; color: Style.ink; font-size: Style.text-size * 1px;
+                font-weight: 620; overflow: elide; vertical-alignment: center;
+            }
+            if Style.atlas : Text {
+                text: root.item.category; color: Style.muted; font-size: Style.compact-text-size; overflow: elide;
+            }
+        }
+        if Style.editorial : Text {
+            width: root.width * 0.33 - 6px;
+            text: root.item.category; color: Style.muted; font-size: Style.compact-text-size;
+            overflow: elide; vertical-alignment: center;
+        }
+    }
+}
+
 export component ArchiveWindow inherits Window {
     title: "Writer's Workshop";
     icon: @image-url("../../packaging/windows/branding/02-drafting-bench.svg");
@@ -73,6 +111,14 @@ export component ArchiveWindow inherits Window {
 
     in-out property <bool> dark;
     changed dark => { Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light; }
+    callback select-interface-design(int);
+    callback select-interface-color-mode(int);
+    callback update-system-colour();
+    Timer {
+        interval: 2s;
+        running: Style.desktop-designs && Style.interface-color-mode == 0;
+        triggered => { root.update-system-colour(); }
+    }
     in-out property <int> page;
     changed page => {
         if Style.phone-layout && root.page == 4 && root.previous-page != 4 {
@@ -80,8 +126,12 @@ export component ArchiveWindow inherits Window {
         }
         root.previous-page = root.page;
         if Style.phone-layout { root.sidebar-collapsed = true; }
+        if root.page != 6 { root.writing-focus = false; }
         if root.page == 1 || root.page == 2 { root.refresh-view(); }
-        if root.page != 2 { root.graph-card = {}; }
+        if root.page != 2 {
+            root.graph-card = {};
+            if Style.atlas { root.graph-fullscreen = false; }
+        }
         root.visit-section(root.page);
         if root.page == 4 && root.settings-tab >= 13 { root.visit-section(root.settings-tab); }
     }
@@ -163,27 +213,52 @@ export component ArchiveWindow inherits Window {
         }
     }
     private property <bool> graph-fullscreen;
+    private property <bool> writing-focus;
+    private property <bool> atlas-graph-focus: Style.atlas && root.page == 2 && root.form == 0 && root.graph-fullscreen;
+    private property <bool> workspace-focus: root.writing-focus || root.atlas-graph-focus;
+    private property <bool> design-navigation-collapsed;
     private property <bool> phone-timeline-options;
     private property <bool> phone-writing: Style.phone-layout && root.page == 6 && root.form == 0 && root.has-project;
     private property <bool> phone-writing-input: root.phone-writing && Style.keyboard-open;
     private property <bool> phone-graph: Style.phone-layout && root.page == 2 && root.form == 0 && root.has-project;
-    private property <length> content-padding: Style.phone-layout ? (root.phone-graph ? 0px : 10px) : min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
+    private property <length> content-padding: Style.phone-layout ? (root.phone-graph ? 0px : 10px)
+        : root.writing-focus ? 12px
+        : Style.atlas ? min(Style.spacing * 1px, 16px)
+        : Style.editorial ? min(Style.spacing * 1.5px, 22px)
+        : min(Style.spacing * 2px, root.width < 1020px ? 24px : 48px);
     private property <length> horizontal-content-padding: root.phone-writing ? 0px : root.content-padding;
     private property <length> sidebar-max: Style.phone-layout ? 220px : clamp(root.width - 620px, 220px, 440px);
     private property <float> sidebar-reveal: root.sidebar-collapsed ? 0 : 1;
     animate sidebar-reveal { duration: 180ms; easing: ease-in-out; }
-    private property <length> sidebar-width: Style.phone-layout ? 0px : 48px
-        + root.sidebar-reveal * (clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max) - 48px);
+    private property <length> sidebar-width: Style.phone-layout || root.workspace-focus || Style.editorial ? 0px
+        : Style.atlas ? (root.design-navigation-collapsed ? 48px : 94px)
+        : Style.cabinet ? (root.design-navigation-collapsed ? 52px : clamp(root.width * 0.17, 179px, 212px))
+        : 48px + root.sidebar-reveal * (clamp(root.sidebar-preferred * 1px, 220px, root.sidebar-max) - 48px);
     function toggle-sidebar() {
         if Style.phone-layout { root.phone-menu-open = !root.phone-menu-open; return; }
+        if Style.custom-design {
+            if root.writing-focus { root.writing-focus = false; }
+            else if root.atlas-graph-focus { root.graph-fullscreen = false; }
+            else { root.design-navigation-collapsed = !root.design-navigation-collapsed; }
+            return;
+        }
         root.sidebar-collapsed = !root.sidebar-collapsed;
         root.save-panel-widths();
+    }
+    function open-guide() {
+        root.open-phone-page(4);
+        root.settings-tab = 13;
     }
     private property <length> workspace-width: max(0px, root.width - Style.safe-left - Style.safe-right - root.sidebar-width - 2 * root.horizontal-content-padding);
     private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
     private property <length> catalog-max: clamp(root.width - root.sidebar-width - 2 * root.content-padding
         - root.catalog-divider-width - 290px, 210px, 840px);
-    private property <length> catalog-width: Style.phone-layout ? root.workspace-width : clamp(root.catalog-preferred * 1px, 210px, root.catalog-max);
+    private property <int> atlas-catalog-preferred: 405;
+    private property <int> editorial-catalog-preferred: 292;
+    private property <length> catalog-width: Style.phone-layout ? root.workspace-width
+        : clamp((Style.atlas ? root.atlas-catalog-preferred
+            : Style.editorial ? root.editorial-catalog-preferred : root.catalog-preferred) * 1px, 210px, root.catalog-max);
+    private property <int> catalog-columns: Style.atlas && root.catalog-width >= 330px ? 2 : 1;
     in-out property <string> query;
     in property <bool> has-project;
     in property <string> project-name;
@@ -694,7 +769,11 @@ export component ArchiveWindow inherits Window {
         width: parent.width; height: parent.height;
         capture-key-pressed(event) => {
             if event.repeat { return reject; }
-            if root.phone-graph && root.graph-fullscreen && event.text == Key.Escape {
+            if root.writing-focus && event.text == Key.Escape {
+                root.writing-focus = false;
+                return accept;
+            }
+            if (root.phone-graph || root.atlas-graph-focus) && root.graph-fullscreen && event.text == Key.Escape {
                 root.graph-fullscreen = false;
                 return accept;
             }
@@ -750,6 +829,20 @@ export component ArchiveWindow inherits Window {
             }
             go-back => { root.phone-back(); }
         }
+        if (Style.editorial || Style.atlas) && !root.workspace-focus : DesktopProjectBar {
+            projects: root.projects;
+            project-index <=> root.project-index;
+            has-project: root.has-project;
+            collapsed: root.design-navigation-collapsed;
+            settings-active: root.page == 4 && root.form == 0;
+            page: root.form == 0 ? root.page : -1;
+            open-project(index) => { root.open-project(index); }
+            new-project => { root.begin-edit(1); }
+            select(page) => { root.open-phone-page(page); }
+            guide => { root.open-guide(); }
+            about => { about-popup.show(); }
+            toggle => { root.toggle-sidebar(); }
+        }
         Rectangle {
         vertical-stretch: 1;
         min-height: 0px;
@@ -761,7 +854,21 @@ export component ArchiveWindow inherits Window {
         width: parent.width;
         height: parent.height;
         visible: !Style.phone-layout || !root.phone-menu-open;
-        if !Style.phone-layout : Rectangle {
+        if (Style.cabinet || Style.atlas) && !root.workspace-focus : DesktopSideNavigation {
+            width: root.sidebar-width;
+            projects: root.projects;
+            project-index <=> root.project-index;
+            has-project: root.has-project;
+            collapsed: root.design-navigation-collapsed;
+            page: root.form == 0 ? root.page : -1;
+            open-project(index) => { root.open-project(index); }
+            new-project => { root.begin-edit(1); }
+            select(page) => { root.open-phone-page(page); }
+            guide => { root.open-guide(); }
+            about => { about-popup.show(); }
+            toggle => { root.toggle-sidebar(); }
+        }
+        if !Style.phone-layout && !Style.custom-design : Rectangle {
             width: root.sidebar-width;
             background: Style.sidebar;
             clip: true;
@@ -1066,6 +1173,8 @@ export component ArchiveWindow inherits Window {
                     set-font(reading, index) => { root.set-font(reading, index); }
                     import-font => { root.import-font(); }
                     save-appearance => { root.save-appearance(); }
+                    select-interface-design(index) => { root.select-interface-design(index); }
+                    select-interface-color-mode(index) => { root.select-interface-color-mode(index); }
                     save-android-preferences => { root.save-android-preferences(); }
                     browse-folder(export) => { root.browse-folder(export); }
                     save-storage(export) => { root.save-storage(export); }
@@ -1101,6 +1210,18 @@ export component ArchiveWindow inherits Window {
                 list-collapsed <=> root.writing-list-collapsed;
                 available-width: root.workspace-width;
                 list-limit: clamp(root.workspace-width - 355px, 160px, 420px);
+                focus-mode <=> root.writing-focus;
+                context-record: root.selected;
+                context-source: root.reader-title;
+                open-context-record => {
+                    if root.selected.key != "" {
+                        root.page = 0;
+                        root.select-record(root.selected.key);
+                    }
+                }
+                open-context-source => {
+                    if root.reader-source-key != "" { root.open-source(root.reader-source-key); }
+                }
                 save-layout => { root.save-panel-widths(); }
                 draft <=> root.writing-draft;
                 documents: root.writing-documents;
@@ -1396,7 +1517,7 @@ export component ArchiveWindow inherits Window {
                         icon: "＋"; text: I18n.tr("Источник"); primary: true; clicked => { root.import-source(); }
                     }
                 }
-                if !Style.phone-layout : HorizontalLayout {
+                if !Style.phone-layout && !root.atlas-graph-focus : HorizontalLayout {
                     spacing: 8px;
                     VerticalLayout {
                         spacing: 3px;
@@ -1404,20 +1525,28 @@ export component ArchiveWindow inherits Window {
                         Caption { text: root.project-name; }
                         Text {
                             text: root.page == 0 ? I18n.tr("Каталог мира") : root.page == 1 ? I18n.tr("Хронология") : root.page == 2 ? I18n.tr("Карта связей") : I18n.tr("Источники");
-                            color: Style.ink; font-family: Style.reading-font; font-size: 30px; font-weight: 660;
+                            color: Style.ink;
+                            font-family: Style.editorial || Style.atlas ? Style.ui-font : Style.reading-font;
+                            font-size: Style.editorial ? 24px : 30px; font-weight: 660;
                         }
                     }
                     HeaderButton {
                         text: I18n.tr("Экспорт");
                         icon: "↗";
+                        max-width: Style.custom-design ? 154px : 10000px;
                         enabled: !root.project-transfer-busy;
                         clicked => { root.export-project(); }
                     }
                     if root.page == 0 || root.page == 1 : HeaderButton {
                         icon: "＋"; text: root.page == 1 ? I18n.tr("Событие") : I18n.tr("Запись"); primary: true;
+                        max-width: Style.custom-design ? 154px : 10000px;
                         clicked => { root.begin-edit(2); }
                     }
-                    if root.page == 3 : HeaderButton { icon: "＋"; text: I18n.tr("Источник"); primary: true; clicked => { root.import-source(); } }
+                    if root.page == 3 : HeaderButton {
+                        icon: "＋"; text: I18n.tr("Источник"); primary: true;
+                        max-width: Style.custom-design ? 154px : 10000px;
+                        clicked => { root.import-source(); }
+                    }
                 }
 
                 if root.page == 0 : VerticalLayout {
@@ -1508,24 +1637,58 @@ export component ArchiveWindow inherits Window {
                     }
                     HorizontalLayout {
                         vertical-stretch: 1;
-                        if !Style.phone-layout || !root.catalog-detail-open : ScrollView {
+                        if !Style.phone-layout || !root.catalog-detail-open : catalog-list := ScrollView {
                             width: root.catalog-width;
                             horizontal-scrollbar-policy: always-off;
                             content-width: self.visible-width;
-                            VerticalLayout {
-                                alignment: start;
-                                spacing: 6px;
-                                if Style.phone-layout && root.records.length == 0 : Caption {
-                                    text: I18n.tr("По этим фильтрам записей нет.");
-                                    wrap: word-wrap;
-                                }
-                                for item in root.records : ActionButton {
-                                    text: item.title + " · " + item.category;
-                                    picture: item.picture;
-                                    text-alignment: left;
-                                    max-width: 840px;
-                                    selected: item.key == root.selected.key;
-                                    clicked => { root.catalog-detail-open = true; root.select-record(item.key); }
+                            content-height: max(empty-caption.preferred-height, self.header-height + self.rows * self.pitch);
+                            property <length> header-height: Style.editorial && self.rows > 0 ? (Style.text-size + 10) * 1px : 0px;
+                            property <length> row-height: Style.atlas ? 61px
+                                : Style.editorial ? max(Style.compact-control-height, 32px)
+                                : max((Style.button-size + Style.touch-extra) * 1px, Style.phone-layout ? 44px : 42px);
+                            property <length> pitch: self.row-height + (Style.editorial || Style.atlas ? 5px : 6px);
+                            property <int> rows: ceil(root.records.length / (1.0 * root.catalog-columns));
+                            // Keep rounded controls close to the viewport even in very long catalogs.
+                            property <int> first: max(0, floor((-self.content-y - self.header-height) / self.pitch) - 1);
+                            property <int> count: max(0, min(self.rows - self.first, ceil(self.visible-height / self.pitch) + 3));
+                            empty-caption := Caption {
+                                visible: (Style.phone-layout || Style.custom-design) && root.records.length == 0;
+                                text: self.visible ? I18n.tr("По этим фильтрам записей нет.") : "";
+                                width: catalog-list.visible-width;
+                            }
+                            if catalog-list.header-height > 0px && -catalog-list.content-y < catalog-list.header-height : HorizontalLayout {
+                                x: 0px; y: 0px;
+                                width: catalog-list.visible-width;
+                                height: catalog-list.header-height;
+                                padding-left: 9px; padding-right: 6px;
+                                Caption { text: I18n.tr("Название"); horizontal-stretch: 1; }
+                                Caption { text: I18n.tr("Тип записи"); width: root.catalog-width * 0.33; }
+                            }
+                            for row in catalog-list.count : HorizontalLayout {
+                                y: catalog-list.header-height + (catalog-list.first + row) * catalog-list.pitch;
+                                width: catalog-list.visible-width;
+                                height: catalog-list.row-height;
+                                spacing: 5px;
+                                for column in root.catalog-columns : slot := Rectangle {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    property <int> index: (catalog-list.first + row) * root.catalog-columns + column;
+                                    if slot.index < root.records.length && (Style.editorial || Style.atlas) : CatalogDesignEntry {
+                                        width: parent.width; height: parent.height;
+                                        item: root.records[slot.index];
+                                        selected: self.item.key == root.selected.key;
+                                        clicked => { root.catalog-detail-open = true; root.select-record(self.item.key); }
+                                    }
+                                    if slot.index < root.records.length && !Style.editorial && !Style.atlas : ActionButton {
+                                        property <Item> item: root.records[slot.index];
+                                        width: min(parent.width, 840px); height: parent.height;
+                                        text: self.item.title + " · " + self.item.category;
+                                        picture: self.item.picture;
+                                        text-alignment: left;
+                                        wrap-label: false;
+                                        selected: self.item.key == root.selected.key;
+                                        clicked => { root.catalog-detail-open = true; root.select-record(self.item.key); }
+                                    }
                                 }
                             }
                         }
@@ -1535,8 +1698,12 @@ export component ArchiveWindow inherits Window {
                             value: root.catalog-width;
                             minimum: 210px;
                             maximum: root.catalog-max;
-                            resize(next) => { root.catalog-preferred = round(next / 1px); }
-                            commit => { root.save-panel-widths(); }
+                            resize(next) => {
+                                if Style.atlas { root.atlas-catalog-preferred = round(next / 1px); }
+                                else if Style.editorial { root.editorial-catalog-preferred = round(next / 1px); }
+                                else { root.catalog-preferred = round(next / 1px); }
+                            }
+                            commit => { if !Style.atlas && !Style.editorial { root.save-panel-widths(); } }
                         }
                         if !Style.phone-layout || root.catalog-detail-open : Surface {
                             min-width: 0px;
@@ -1855,7 +2022,7 @@ export component ArchiveWindow inherits Window {
     }
     }
 
-    if !root.onboarding-open && !Style.phone-layout && !root.sidebar-collapsed : PanelDivider {
+    if !root.onboarding-open && !Style.phone-layout && !Style.custom-design && !root.sidebar-collapsed : PanelDivider {
         x: root.sidebar-width - self.width / 2;
         width: 10px;
         height: parent.height;

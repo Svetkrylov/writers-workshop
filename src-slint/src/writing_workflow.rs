@@ -966,7 +966,13 @@ impl App {
         let prefs = &self.preferences.writing;
         let palette = self.appearance.palette();
         let font = if prefs.font.is_empty() {
-            window.global::<Style>().get_reading_font()
+            let style = window.global::<Style>();
+            let family = style.get_reading_font();
+            if family.is_empty() && (style.get_cabinet() || style.get_atlas()) {
+                "Georgia".into()
+            } else {
+                family
+            }
         } else {
             self.fonts.family(&prefs.font).unwrap_or_default().into()
         };
@@ -979,12 +985,12 @@ impl App {
             fit_width: prefs.fit_page,
             wrap: prefs.wrap,
             paper: view::color(if prefs.paper.is_empty() {
-                &palette[1]
+                palette[1]
             } else {
                 &prefs.paper
             }),
             ink: view::color(if prefs.ink.is_empty() {
-                &palette[3]
+                palette[3]
             } else {
                 &prefs.ink
             }),

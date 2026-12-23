@@ -1,5 +1,13 @@
 export global Style {
     in property <bool> mobile-build;
+    in property <bool> desktop-designs;
+    in property <int> interface-design;
+    in property <int> interface-color-mode: 1;
+    out property <bool> cabinet: interface-design == 1;
+    out property <bool> editorial: interface-design == 2;
+    out property <bool> atlas: interface-design == 3;
+    out property <bool> custom-design: interface-design != 0;
+    out property <length> surface-radius: min(rounding, editorial ? 8 : 14) * 1px;
     in property <length> safe-left;
     in property <length> safe-top;
     in property <length> safe-right;
@@ -112,6 +120,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> focus-on-click: true;
     out property <length> label-height: label.preferred-height;
+    out property <bool> keyboard-focused: focus.has-focus;
     callback clicked();
     callback modified-click(bool, bool);
 
@@ -242,6 +251,7 @@ export component PanelDivider inherits Rectangle {
     in property <length> value;
     in property <length> minimum;
     in property <length> maximum;
+    in property <bool> reverse;
     callback resize(length);
     callback commit();
     private property <bool> adjusted;
@@ -280,7 +290,8 @@ export component PanelDivider inherits Rectangle {
     keyboard := FocusScope {
         key-pressed(event) => {
             if event.text == Key.LeftArrow || event.text == Key.RightArrow {
-                root.adjust(event.text == Key.LeftArrow ? -16px : 16px);
+                let delta = event.text == Key.LeftArrow ? -16px : 16px;
+                root.adjust(root.reverse ? -delta : delta);
                 root.finish();
                 return accept;
             }
@@ -302,7 +313,8 @@ export component PanelDivider inherits Rectangle {
         }
         moved => {
             if self.pressed {
-                root.adjust(self.mouse-x - self.pressed-x);
+                let delta = self.mouse-x - self.pressed-x;
+                root.adjust(root.reverse ? -delta : delta);
             }
         }
     }
@@ -312,7 +324,7 @@ export component Surface inherits Rectangle {
     background: Style.paper;
     border-color: Style.border;
     border-width: 1px;
-    border-radius: Style.rounding * 1px;
+    border-radius: Style.custom-design ? Style.surface-radius : Style.rounding * 1px;
 }
 
 export component Caption inherits Text {
@@ -324,6 +336,7 @@ export component Caption inherits Text {
 
 export component SectionTitle inherits Text {
     color: Style.ink;
+    font-family: Style.cabinet ? (Style.reading-font == "" ? "Georgia" : Style.reading-font) : Style.ui-font;
     font-size: (Style.text-size + 5) * 1px;
     font-weight: 650;
     wrap: word-wrap;

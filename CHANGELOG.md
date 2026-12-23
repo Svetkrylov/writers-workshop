@@ -4,6 +4,12 @@
 
 ### Русский
 
+**Обновлённая сборка 0.3.17.** Если 0.3.17 уже установлена, скачайте новый установщик или APK вручную. Номер версии не изменился, поэтому встроенная проверка обновлений не предложит эту сборку.
+
+- **Оформление Windows.** В разделе «Настройки → Интерфейс» выберите «Классический», «Кабинет», «Редакция» или «Атлас». Для каждого варианта можно сохранить свои цвета и включить смену темы вслед за Windows.
+- **Работа с текстом.** В трёх новых вариантах кнопка «Фокус» скрывает панели редактора. Нажмите Esc, чтобы вернуться. В «Атласе» откройте «Контекст» для перехода к выбранной карточке или источнику.
+- **Навигация.** «Энциклопедия» отмечена глобусом во всех меню. Большие каталоги отрисовывают только строки рядом с видимой областью. В «Атласе» можно развернуть граф и закрепить список меток рядом с картой на широком экране.
+
 **Перед обновлением экспортируйте проекты в .writerproj.** При открытии версия 0.3.17 обновляет формат проекта. В старой версии он может больше не открыться.
 
 - **Энциклопедия мира.** В главном меню появился отдельный раздел, связанный с каталогом. В статьях можно проверить сведения по абзацам книги и кадрам комикса, перейти к связанным карточкам и дополнить статью по материалам следующих томов.
@@ -13,6 +19,12 @@
 - **MCP на компьютере.** Через «Настройки → Хранилище → MCP» подключите ИИ-клиент к одному проекту или ко всему хранилищу. Запись включается отдельно. Клиент может создавать проекты и редактировать карточки, статьи, связи, карты и рукописи.
 
 ### English
+
+**Updated 0.3.17 build.** If you already have 0.3.17, download the new installer or APK manually. The version number is unchanged, so the built-in update check will skip this build.
+
+- **Windows layouts.** Choose Classic, Study, Editorial or Atlas under Settings → Interface. Each layout remembers its colors and can follow the Windows theme.
+- **Writing.** Focus hides the editor panels in the three new layouts. Press Esc to return. In Atlas, open Context to jump to the selected record or source.
+- **Navigation.** Look for the globe to open the Encyclopedia in every menu. Long catalogs render only rows near the viewport. In Atlas, expand the graph or dock the marker list beside a wide map.
 
 **Export your projects as .writerproj files before upgrading.** Version 0.3.17 updates the project format on opening. Older versions may no longer be able to open the updated project.
 

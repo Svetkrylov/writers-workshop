@@ -7,6 +7,150 @@ use std::{io::BufWriter, time::Duration};
 
 #[test]
 #[ignore = "requires an interactive Windows desktop"]
+fn opens_and_scrolls_a_large_catalog_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (window, _) = open_window(temp.path().join("appdata"), &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    window.set_has_project(true);
+    let total = 2_048;
+    window.set_records(view::rows(
+        (0..total).map(|id| Item {
+            key: id.to_string().into(),
+            title: format!("Карточка {id}").into(),
+            category: "Персонаж".into(),
+            ..Default::default()
+        }).collect(),
+    ));
+    let selected = Rc::new(RefCell::new(None));
+    let latest = selected.clone();
+    window.on_select_record(move |key| {
+        *latest.borrow_mut() = key.parse::<usize>().ok();
+    });
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(960.0, 680.0));
+
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some((|| -> Result<()> {
+                window.window().take_snapshot()?;
+                let position = (270.0, 320.0);
+                drag(&window, &[position]);
+                assert!(selected.borrow().is_some_and(|id| id < 20));
+                window.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(position.0, position.1),
+                    delta_x: 0.0,
+                    delta_y: -150_000.0,
+                });
+                window.window().take_snapshot()?;
+                drag(&window, &[position]);
+                assert!(selected.borrow().is_some_and(|id| id >= total - 20));
+                for index in 1..=3 {
+                    window.invoke_select_interface_design(index);
+                    window.window().take_snapshot()?;
+                }
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn switches_interface_designs_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("appdata");
+    let config = temp.path().join("config");
+    let store = SettingsStore::open(&config)?;
+    let mut prefs = store.load()?;
+    prefs.demo_language = Some("ru".into());
+    store.save(&prefs)?;
+    let (window, _) = open_window(data.clone(), &config)?;
+    window.set_onboarding_open(false);
+    window.show()?;
+    window.window().set_size(slint::LogicalSize::new(960.0, 680.0));
+
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(100), move || {
+        if let Some(window) = weak.upgrade() {
+            output.replace(Some((|| -> Result<()> {
+                let style = window.global::<Style>();
+                assert_eq!(style.get_interface_design(), 0);
+                assert!(window.get_has_project());
+                for (index, label) in [(0, "classic"), (1, "cabinet"), (2, "editorial"), (3, "atlas")] {
+                    window.set_page(4);
+                    window.set_settings_tab(0);
+                    window.invoke_select_interface_design(index);
+                    assert_eq!(style.get_interface_design(), index);
+                    assert_eq!(window.get_settings_tab(), 0);
+                    snapshot(&window, &format!("{label}-appearance.png"))?;
+                    window.invoke_open_writing();
+                    let doc = window.get_writing_documents().row_data(0).expect("demo manuscript");
+                    window.invoke_open_writing_document(doc.key);
+                    assert_eq!(window.get_page(), 6);
+                    snapshot(&window, &format!("{label}-writing.png"))?;
+                    if label != "classic" {
+                        let focus_y = match label {
+                            "cabinet" => 44.0,
+                            "editorial" => 121.0,
+                            "atlas" => 79.0,
+                            other => panic!("unexpected non-classic design: {other}"),
+                        };
+                        drag(&window, &[(900.0, focus_y)]);
+                        snapshot(&window, &format!("{label}-focus.png"))?;
+                        window.window().dispatch_event(WindowEvent::KeyPressed {
+                            text: Key::Escape.into(),
+                        });
+                        window.window().dispatch_event(WindowEvent::KeyReleased {
+                            text: Key::Escape.into(),
+                        });
+                        snapshot(&window, &format!("{label}-focus-escaped.png"))?;
+                    }
+                    window.set_page(0);
+                    snapshot(&window, &format!("{label}-catalog.png"))?;
+                    open_wiki_world(&window, label)?;
+                }
+                window.invoke_open_maps();
+                snapshot(&window, "atlas-maps.png")?;
+                window.window().take_snapshot()?;
+                drag(&window, &[(795.0, 168.0)]);
+                snapshot(&window, "atlas-markers.png")?;
+                window.set_page(2);
+                snapshot(&window, "atlas-graph.png")?;
+                window.window().take_snapshot()?;
+                drag(&window, &[(927.0, 197.0)]);
+                snapshot(&window, "atlas-graph-expanded.png")?;
+                window.window().dispatch_event(WindowEvent::KeyPressed {
+                    text: Key::Escape.into(),
+                });
+                window.window().dispatch_event(WindowEvent::KeyReleased {
+                    text: Key::Escape.into(),
+                });
+                window.invoke_select_interface_color_mode(1);
+                assert!(!window.get_dark());
+                let (reopened, _) = open_window(data, &config)?;
+                assert_eq!(reopened.global::<Style>().get_interface_design(), 3);
+                assert!(!reopened.get_dark());
+                reopened.invoke_select_interface_design(0);
+                assert_eq!(store.load()?.appearance.design, InterfaceDesign::Classic);
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    result.take().expect("desktop event loop ran the verification")
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
 fn reviews_drafts_and_uses_configurable_shortcuts_in_native_window() -> Result<()> {
     use writer_archive_core::{
         analysis::{pipeline::analyze, PromptOverrides, PromptStage},
@@ -1108,7 +1252,16 @@ fn picks_palette_colours_in_native_window() -> Result<()> {
                 window.invoke_change_scheme(false);
                 assert_eq!(hex(5), custom);
                 window.set_settings_tab(0);
-                drag(&window, &[(742.0, 385.0)]);
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(650.0, 390.0),
+                        delta_x: 0.0,
+                        delta_y: -900.0,
+                    });
+                window.window().take_snapshot()?;
+                snapshot(&window, "dropdown-scrolled.png")?;
+                drag(&window, &[(742.0, 464.0)]);
                 snapshot(&window, "dropdown-open.png")?;
                 for key in [Key::DownArrow, Key::Return] {
                     window
@@ -2771,8 +2924,8 @@ pub(crate) fn snapshot(window: &ArchiveWindow, name: &str) -> Result<()> {
     let Some(folder) = std::env::var_os("WRITER_ARCHIVE_CAPTURE_DIR") else {
         return Ok(());
     };
-    let path = PathBuf::from(folder).join(name);
     let pixels = window.window().take_snapshot()?;
+    let path = PathBuf::from(folder).join(name);
     let mut png = png::Encoder::new(
         BufWriter::new(fs::File::create(path)?),
         pixels.width(),
@@ -2780,5 +2933,23 @@ pub(crate) fn snapshot(window: &ArchiveWindow, name: &str) -> Result<()> {
     );
     png.set_color(png::ColorType::Rgba);
     png.write_header()?.write_image_data(pixels.as_bytes())?;
+    Ok(())
+}
+
+fn open_wiki_world(window: &ArchiveWindow, label: &str) -> Result<()> {
+    let points = match label {
+        "classic" => (90.0, 420.0),
+        "cabinet" => (80.0, 267.0),
+        "editorial" => (395.0, 64.0),
+        "atlas" => (47.0, 218.0),
+        other => panic!("unknown interface design label: {other}"),
+    };
+    window.window().take_snapshot()?;
+    drag(window, &[points]);
+    assert_eq!(window.get_page(), 8, "{label}: clicking the encyclopedia button did not open the wiki world page");
+    assert!(window.get_wiki_directory());
+    assert_eq!(window.get_wiki_categories().row_count(), 9);
+    assert!(window.get_wiki_items().row_count() > 0);
+    snapshot(window, &format!("{label}-world.png"))?;
     Ok(())
 }

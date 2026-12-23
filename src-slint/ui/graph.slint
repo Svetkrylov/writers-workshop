@@ -599,6 +599,12 @@ export component GraphView inherits Rectangle {
                 clicked => { root.change-editing(); }
             }
             if root.board.root != "" : ActionButton { text: I18n.tr("Открыть карточку в фокусе"); clicked => { root.open-card(root.board.root); } }
+            if Style.atlas : ActionButton {
+                icon-image: @image-url("icons/fullscreen.svg");
+                accessible-label: I18n.tr(root.fullscreen ? "Выйти из полноэкранного режима" : "Во весь экран");
+                selected: root.fullscreen;
+                clicked => { root.fullscreen = !root.fullscreen; }
+            }
         }
         if !Style.phone-layout && root.editing : VerticalLayout {
             spacing: 6px;

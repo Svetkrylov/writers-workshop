@@ -23,6 +23,10 @@ On ARM64 devices, download the APK from **Releases**, open it, and confirm insta
 
 ## Features
 
+- **Windows layouts.** Choose Classic, Study, Editorial or Atlas under Settings → Interface. Each layout remembers its colors and can follow the Windows theme.
+- **Writing.** Focus hides the editor panels in the three new layouts. Press Esc to return. In Atlas, open Context to jump to the selected record or source.
+- **Navigation.** Look for the globe to open the Encyclopedia in every menu. Long catalogs render only rows near the viewport. In Atlas, expand the graph or dock the marker list beside a wide map.
+
 - **Manuscripts and notes.** Write and format text, find and replace phrases, and turn a selected passage into a catalog card. Export manuscripts as DOCX, Markdown, TXT, EPUB, or FB2.
 - **Sources and catalog.** Import TXT, Markdown, DOCX, EPUB, and FB2. Keep cards for people, places, organizations, and other subjects. Create custom types, subcategories, and tags, then add facts, quotations, and images. Paragraph references take you back to the original passage when you check a fact.
 - **Timeline and relationship graph.** Record events with dates or in relative order, connect them to participants, and explore relationships between cards in a graph. Follow a story arc or reconstruct a sequence of events.

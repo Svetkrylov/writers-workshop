@@ -227,6 +227,8 @@ export component SettingsView inherits FocusScope {
     callback browse-map-engine();
     callback map-render-help(int);
     callback change-scheme(bool);
+    callback select-interface-design(int);
+    callback select-interface-color-mode(int);
     callback change-colour(int, string);
     callback open-colour(int);
     callback reset-palette();
@@ -455,6 +457,45 @@ export component SettingsView inherits FocusScope {
 
     if root.tab == 0 : VerticalLayout {
         spacing: 10px;
+        if Style.desktop-designs : Surface {
+            background: Style.sidebar;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                SectionTitle { text: I18n.tr("Дизайн интерфейса"); }
+                for names[row] in [
+                    [I18n.tr("Классический"), I18n.tr("Кабинет")],
+                    [I18n.tr("Редакция"), I18n.tr("Атлас")],
+                ] : HorizontalLayout {
+                    spacing: 6px;
+                    for name[column] in names : ActionButton {
+                        text: name;
+                        horizontal-stretch: 1;
+                        selected: Style.interface-design == row * 2 + column;
+                        clicked => { root.select-interface-design(row * 2 + column); }
+                    }
+                }
+                Caption {
+                    text: [
+                        I18n.tr("Привычное боковое меню и расположение рабочих панелей."),
+                        I18n.tr("Боковое меню по задачам, список текстов справа и режим фокуса."),
+                        I18n.tr("Разделы в верхней строке, документы слева и широкая область редактирования."),
+                        I18n.tr("Узкая панель разделов, больше места для карт и контекст рядом с рукописью."),
+                    ][Style.interface-design];
+                }
+                Caption { text: I18n.tr("Цветовой режим"); }
+                HorizontalLayout {
+                    spacing: 6px;
+                    for label[index] in [I18n.tr("Как в Windows"), I18n.tr("Светлая"), I18n.tr("Тёмная")] : ActionButton {
+                        text: label;
+                        compact: true;
+                        horizontal-stretch: 1;
+                        selected: Style.interface-color-mode == index;
+                        clicked => { root.select-interface-color-mode(index); }
+                    }
+                }
+            }
+        }
         SectionTitle { text: I18n.tr("Размеры и отступы"); }
         Metric { title: I18n.tr("Высота кнопок"); min-value: 30; max-value: 60; value <=> Style.button-size; }
         Metric { title: I18n.tr("Размер иконок"); min-value: 12; max-value: 28; value <=> Style.icon-size; }

@@ -215,7 +215,7 @@ pub fn item(record: &Record, world: &World, appearance: &Appearance, narrative: 
             .source_paragraph
             .and_then(|number| i32::try_from(number).ok())
             .unwrap_or(0),
-        tint: color(&appearance.palette()[index + 7]),
+        tint: color(appearance.palette()[index + 7]),
         stamp: if record.kind == Kind::Event {
             date(record, world, narrative).into()
         } else {

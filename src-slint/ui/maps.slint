@@ -361,8 +361,14 @@ export component MapsView inherits VerticalLayout {
         Rectangle {
             min-height: 135px;
             vertical-stretch: 1;
+            private property <bool> docked: Style.atlas && root.show-markers && self.width >= 580px;
+            private property <length> marker-width: self.docked ? clamp(self.width * 0.27, 194px, 320px)
+                : min(352px, self.width - 20px);
             MapCanvas {
-                width: parent.width; height: parent.height;
+                x: 0px;
+                y: 0px;
+                width: parent.docked ? parent.width - parent.marker-width - 9px : parent.width;
+                height: parent.height;
                 picture: root.picture;
                 pins: root.pins;
                 selected: root.pin-edit.key;
@@ -376,9 +382,10 @@ export component MapsView inherits VerticalLayout {
                 select-pin(key) => { root.select-pin(key); root.show-markers = true; }
             }
             if root.show-markers : Surface {
-                x: parent.width - self.width - 10px; y: 10px;
-                width: min(352px, parent.width - 20px);
-                height: min(454px, parent.height - 20px);
+                x: parent.width - self.width - (parent.docked ? 0px : 10px);
+                y: parent.docked ? 0px : 10px;
+                width: parent.marker-width;
+                height: parent.docked ? parent.height : min(454px, parent.height - 20px);
                 clip: true;
                 TouchArea {}
                     ScrollView {

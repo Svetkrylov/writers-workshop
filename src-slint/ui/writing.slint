@@ -3,6 +3,7 @@ import { AiWarning } from "ai_warning.slint";
 import { CheckBox, LineEdit, SpinBox, TextEdit } from "inputs.slint";
 import { ComboBox, RibbonTab, SearchField } from "controls.slint";
 import { I18n } from "i18n.slint";
+import { Item } from "item.slint";
 import { ManuscriptCanvas, WritingCanvasFrame, WritingCanvasRequest, CanvasSelection } from "manuscript_canvas.slint";
 export { WritingCanvasFrame, WritingCanvasRequest, CanvasSelection }
 import { ActionButton, Caption, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
@@ -80,6 +81,14 @@ export component WritingView inherits VerticalLayout {
     in property <[string]> fonts;
     in-out property <int> list-preferred;
     in-out property <bool> list-collapsed;
+    in-out property <bool> focus-mode;
+    in property <Item> context-record;
+    in property <string> context-source;
+    callback open-context-record();
+    callback open-context-source();
+    private property <bool> document-panel: !Style.phone-layout && !root.list-collapsed && !root.focus-mode;
+    private property <bool> panel-right: Style.cabinet || Style.atlas;
+    private property <bool> show-context: Style.atlas;
     in property <length> list-limit: 420px;
     private property <length> list-width: clamp(root.list-preferred * 1px, 160px, root.list-limit);
     private property <length> ribbon-row: Style.compact-control-height;
@@ -99,7 +108,7 @@ export component WritingView inherits VerticalLayout {
     private property <length> search-field-width: clamp(root.tab-width - 248px, 112px, 222px);
     private property <int> ribbon-group;
     in property <length> available-width: 900px;
-    private property <length> tab-width: root.available-width - (Style.phone-layout || root.list-collapsed ? 0px : root.list-width + 17px);
+    private property <length> tab-width: root.available-width - (root.document-panel ? root.list-width + 17px : 0px);
     private property <bool> format-enabled: !root.draft.archived && !root.show-preview;
     private property <bool> visible-editor: !root.view-options.show-markup || root.show-preview;
     private property <bool> has-edit-selection: root.visible-editor ? rich.has-selection : editor.has-selection;
@@ -193,6 +202,7 @@ export component WritingView inherits VerticalLayout {
     changed colour-open => { if !root.colour-open { root.focus-editor(); } }
     changed find-request => {
         if root.draft.key != "" {
+            root.focus-mode = false;
             root.phone-show-list = false;
             root.phone-show-tools = true;
         }
@@ -249,8 +259,8 @@ export component WritingView inherits VerticalLayout {
 
     private property <bool> edge-to-edge: Style.phone-layout && !root.show-preview;
     private property <length> controls-gutter: Style.phone-layout ? 10px : 0px;
-    private property <length> paper-gutter: root.edge-to-edge ? 0px : 18px;
-    private property <length> paper-gap: root.edge-to-edge ? 0px : 14px;
+    private property <length> paper-gutter: root.edge-to-edge || Style.editorial ? 0px : 18px;
+    private property <length> paper-gap: root.edge-to-edge ? 0px : Style.editorial ? 7px : 14px;
     private property <length> caret-gutter: max(4px, root.paper-gutter);
     private property <length> caret-gap: max(4px, root.paper-gap);
 
@@ -300,19 +310,37 @@ export component WritingView inherits VerticalLayout {
             clicked => { root.phone-show-tools = !root.phone-show-tools; }
         }
     }
-    if !Style.phone-layout : VerticalLayout {
+    if !Style.phone-layout && !root.focus-mode : VerticalLayout {
         spacing: 6px;
-        SectionTitle { text: I18n.tr("Рукописи и заметки"); }
+        if !Style.custom-design : SectionTitle { text: I18n.tr("Рукописи и заметки"); }
         HorizontalLayout {
             spacing: 7px;
-            ActionButton { text: I18n.tr("Новая рукопись"); clicked => { root.new-document(false); } }
+            if Style.custom-design : SectionTitle { text: I18n.tr("Рукописи"); vertical-alignment: center; }
+            if Style.custom-design : Rectangle { horizontal-stretch: 1; }
+            ActionButton { text: I18n.tr("Новая рукопись"); primary: Style.custom-design; clicked => { root.new-document(false); } }
             ActionButton { text: I18n.tr("Новая заметка"); clicked => { root.new-document(true); } }
             ActionButton { text: I18n.tr("Импорт…"); clicked => { root.import-document(); } }
             ActionButton {
-                text: root.list-collapsed ? I18n.tr("Показать список текстов") : I18n.tr("Свернуть список текстов");
+                text: Style.custom-design ? I18n.tr("Документы")
+                    : root.list-collapsed ? I18n.tr("Показать список текстов") : I18n.tr("Свернуть список текстов");
+                selected: Style.custom-design && root.document-panel;
                 clicked => { root.list-collapsed = !root.list-collapsed; root.save-layout(); }
             }
-            Rectangle { horizontal-stretch: 1; }
+            if Style.custom-design : ActionButton {
+                text: I18n.tr("Фокус");
+                icon-image: @image-url("icons/fullscreen.svg");
+                horizontal-stretch: 0;
+                enabled: root.draft.key != "";
+                clicked => { root.focus-mode = true; root.focus-editor(); }
+            }
+            if !Style.custom-design : Rectangle { horizontal-stretch: 1; }
+        }
+    }
+    if root.focus-mode : HorizontalLayout {
+        SectionTitle { text: I18n.tr("Рукопись"); horizontal-stretch: 1; vertical-alignment: center; }
+        ActionButton {
+            text: I18n.tr("Выйти из фокуса");
+            clicked => { root.focus-mode = false; root.focus-editor(); }
         }
     }
 
@@ -320,17 +348,68 @@ export component WritingView inherits VerticalLayout {
         min-width: 0px;
         vertical-stretch: 1;
         horizontal-stretch: 1;
-        if root.phone-list || (!Style.phone-layout && !root.list-collapsed) : Surface {
-            x: root.controls-gutter;
+        if root.phone-list || root.document-panel : Surface {
+            x: root.panel-right ? parent.width - self.width : root.controls-gutter;
             y: 0px;
             width: Style.phone-layout ? parent.width - 2 * root.controls-gutter : root.list-width;
             height: parent.height;
             clip: true;
+            background: Style.custom-design ? Style.sidebar : Style.paper;
             VerticalLayout {
                 padding: 8px; spacing: 6px;
-                ComboBox { min-width: 96px; model: [I18n.tr("Все тексты"), I18n.tr("Рукописи"), I18n.tr("Заметки"), I18n.tr("Архив")]; current-index <=> root.filter; selected => { root.list-changed(); } }
-                SearchField { min-width: 84px; text <=> root.query; placeholder-text: I18n.tr("Поиск по текстам"); edited => { root.list-changed(); } }
-                ScrollView {
+                if Style.atlas : HorizontalLayout {
+                    spacing: 4px;
+                    ActionButton {
+                        text: I18n.tr("Контекст"); compact: true; selected: root.show-context; horizontal-stretch: 1;
+                        clicked => { root.show-context = true; }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Документы"); compact: true; selected: !root.show-context; horizontal-stretch: 1;
+                        clicked => { root.show-context = false; }
+                    }
+                }
+                if Style.custom-design && !Style.atlas : SectionTitle {
+                    text: Style.cabinet ? I18n.tr("Оглавление") : I18n.tr("Документы");
+                }
+                if Style.atlas && root.show-context : ScrollView {
+                    vertical-stretch: 1; horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
+                    VerticalLayout {
+                        alignment: start; spacing: 7px;
+                        if root.context-record.key != "" : Surface {
+                            VerticalLayout {
+                                padding: 8px; spacing: 4px;
+                                Caption { text: I18n.tr("Выбранная карточка"); }
+                                SectionTitle { text: root.context-record.title; }
+                                ActionButton {
+                                    text: I18n.tr("Открыть карточку"); compact: true;
+                                    clicked => { root.open-context-record(); }
+                                }
+                                if root.context-record.summary != "" : Caption {
+                                    text: root.context-record.summary;
+                                    max-height: 86px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                        if root.context-source != "" : Surface {
+                            VerticalLayout {
+                                padding: 8px; spacing: 4px;
+                                Caption { text: I18n.tr("Открытый источник"); }
+                                SectionTitle { text: root.context-source; }
+                                ActionButton {
+                                    text: I18n.tr("Открыть источник"); compact: true;
+                                    clicked => { root.open-context-source(); }
+                                }
+                            }
+                        }
+                        if root.context-record.key == "" && root.context-source == "" : Caption {
+                            text: I18n.tr("Откройте карточку или источник, чтобы вернуться к ним из рукописи.");
+                        }
+                    }
+                }
+                if !Style.atlas || !root.show-context : ComboBox { min-width: 96px; model: [I18n.tr("Все тексты"), I18n.tr("Рукописи"), I18n.tr("Заметки"), I18n.tr("Архив")]; current-index <=> root.filter; selected => { root.list-changed(); } }
+                if !Style.atlas || !root.show-context : SearchField { min-width: 84px; text <=> root.query; placeholder-text: I18n.tr("Поиск по текстам"); edited => { root.list-changed(); } }
+                if !Style.atlas || !root.show-context : ScrollView {
                     vertical-stretch: 1; horizontal-scrollbar-policy: always-off; content-width: self.visible-width;
                     VerticalLayout {
                         spacing: 5px;
@@ -364,21 +443,23 @@ export component WritingView inherits VerticalLayout {
             }
         }
 
-        if !Style.phone-layout && !root.list-collapsed : PanelDivider {
-            x: root.list-width + 5px;
+        if root.document-panel : PanelDivider {
+            x: root.panel-right ? parent.width - root.list-width - 12px : root.list-width + 5px;
             width: 7px; height: parent.height;
             label: I18n.tr("Ширина списка текстов");
             value: root.list-width;
             minimum: 160px;
             maximum: root.list-limit;
+            reverse: root.panel-right;
             resize(next) => { root.list-preferred = round(next / 1px); }
             commit => { root.save-layout(); }
         }
 
         VerticalLayout {
             visible: !root.phone-list;
-            x: Style.phone-layout || root.list-collapsed ? 0px : root.list-width + 17px;
-            width: max(1px, parent.width - self.x); height: parent.height;
+            x: root.document-panel && !root.panel-right ? root.list-width + 17px : 0px;
+            width: max(1px, parent.width - (root.document-panel ? root.list-width + 17px : 0px));
+            height: parent.height;
             spacing: 5px;
             if root.draft.key == "" : Surface {
                 vertical-stretch: 1;
@@ -401,7 +482,7 @@ export component WritingView inherits VerticalLayout {
                     ActionButton { text: I18n.tr("Сохранить"); max-width: 132px; primary: true; enabled: !root.draft.archived; clicked => { root.save-document(); } }
                     if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
                 }
-                if !Style.phone-layout || root.phone-show-tools : ScrollView {
+                if !root.focus-mode && (!Style.phone-layout || root.phone-show-tools) : ScrollView {
                     height: root.ribbon-row + (root.tab-width < root.tabs-min-width ? 15px : 0px);
                     vertical-scrollbar-policy: always-off;
                     horizontal-scrollbar-policy: root.tab-width < root.tabs-min-width ? as-needed : always-off;
@@ -420,7 +501,7 @@ export component WritingView inherits VerticalLayout {
                     }
                 }
 
-                if !Style.phone-layout || root.phone-show-tools : Rectangle {
+                if !root.focus-mode && (!Style.phone-layout || root.phone-show-tools) : Rectangle {
                     height: root.ribbon-height;
                     min-width: 0px;
                     Surface {
@@ -801,7 +882,7 @@ export component WritingView inherits VerticalLayout {
                         }
                     }
                 }
-                if !Style.phone-layout || !Style.keyboard-open : HorizontalLayout {
+                if !root.focus-mode && (!Style.phone-layout || !Style.keyboard-open) : HorizontalLayout {
                     padding-left: root.controls-gutter;
                     padding-right: root.controls-gutter;
                     spacing: 5px;

@@ -392,7 +392,7 @@ impl App {
                     x: marker.x as f32,
                     y: marker.y as f32,
                     tint: view::color(
-                        &self.appearance.palette()[7 + view::kind_index(record.kind)],
+                        self.appearance.palette()[7 + view::kind_index(record.kind)],
                     ),
                 })
             })

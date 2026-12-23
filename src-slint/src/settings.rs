@@ -1,4 +1,7 @@
-use crate::local_model::LocalProfile;
+use crate::{
+    interface_design::{InterfaceColorMode, InterfaceDesign},
+    local_model::LocalProfile,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -66,6 +69,31 @@ const WIDGETS_DARK: [&str; 11] = [
     "#30273F", "#7E708F", "#B59AF7",
 ];
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct DesignPaletteOverrides {
+    light: BTreeMap<usize, String>,
+    dark: BTreeMap<usize, String>,
+}
+
+impl DesignPaletteOverrides {
+    fn colours(&self, dark: bool) -> &BTreeMap<usize, String> {
+        if dark {
+            &self.dark
+        } else {
+            &self.light
+        }
+    }
+
+    fn colours_mut(&mut self, dark: bool) -> &mut BTreeMap<usize, String> {
+        if dark {
+            &mut self.dark
+        } else {
+            &mut self.light
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Appearance {
@@ -79,6 +107,11 @@ pub struct Appearance {
     pub spacing: i32,
     pub text: i32,
     pub dark: bool,
+    pub design: InterfaceDesign,
+    color_modes: BTreeMap<InterfaceDesign, InterfaceColorMode>,
+    design_colours: BTreeMap<InterfaceDesign, DesignPaletteOverrides>,
+    #[serde(skip)]
+    pub system_dark: bool,
     pub light: [String; 13],
     pub night: [String; 13],
     pub extra_light: [String; 4],
@@ -102,6 +135,10 @@ impl Default for Appearance {
             spacing: 12,
             text: 14,
             dark: false,
+            design: InterfaceDesign::default(),
+            color_modes: BTreeMap::new(),
+            design_colours: BTreeMap::new(),
+            system_dark: false,
             light: LIGHT.map(str::to_owned),
             night: DARK.map(str::to_owned),
             extra_light: EXTRA_LIGHT.map(str::to_owned),
@@ -115,19 +152,89 @@ impl Default for Appearance {
 }
 
 impl Appearance {
-    pub fn palette(&self) -> &[String; 13] {
-        if self.dark {
-            &self.night
+    pub fn active_design(&self) -> InterfaceDesign {
+        if cfg!(windows) {
+            self.design
         } else {
-            &self.light
+            InterfaceDesign::Classic
         }
+    }
+
+    pub fn color_mode(&self) -> InterfaceColorMode {
+        let design = self.active_design();
+        self.color_modes
+            .get(&design)
+            .copied()
+            .unwrap_or(match design {
+                InterfaceDesign::Classic if self.dark => InterfaceColorMode::Dark,
+                InterfaceDesign::Atlas => InterfaceColorMode::Dark,
+                _ => InterfaceColorMode::Light,
+            })
+    }
+
+    pub fn set_color_mode(&mut self, mode: InterfaceColorMode) {
+        let design = self.active_design();
+        if design == InterfaceDesign::Classic && mode != InterfaceColorMode::System {
+            self.dark = mode == InterfaceColorMode::Dark;
+            self.color_modes.remove(&design);
+        } else {
+            self.color_modes.insert(design, mode);
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        match self.color_mode() {
+            InterfaceColorMode::System => self.system_dark,
+            InterfaceColorMode::Light => false,
+            InterfaceColorMode::Dark => true,
+        }
+    }
+
+    fn colour(&self, index: usize) -> &str {
+        let design = self.active_design();
+        let dark = self.is_dark();
+        if let Some(preset) = design.palette(dark) {
+            return self
+                .design_colours
+                .get(&design)
+                .and_then(|overrides| overrides.colours(dark).get(&index))
+                .map_or(preset[index], String::as_str);
+        }
+        let (base, extra, widgets) = if dark {
+            (&self.night, &self.extra_night, &self.widgets_night)
+        } else {
+            (&self.light, &self.extra_light, &self.widgets_light)
+        };
+        match index {
+            0..=12 => &base[index],
+            13..=16 => &extra[index - 13],
+            _ => &widgets[index - 17],
+        }
+    }
+
+    pub fn palette(&self) -> [&str; 13] {
+        std::array::from_fn(|index| self.colour(index))
+    }
+
+    pub fn extra_palette(&self) -> [&str; 4] {
+        std::array::from_fn(|index| self.colour(index + 13))
     }
 
     pub fn set_colour(&mut self, index: usize, value: &str) -> Result<()> {
         if !valid_colour(value) || index >= PALETTE_NAMES.len() {
             return Err("Введите цвет в формате #RRGGBB.".into());
         }
-        let (palette, extra, widgets) = if self.dark {
+        let design = self.active_design();
+        let dark = self.is_dark();
+        if design != InterfaceDesign::Classic {
+            self.design_colours
+                .entry(design)
+                .or_default()
+                .colours_mut(dark)
+                .insert(index, value.to_ascii_uppercase());
+            return Ok(());
+        }
+        let (palette, extra, widgets) = if dark {
             (
                 &mut self.night,
                 &mut self.extra_night,
@@ -150,27 +257,22 @@ impl Appearance {
         Ok(())
     }
 
-    pub fn all_colours(&self) -> impl Iterator<Item = &String> {
-        self.palette()
-            .iter()
-            .chain(if self.dark {
-                &self.extra_night
-            } else {
-                &self.extra_light
-            })
-            .chain(self.widget_palette())
+    pub fn all_colours(&self) -> impl Iterator<Item = &str> {
+        (0..PALETTE_NAMES.len()).map(|index| self.colour(index))
     }
 
-    pub fn widget_palette(&self) -> &[String; 11] {
-        if self.dark {
-            &self.widgets_night
-        } else {
-            &self.widgets_light
-        }
+    pub fn widget_palette(&self) -> [&str; 11] {
+        std::array::from_fn(|index| self.colour(index + 17))
     }
 
     pub fn reset_palette(&mut self) {
-        if self.dark {
+        let design = self.active_design();
+        let dark = self.is_dark();
+        if design != InterfaceDesign::Classic {
+            if let Some(overrides) = self.design_colours.get_mut(&design) {
+                overrides.colours_mut(dark).clear();
+            }
+        } else if dark {
             self.night = DARK.map(str::to_owned);
             self.extra_night = EXTRA_DARK.map(str::to_owned);
             self.widgets_night = WIDGETS_DARK.map(str::to_owned);
@@ -191,6 +293,11 @@ impl Appearance {
         self.text_alignment = self.text_alignment.clamp(0, 2);
         self.spacing = self.spacing.clamp(6, 24);
         self.text = self.text.clamp(12, 20);
+        for overrides in self.design_colours.values_mut() {
+            for colours in [&mut overrides.light, &mut overrides.dark] {
+                colours.retain(|index, value| *index < PALETTE_NAMES.len() && valid_colour(value));
+            }
+        }
         for (values, defaults) in [
             (self.light.as_mut_slice(), LIGHT.as_slice()),
             (self.night.as_mut_slice(), DARK.as_slice()),
@@ -736,6 +843,55 @@ impl WritingPreferences {
                 colour.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod interface_design_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_appearance_keeps_the_classic_layout_and_palette() -> Result<()> {
+        let appearance: Appearance = serde_json::from_str(r#"{"dark":true,"text":17}"#)?;
+        assert_eq!(appearance.active_design(), InterfaceDesign::Classic);
+        assert_eq!(appearance.color_mode(), InterfaceColorMode::Dark);
+        assert_eq!(appearance.palette(), DARK);
+        assert_eq!(appearance.text, 17);
+        let unknown: Appearance = serde_json::from_str(r#"{"design":"future"}"#)?;
+        assert_eq!(unknown.design, InterfaceDesign::Classic);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn design_and_color_mode_roundtrip_with_independent_palette_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SettingsStore::open(dir.path())?;
+        let mut prefs = store.load()?;
+        prefs.appearance.set_colour(5, "#4B2072")?;
+        prefs.appearance.design = InterfaceDesign::Cabinet;
+        prefs.appearance.set_colour(5, "#004D34")?;
+        prefs.appearance.design = InterfaceDesign::Editorial;
+        assert_eq!(prefs.appearance.palette()[5], "#5844AE");
+        prefs.appearance.design = InterfaceDesign::Atlas;
+        assert!(prefs.appearance.is_dark());
+        prefs.appearance.set_color_mode(InterfaceColorMode::System);
+        store.save(&prefs)?;
+
+        let mut appearance = store.load()?.appearance;
+        assert_eq!(appearance.design, InterfaceDesign::Atlas);
+        assert_eq!(appearance.color_mode(), InterfaceColorMode::System);
+        appearance.system_dark = true;
+        assert_eq!(appearance.palette()[0], "#142626");
+        appearance.system_dark = false;
+        assert_eq!(appearance.palette()[0], "#DCEBE8");
+        appearance.design = InterfaceDesign::Cabinet;
+        assert_eq!(appearance.palette()[5], "#004D34");
+        appearance.reset_palette();
+        assert_eq!(appearance.palette()[5], "#42624E");
+        appearance.design = InterfaceDesign::Classic;
+        assert_eq!(appearance.palette()[5], "#4B2072");
+        Ok(())
     }
 }
 

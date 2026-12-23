@@ -81,7 +81,7 @@ impl App {
         };
         let ordered = projected.as_deref().unwrap_or(ordered);
         let prefs = &self.preferences.graph;
-        window.set_graph_palette(view::rows(palette(prefs, self.appearance.dark)));
+        window.set_graph_palette(view::rows(palette(prefs, self.appearance.is_dark())));
         update_options(
             window.get_graph_times(),
             std::iter::once(crate::i18n::text("Все состояния")).chain(
@@ -302,7 +302,7 @@ impl App {
     ) -> Result<()> {
         let mut next = self.preferences.clone();
         next.graph
-            .set_colour(self.appearance.dark, index as usize, colour.trim())?;
+            .set_colour(self.appearance.is_dark(), index as usize, colour.trim())?;
         self.persist(next)?;
         self.update_graph(window)
     }
@@ -326,7 +326,7 @@ impl App {
 
     pub fn reset_graph_palette(&mut self, window: &ArchiveWindow) -> Result<()> {
         let mut next = self.preferences.clone();
-        next.graph.reset_palette(self.appearance.dark);
+        next.graph.reset_palette(self.appearance.is_dark());
         self.persist(next)?;
         self.update_graph(window)
     }
@@ -1037,7 +1037,7 @@ fn board(
         positions.insert(record.id.as_str(), (point, record.title.as_str()));
         let colour = prefs
             .card_colour(&world.project.id, &record.id)
-            .unwrap_or(&appearance.palette()[7 + view::kind_index(record.kind)]);
+            .unwrap_or(appearance.palette()[7 + view::kind_index(record.kind)]);
         let tint = view::color(colour);
         let summary = if record.summary.trim().is_empty() {
             record
@@ -1194,7 +1194,7 @@ fn board(
         edges.push(wire);
     }
     let [background, grid, surface, edge, uncertain, focused_edge] =
-        prefs.palette(appearance.dark).map(view::color);
+        prefs.palette(appearance.is_dark()).map(view::color);
     let total = if graph.truncated {
         crate::i18n::text(" · показана часть связей и карточек")
     } else {

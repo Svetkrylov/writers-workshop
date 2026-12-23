@@ -21,6 +21,7 @@ mod graph_filters;
 mod graph_index;
 mod help_workflow;
 mod i18n;
+mod interface_design;
 mod local_model;
 mod manuscript_export;
 mod manuscript_format;
@@ -52,7 +53,10 @@ mod writing_workflow;
 
 use catalog::{Filters, SubcategoryFilter};
 use connections::Service;
-use settings::{AnalysisPreferences, Appearance, PanelWidths, Preferences, Result, SettingsStore, PALETTE_NAMES};
+use interface_design::{InterfaceColorMode, InterfaceDesign};
+use settings::{
+    AnalysisPreferences, Appearance, PanelWidths, Preferences, Result, SettingsStore, PALETTE_NAMES,
+};
 use slint::{Color, ComponentHandle, Model};
 use std::{
     cell::RefCell,
@@ -218,12 +222,12 @@ impl App {
     fn apply_palette_style(&self, window: &ArchiveWindow) {
         let p = self.appearance.palette();
         let style = window.global::<Style>();
-        style.set_background(view::color(&p[0]));
-        style.set_paper(view::color(&p[1]));
-        style.set_sidebar(view::color(&p[2]));
-        style.set_ink(view::color(&p[3]));
-        style.set_muted(view::color(&p[4]));
-        let accent = view::color(&p[5]);
+        style.set_background(view::color(p[0]));
+        style.set_paper(view::color(p[1]));
+        style.set_sidebar(view::color(p[2]));
+        style.set_ink(view::color(p[3]));
+        style.set_muted(view::color(p[4]));
+        let accent = view::color(p[5]);
         style.set_accent(accent);
         let brightness = u32::from(accent.red()) * 299
             + u32::from(accent.green()) * 587
@@ -233,21 +237,15 @@ impl App {
         } else {
             Color::from_rgb_u8(255, 255, 255)
         });
-        style.set_border(view::color(&p[6]));
-        let extra = if self.appearance.dark {
-            &self.appearance.extra_night
-        } else {
-            &self.appearance.extra_light
-        };
-        style.set_dropdown_background(view::color(&extra[0]));
-        style.set_dropdown_ink(view::color(&extra[1]));
-        style.set_dropdown_selected(view::color(&extra[2]));
-        style.set_tag_ink(view::color(&extra[3]));
+        style.set_border(view::color(p[6]));
+        let [dropdown, dropdown_ink, dropdown_selection, tag_ink] =
+            self.appearance.extra_palette().map(view::color);
+        style.set_dropdown_background(dropdown);
+        style.set_dropdown_ink(dropdown_ink);
+        style.set_dropdown_selected(dropdown_selection);
+        style.set_tag_ink(tag_ink);
         let [field, ink, border, focus, selection, checkbox, checked, mark, track, thumb, active] =
-            self.appearance
-                .widget_palette()
-                .each_ref()
-                .map(|hex| view::color(hex));
+            self.appearance.widget_palette().map(view::color);
         style.set_field_background(field);
         style.set_field_ink(ink);
         style.set_field_border(border);
@@ -263,16 +261,19 @@ impl App {
 
     fn apply_palette(&self, window: &ArchiveWindow) {
         self.apply_palette_style(window);
-        window.set_dark(self.appearance.dark);
+        window.set_dark(self.appearance.is_dark());
+        window
+            .global::<Style>()
+            .set_interface_color_mode(self.appearance.color_mode().index());
         #[cfg(target_os = "android")]
-        let _ = android::set_dark_system_bars(self.appearance.dark);
+        let _ = android::set_dark_system_bars(self.appearance.is_dark());
         window.set_colours(view::rows(
             PALETTE_NAMES
                 .iter()
                 .zip(self.appearance.all_colours())
                 .map(|(name, hex)| ColourField {
                     title: i18n::text(name).into(),
-                    hex: hex.as_str().into(),
+                    hex: hex.into(),
                     swatch: view::color(hex),
                 })
                 .collect(),
@@ -300,6 +301,9 @@ impl App {
 
     fn apply_appearance(&mut self, window: &ArchiveWindow) {
         let style = window.global::<Style>();
+        style.set_desktop_designs(cfg!(windows));
+        style.set_interface_design(self.appearance.active_design().index());
+        self.update_system_colour();
         style.set_button_size(self.appearance.button);
         style.set_icon_size(self.appearance.icon);
         style.set_rounding(self.appearance.radius);
@@ -327,6 +331,52 @@ impl App {
         style.set_reading_font(reading.unwrap_or_default().into());
         self.font_list(window);
         self.show_writing_appearance(window);
+    }
+
+    fn update_system_colour(&mut self) -> bool {
+        #[cfg(windows)]
+        if self.appearance.color_mode() == InterfaceColorMode::System {
+            let dark = interface_design::system_uses_dark_apps();
+            return std::mem::replace(&mut self.appearance.system_dark, dark) != dark;
+        }
+        false
+    }
+
+    fn refresh_appearance(&mut self, window: &ArchiveWindow) -> Result<()> {
+        self.apply_palette(window);
+        self.show_writing_appearance(window);
+        self.refresh(window)
+    }
+
+    fn select_interface_design(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        let Some(&design) = InterfaceDesign::OPTIONS.get(index as usize) else {
+            return Ok(());
+        };
+        if !cfg!(windows) || self.appearance.design == design {
+            return Ok(());
+        }
+        let mut next = self.preferences.clone();
+        next.appearance.design = design;
+        self.persist(next)?;
+        self.appearance.design = design;
+        self.update_system_colour();
+        window.global::<Style>().set_interface_design(design.index());
+        self.refresh_appearance(window)
+    }
+
+    fn select_interface_color_mode(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
+        let Some(&mode) = InterfaceColorMode::OPTIONS.get(index as usize) else {
+            return Ok(());
+        };
+        if !cfg!(windows) {
+            return Ok(());
+        }
+        let mut next = self.preferences.clone();
+        next.appearance.set_color_mode(mode);
+        self.persist(next)?;
+        self.appearance.set_color_mode(mode);
+        self.update_system_colour();
+        self.refresh_appearance(window)
     }
 
     fn font_list(&self, window: &ArchiveWindow) {
@@ -2093,10 +2143,24 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
         state.import_project(&ui)
     });
     bind!(window, app, on_change_scheme, |state, ui, dark| {
-        state.appearance.dark = dark;
-        state.apply_palette(&ui);
-        state.show_writing_appearance(&ui);
-        state.refresh(&ui)
+        state.appearance.set_color_mode(if dark {
+            InterfaceColorMode::Dark
+        } else {
+            InterfaceColorMode::Light
+        });
+        state.refresh_appearance(&ui)
+    });
+    bind!(window, app, on_select_interface_design, |state, ui, index| {
+        state.select_interface_design(&ui, index)
+    });
+    bind!(window, app, on_select_interface_color_mode, |state, ui, index| {
+        state.select_interface_color_mode(&ui, index)
+    });
+    bind!(window, app, on_update_system_colour, |state, ui| {
+        if state.update_system_colour() {
+            state.refresh_appearance(&ui)?;
+        }
+        Ok(())
     });
     bind!(window, app, on_change_colour, |state, ui, index, value| {
         if settings::valid_colour(&value) {
