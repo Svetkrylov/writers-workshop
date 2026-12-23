@@ -1,5 +1,27 @@
 # Changelog / История изменений
 
+## 0.3.17 — 2026-12-23
+
+### Русский
+
+**Перед обновлением экспортируйте проекты в .writerproj.** При открытии версия 0.3.17 обновляет формат проекта. В старой версии он может больше не открыться.
+
+- **Энциклопедия мира.** В главном меню появился отдельный раздел, связанный с каталогом. В статьях можно проверить сведения по абзацам книги и кадрам комикса, перейти к связанным карточкам и дополнить статью по материалам следующих томов.
+- **Анализ.** Улучшены сопоставление вариантов имён, распознавание дат, записанных словами, и проверка направления связей. Перед сохранением проверьте выводы модели и ссылки на источники.
+- **Связи и хронология.** В энциклопедии и графе можно выбрать год мира и последнюю прочитанную главу. Связь видна с момента начала до момента окончания, не включая его. Доступны поиск пути и сравнение двух лет.
+- **Манга и комиксы.** Можно импортировать страницы и CBZ, указать порядок чтения, проверить границы кадров, реплики и визуальные описания. На Windows распознавание текста использует системный OCR.
+- **MCP на компьютере.** Через «Настройки → Хранилище → MCP» подключите ИИ-клиент к одному проекту или ко всему хранилищу. Запись включается отдельно. Клиент может создавать проекты и редактировать карточки, статьи, связи, карты и рукописи.
+
+### English
+
+**Export your projects as .writerproj files before upgrading.** Version 0.3.17 updates the project format on opening. Older versions may no longer be able to open the updated project.
+
+- **World encyclopedia.** Open the new Encyclopedia section from the main menu. Follow references to book paragraphs and comic panels, browse related catalog entries and extend articles with evidence from later volumes.
+- **Analysis.** Improved name matching, recognition of years written in words and relationship direction checks. Review the model’s conclusions and references before saving.
+- **Relationships and chronology.** Select a world year and the latest chapter read in the encyclopedia and graph. Relationships include the start and exclude the end. Trace paths and compare two years.
+- **Manga and comics.** Import pages and CBZ archives, choose a reading direction and review panel boundaries, dialogue and visual descriptions. Windows supports system OCR.
+- **Desktop MCP.** Use Settings → Storage → MCP to connect an AI client to one project or the entire project folder. Enable writing separately to create projects and edit entries, articles, relationships, maps and manuscripts.
+
 ## 0.3.16 — 2026-12-11
 
 ### Русский

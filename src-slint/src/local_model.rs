@@ -448,7 +448,7 @@ fn lean_gpu_loading(
             })
 }
 
-struct Server<'a> {
+pub(crate) struct Server<'a> {
     control: &'a JobControl,
     base: String,
     secret: String,
@@ -490,7 +490,37 @@ impl<'a> Server<'a> {
         Self::open_with_slots(profile, control, 1)
     }
 
-    fn open_with_slots(profile: &LocalProfile, control: &'a JobControl, parallel: u32) -> Result<Self> {
+    fn open_with_slots(
+        profile: &LocalProfile,
+        control: &'a JobControl,
+        parallel: u32,
+    ) -> Result<Self> {
+        Self::launch(profile, control, parallel, None)
+    }
+
+    pub(crate) fn world(
+        profile: &LocalProfile,
+        control: &'a JobControl,
+        projector: Option<&Path>,
+    ) -> Result<Self> {
+        Self::launch(profile, control, 1, projector)
+    }
+    pub(crate) fn world_chat(&self, system: &str, content: Value) -> Result<String> {
+        self.wait_for_budget()?;
+        let req = json!({"model":ALIAS,"messages":[{"role":"system","content":system},{"role":"user","content":content}],
+            "stream":false,"temperature":0.0,"max_tokens":(self.context/2).min(6144),"chat_template_kwargs":{"enable_thinking":false},"response_format":{"type":"json_object"}});
+        let response = self.post("/v1/chat/completions", &req)?;
+        response["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Нет ответа локальной модели.".into())
+    }
+    fn launch(
+        profile: &LocalProfile,
+        control: &'a JobControl,
+        parallel: u32,
+        projector: Option<&Path>,
+    ) -> Result<Self> {
         let parallel = parallel.clamp(1, 4);
         let engine = validate_server(&profile.server)?;
         let model = validate_model(&profile.model)?;
@@ -511,6 +541,9 @@ impl<'a> Server<'a> {
                 .port();
             let secret = uuid::Uuid::new_v4().simple().to_string();
             let mut command = command(&engine);
+            if let Some(file) = projector {
+                command.arg("--mmproj").arg(file);
+            }
             command.args([
                 "--offline",
                 "--host",

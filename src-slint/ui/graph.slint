@@ -1,4 +1,5 @@
 import { ScrollView } from "scroll.slint";
+import { WorldBar } from "world.slint";
 import { CheckBox, SpinBox } from "inputs.slint";
 import { ComboBox, RibbonTab, SearchField } from "controls.slint";
 import { ColourInput } from "colour_picker.slint";
@@ -302,6 +303,15 @@ component GraphVertex inherits Rectangle {
 }
 
 export component GraphView inherits Rectangle {
+    in-out property <string> year;
+    in-out property <int> chapter;
+    in-out property <bool> unknown;
+    in property <[string]> chapters;
+    in property <[string]> origins;
+    in-out property <int> origin;
+    in-out property <int> status-filter;
+    callback apply-time();
+    callback article();
     in property <GraphBoard> board;
     in-out property <GraphDisplay> display;
     in property <[GraphColour]> palette;
@@ -826,6 +836,14 @@ export component GraphView inherits Rectangle {
                 width: parent.width;
                 height: self.preferred-height;
                 alignment: start;
+            if root.filters-open : WorldBar {
+                year <=> root.year; chapter <=> root.chapter; chapters: root.chapters; unknown <=> root.unknown;
+                origins: root.origins; origin <=> root.origin; status-filter <=> root.status-filter;
+                apply => { root.apply-time(); }
+            }
+            if root.filters-open : ActionButton {
+                text: I18n.tr("Открыть статью"); clicked => { root.article(); }
+            }
             if Style.phone-layout && root.phone-tools : VerticalLayout {
                 padding: 8px;
                 spacing: 8px;

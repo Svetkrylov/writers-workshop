@@ -347,6 +347,8 @@ mod tests {
                     key: "fact".into(),
                     record_key: "keep".into(),
                     claim: Claim {
+                        questions: vec![],
+                        period: None,
                         field: "Роль".into(),
                         value: "Посланник".into(),
                         status: ClaimStatus::Stated,

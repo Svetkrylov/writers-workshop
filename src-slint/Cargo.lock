@@ -6303,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "writer-archive-slint"
-version = "0.3.16"
+version = "0.3.17"
 dependencies = [
  "base64",
  "dirs",
@@ -6328,6 +6328,7 @@ dependencies = [
  "ureq",
  "url",
  "uuid",
+ "windows",
  "windows-sys 0.61.2",
  "writer-archive-core",
  "zip",

@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod analysis_checkpoint;
+mod article_discovery;
+mod world_model;
+mod world;
+mod comics;
 #[cfg(target_os = "android")]
 mod android;
 mod card_media;
@@ -22,6 +26,8 @@ mod manuscript_export;
 mod manuscript_format;
 mod manuscript_projection;
 mod maintenance_workflow;
+#[cfg(not(target_os = "android"))]
+mod mcp;
 mod map_prompt;
 mod map_renderer;
 #[cfg(all(test, windows))]
@@ -90,6 +96,8 @@ struct App {
     selection: String,
     card_media: card_media::CardMedia,
     graph_focus: String,
+    library: world::Library,
+    comic: Option<comics::Draft>,
     graph_moment: Option<String>,
     graph_filters: graph_filters::Filters,
     graph_index: graph_index::GraphIndex,
@@ -155,6 +163,8 @@ impl App {
             selection: String::new(),
             card_media: card_media::CardMedia::default(),
             graph_focus: String::new(),
+            library: world::Library::default(),
+            comic: None,
             graph_moment: None,
             graph_filters: graph_filters::Filters::default(),
             graph_index: graph_index::GraphIndex::default(),
@@ -601,6 +611,7 @@ impl App {
         self.flush_writing(window)?;
         let active = self.world.as_ref().map(|world| world.project.id.clone());
         self.archive.remove_project(&project.id)?;
+        crate::model_workflow::article_replay::clear_project(self.data_folder(), &project.id);
         self.local_drafts.remove(&project.id);
         let preferred = active.filter(|id| id != &project.id);
         if preferred.is_none() {
@@ -639,6 +650,10 @@ impl App {
         self.card_media.load(&self.archive, &id)?;
         self.graph_index = graph_index::GraphIndex::new(&world);
         self.world = Some(world);
+        self.comic=None;
+        window.set_comic_review(false);
+        window.set_comic_page(Default::default());
+        self.load_library(window,true)?;
         self.reset_writing(window);
         self.reset_maps(window);
         self.selection.clear();
@@ -748,6 +763,7 @@ impl App {
         let world = self.archive.world(id)?;
         self.graph_index = graph_index::GraphIndex::new(&world);
         self.world = Some(world);
+        self.load_library(window,false)?;
         self.filters.show(self.world.as_ref().unwrap(), window);
         self.refresh(window)
     }
@@ -1580,6 +1596,22 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
         on_open_card_picture,
         |state, ui, draft, index| { state.open_card_image(&ui, draft, index) }
     );
+    bind!(window, app, on_world_open, |state, ui,key| {state.open_world(&ui,&key)});
+    bind!(window, app, on_world_refresh, |state, ui| {state.world_refresh(&ui,None)});
+    bind!(window, app, on_world_pick, |state, ui,i| {state.world_refresh(&ui,i.try_into().ok())});
+    bind!(window, app, on_world_time, |state, ui| {state.apply_world_cut(&ui)});
+    bind!(window, app, on_world_graph, |state, ui| {state.world_graph(&ui)});
+    bind!(window, app, on_wiki_catalog, |state, ui| {state.wiki_catalog(&ui)});
+    bind!(window, app, on_wiki_synthesize, |state, ui| {state.start_wiki_synthesis(&ui)});
+    bind!(window, app, on_world_proof, |state, ui,src,p| {state.world_proof(&ui,&src,p)});
+    bind!(window, app, on_world_resolve, |state, ui,key,note| {state.explain(&ui,&key,&note)});
+    bind!(window, app, on_world_choose_projector, |state, ui| {
+        files::pick_file(state,&ui,"mmproj",&["gguf"],|_,ui,path|{ui.set_world_projector(path.to_string_lossy().as_ref().into());Ok(())})
+    });
+    bind!(window, app, on_edit_comic, |state, ui, action| {state.edit_comic(&ui,action)});
+    bind!(window, app, on_world_comics, |state, ui| {
+        files::pick_files(state,&ui,"Манга и комиксы",&["cbz","png","jpg","jpeg","webp","pdf"],|app,ui,paths|app.start_comic(ui,paths))
+    });
     bind!(window, app, on_refresh_view, |state, ui| {
         if ui.get_page() == 2 && state.world.is_some() {
             state.update_graph(&ui)
@@ -2165,6 +2197,73 @@ fn connect(window: &ArchiveWindow, app: Rc<RefCell<App>>) {
     bind!(window, app, on_save_storage, |state, ui, export| {
         state.save_files(&ui, !export, export)
     });
+    #[cfg(not(target_os = "android"))]
+    bind!(window, app, on_export_mcp, |state, ui, single, write| {
+        let executable = std::env::current_exe()?;
+        let mut args = vec![
+            String::from("--mcp"),
+            String::from("--projects"),
+            state
+                .data_folder()
+                .to_str()
+                .ok_or("Путь данных не является UTF-8.")?
+                .to_owned(),
+        ];
+        if single {
+            let project = state
+                .world
+                .as_ref()
+                .ok_or("Проект не выбран.")?;
+            args.push(String::from("--project"));
+            args.push(project.project.id.clone());
+        }
+        if write {
+            args.push(String::from("--write"));
+        }
+        let payload = serde_json::json!({
+            "mcpServers": {
+                "writers-workshop": {
+                    "command": executable,
+                    "args": args,
+                }
+            }
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        crate::files::save_file(
+            state,
+            &ui,
+            "Настройки MCP",
+            "writers-workshop-mcp.json",
+            None,
+            "json",
+            move |_app, window, path| {
+                if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                    return Err("Ожидается файл с расширением .json.".into());
+                }
+                let mut file = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path)?;
+                std::io::Write::write_all(&mut file, &bytes)?;
+                window.set_status("Настройки MCP сохранены.".into());
+                Ok(())
+            },
+        )
+    });
+    #[cfg(not(target_os = "android"))]
+    bind!(window, app, on_refresh_mcp, |state, ui| {
+        if state.local_job.is_some()
+            || state.transfer_job.is_some()
+            || ui.get_network_busy()
+        {
+            return Err("Дождитесь завершения текущей задачи.".into());
+        }
+        state.flush_writing(&ui)?;
+        let active = state.world.as_ref().map(|world| world.project.id.clone());
+        state.configure_projects(&ui, active.as_deref())?;
+        ui.set_status("Проекты обновлены.".into());
+        Ok(())
+    });
     bind!(window, app, on_remove_project, |state, ui, index| {
         state.remove_project(&ui, index)
     });
@@ -2431,6 +2530,13 @@ fn startup_project() -> Option<PathBuf> {
 }
 
 pub fn run() -> Result<()> {
+    #[cfg(not(target_os = "android"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        let args = std::env::args_os().skip(2)
+            .map(|s| s.into_string().map_err(|_| "Аргумент MCP не является строкой UTF-8"))
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        return mcp::run(args);
+    }
     let startup_project = startup_project();
     #[cfg(not(target_os = "android"))]
     let data = dirs::data_local_dir()
@@ -2440,6 +2546,14 @@ pub fn run() -> Result<()> {
     let config = dirs::config_dir()
         .ok_or("Не удалось определить папку настроек.")?
         .join(APP_ID);
+    // Keep an opt-in preview build and its schema migrations away from installed projects.
+    #[cfg(all(debug_assertions, not(target_os = "android")))]
+    let (data, config) = if option_env!("WRITER_ARCHIVE_PREVIEW") == Some("1") {
+        let root = std::env::current_exe()?.with_file_name("preview");
+        (root.join("data"), root.join("config"))
+    } else {
+        (data, config)
+    };
     #[cfg(target_os = "android")]
     let android_root = android::files_directory()?;
     #[cfg(target_os = "android")]

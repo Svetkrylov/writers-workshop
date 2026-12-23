@@ -41,7 +41,7 @@ fn png(image: &DynamicImage) -> Result<Vec<u8>> {
     Ok(buffer.into_inner())
 }
 
-fn slint_image(image: DynamicImage) -> Image {
+pub(crate) fn slint_image(image: DynamicImage) -> Image {
     let pixels = image.into_rgba8();
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
         pixels.as_raw(),
@@ -59,7 +59,7 @@ fn scaled(image: DynamicImage, side: u32) -> DynamicImage {
     }
 }
 
-fn decode(contents: &[u8], side: u32) -> Result<DynamicImage> {
+pub(crate) fn decode(contents: &[u8], side: u32) -> Result<DynamicImage> {
     if contents.len() > MAX_RECORD_IMAGE_BYTES {
         return Err("Выберите изображение объёмом до 24 МиБ.".into());
     }
@@ -84,7 +84,7 @@ fn decode(contents: &[u8], side: u32) -> Result<DynamicImage> {
     Ok(reader.decode()?)
 }
 
-fn read(path: &Path) -> Result<CardImage> {
+pub(crate) fn read(path: &Path) -> Result<CardImage> {
     let mut contents = Vec::new();
     File::open(path)?
         .take(MAX_RECORD_IMAGE_BYTES as u64 + 1)
@@ -262,7 +262,13 @@ impl CardMedia {
 
 impl App {
     pub(crate) fn inspect_graph_card(&mut self, window: &ArchiveWindow, id: &str) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        let world = self
+            .library
+            .projected
+            .as_ref()
+            .map(|(w, _)| w)
+            .or(self.world.as_ref())
+            .ok_or("Откройте проект.")?;
         let record = world
             .records
             .iter()

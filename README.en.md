@@ -10,6 +10,8 @@ A workspace for writing and source-based research. Draft a manuscript, build a c
 
 ## Install and get started
 
+Export your projects as `.writerproj` files before opening them in 0.3.17. The app updates the project format on opening. Older versions may no longer be able to read updated projects.
+
 1. Open **Releases** on GitHub and download `Writer-Workshop-<version>-Windows-x64-Setup.exe`. The installer supports Windows 10 and 11 (x64).
 2. Run the installer. If it asks you to update the Microsoft Visual C++ Redistributable (x64), install the package from Microsoft and run Setup again. [Microsoft download](https://aka.ms/vc14/vc_redist.x64.exe)
 3. Launch the app and choose an interface language. English and Russian are built in.
@@ -29,6 +31,20 @@ On ARM64 devices, download the APK from **Releases**, open it, and confirm insta
 - **Project transfer and management.** Export a `.writerproj` archive and open it on another computer through **New project → Import project…**. Customize keyboard shortcuts and remove projects from the list in Settings. Databases for removed projects stay in the storage folder under `.deleted-projects`.
 
 - **Catalog review.** Under **Settings → Analysis → Pipelines and review**, find possible duplicates, check relationships, and refine the timeline. Review runs on your computer, and changes are applied after you confirm them.
+
+## World encyclopedia
+
+Import volumes in reading order. Open **Analysis → World encyclopedia**, choose a source or paste an excerpt, select the chapters and run the analysis. Review the evidence in the draft before saving. Open **Encyclopedia** from the main menu to search the shared catalog, check conflicting statements, compare years, or trace a path in the graph. Reading saved articles is offline.
+
+The desktop app supports a local GGUF model via llama-server. The B.Ai presets use `BAI_API_KEY` from the desktop process environment. Remote analysis sends excerpts, relevant context and any pages you submit for visual recognition. Local inference does not switch to a remote service. Repeating a run with the same settings can reuse previously saved responses.
+
+The graph and articles share the world year and the latest chapter known to the reader. A relationship includes its start and excludes its end. Dashed edges have uncertain bounds. For comics, choose CBZ, images or PDF (requires Poppler's `pdftoppm`). Select reading direction and a vision model with a compatible projector, an image-capable API or manual annotation. Review panel order, text and bounds before saving the source. Each page becomes a chapter.
+
+Windows supports system OCR. Check names and dialogue against the original panels. When adding information from later volumes, review the new claims alongside existing material and follow their references.
+
+## Connect an AI client over MCP
+
+In the desktop app, open **Settings → Storage → MCP**. Select one project or the entire project folder and export the connection settings. Access is read-only unless you enable writing. The client may send the material it reads to an external model. [MCP configuration and permissions (in Russian)](src-slint/MCP.md)
 
 ## Who it's for
 

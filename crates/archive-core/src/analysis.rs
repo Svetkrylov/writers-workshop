@@ -2,7 +2,9 @@ use crate::model::{Kind, RelativeOrder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub mod article_synthesis;
 pub mod chapters;
+pub mod encyclopedia;
 mod graph;
 pub mod maintenance;
 pub mod pipeline;
@@ -146,6 +148,10 @@ impl ClaimStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Claim {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<encyclopedia::Question>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<encyclopedia::Period>,
     pub field: String,
     pub value: String,
     pub status: ClaimStatus,
@@ -210,6 +216,8 @@ pub struct RelativeEvidence {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedRelation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<encyclopedia::Period>,
     pub from: String,
     pub to: String,
     pub label: String,

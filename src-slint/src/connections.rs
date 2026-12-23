@@ -594,7 +594,7 @@ struct ChatClient {
 }
 
 #[derive(Debug)]
-struct AnalysisGenerationLimit;
+pub(crate) struct AnalysisGenerationLimit;
 
 impl std::fmt::Display for AnalysisGenerationLimit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -616,6 +616,121 @@ impl std::fmt::Display for ApiRateLimit {
 }
 
 impl std::error::Error for ApiRateLimit {}
+
+#[derive(Debug)]
+struct UnsupportedNoneEffort;
+
+impl std::fmt::Display for UnsupportedNoneEffort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("API не поддерживает значение reasoning.effort \"none\".")
+    }
+}
+
+impl std::error::Error for UnsupportedNoneEffort {}
+
+pub(crate) struct WorldClient {
+    client: ChatClient,
+    model: String,
+    secret: String,
+    max: Option<u32>,
+    remaining: std::sync::Mutex<Option<u32>>,
+}
+
+impl WorldClient {
+    pub fn new(url: Url, model: &str, max: Option<u32>, limit: u32) -> Result<Self> {
+        let secret = if url.as_str().trim_end_matches('/') == crate::world_model::BAI {
+            match std::env::var("BAI_API_KEY")
+                .ok()
+                .filter(|x| !x.trim().is_empty())
+            {
+                Some(key) => key,
+                None if cfg!(target_os = "android") => saved_secret(Service::Api, &url, "")?,
+                None => return Err("Для B.Ai задайте BAI_API_KEY в окружении приложения.".into()),
+            }
+        } else {
+            saved_secret(Service::Api, &url, "")?
+        };
+        Ok(Self {
+            client: ChatClient::new(url),
+            model: model.into(),
+            secret,
+            max,
+            remaining: std::sync::Mutex::new((limit > 0).then_some(limit)),
+        })
+    }
+
+    fn debit_request(&self) -> Result<()> {
+        let mut remaining = self
+            .remaining
+            .lock()
+            .map_err(|_| "Внутренняя ошибка учёта лимита запросов API.")?;
+        if let Some(left) = *remaining {
+            *remaining = Some(left.checked_sub(1).ok_or("Достигнут лимит запросов B.Ai или внешнего API. Продолжите анализ повторным запуском.")?);
+        }
+        Ok(())
+    }
+
+    pub fn ask(&self, prompt: &str, input: Value, control: &JobControl) -> Result<String> {
+        for attempt in 0..3 {
+            let result = complete_analysis(
+                self.max.unwrap_or(4096),
+                self.max.is_none(),
+                control,
+                |limit| {
+                    self.debit_request()?;
+                    if self.client.url.host_str() == Some("api.b.ai")
+                        && self.model == crate::world_model::DEEPSEEK
+                    {
+                        self.client.analysis_response(&self.model, &self.secret, prompt, &input, limit, || {
+                            control.checkpoint()?;
+                            self.debit_request()
+                        })
+                    } else {
+                        self.client.content(&self.model, &self.secret, prompt, &input, Some(limit))
+                    }
+                },
+            );
+            if attempt < 2 {
+                if let Err(e) = &result {
+                    if let Some(rate) = e.downcast_ref::<ApiRateLimit>() {
+                        wait_for_retry(
+                            control,
+                            rate.retry_after.unwrap_or(Duration::from_secs(3)),
+                        )?;
+                        continue;
+                    }
+                }
+            }
+            return result;
+        }
+        unreachable!()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn world_client_debit_is_atomic_under_concurrency() {
+    let client = WorldClient {
+        client: ChatClient::new(Url::parse("https://example.test/v1").unwrap()),
+        model: String::new(),
+        secret: String::new(),
+        max: None,
+        remaining: std::sync::Mutex::new(Some(3)),
+    };
+    let successes = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..10 {
+            scope.spawn(|| {
+                let result = client.debit_request();
+                if result.is_ok() {
+                    successes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(successes.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(client.debit_request().is_err());
+}
 
 impl ChatClient {
     fn new(url: Url) -> Self {
@@ -640,6 +755,23 @@ impl ChatClient {
         user: &str,
         analysis_max_tokens: Option<u32>,
     ) -> Result<String> {
+        self.content(
+            model,
+            secret,
+            system,
+            &Value::String(user.to_owned()),
+            analysis_max_tokens,
+        )
+    }
+
+    fn content(
+        &self,
+        model: &str,
+        secret: &str,
+        system: &str,
+        user: &Value,
+        analysis_max_tokens: Option<u32>,
+    ) -> Result<String> {
         if model.trim().is_empty() {
             return Err("Укажите модель в настройках внешнего API.".into());
         }
@@ -656,7 +788,72 @@ impl ChatClient {
                 payload["enable_thinking"] = json!(false);
             }
         }
-        let mut request = self.agent.post(self.url.as_str());
+        let result = self.request_json(&self.url, secret, &payload, analysis_max_tokens)?;
+        if result["choices"][0]["finish_reason"] == "length" {
+            return Err(if analysis_max_tokens.is_some() {
+                AnalysisGenerationLimit.into()
+            } else {
+                "API обрезал ответ по лимиту. Сократите контекст карты.".into()
+            });
+        }
+        result["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim)
+            .filter(|content| !content.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| "Модель вернула пустой ответ.".into())
+    }
+
+    fn analysis_response(
+        &self, model: &str, secret: &str, prompt: &str, input: &Value, limit: u32,
+        before_fallback: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        let content = match input {
+            Value::String(text) => vec![json!({"type":"input_text","text":text})],
+            Value::Array(items) => items.iter().map(|item| match item["type"].as_str() {
+                Some("text") => Ok(json!({"type":"input_text","text":item["text"]})),
+                Some("image_url") => Ok(json!({"type":"input_image","image_url":item["image_url"]["url"]})),
+                _ => Err("Неизвестный тип мультимодальных данных.".into()),
+            }).collect::<Result<Vec<_>>>()?,
+            _ => return Err("Ожидаются текст и изображения.".into()),
+        };
+        let mut payload = json!({
+            "model": model, "instructions": prompt, "max_output_tokens": limit, "store": false,
+            "input": [{"role":"user","content":content}], "reasoning": {"effort":"none"},
+            "text": {"format":{"type":"json_object"}}
+        });
+        let url = api_route(self.url.clone(), "responses");
+        let result = match self.request_json(&url, secret, &payload, Some(limit)) {
+            Ok(result) => result,
+            Err(error) => {
+                if error.is::<UnsupportedNoneEffort>() {
+                    before_fallback()?;
+                    payload["reasoning"]["effort"] = json!("minimal");
+                    self.request_json(&url, secret, &payload, Some(limit))?
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        if result["status"] == "incomplete" && result["incomplete_details"]["reason"] == "max_output_tokens" {
+            return Err(AnalysisGenerationLimit.into());
+        }
+        let output = result["output"].as_array().into_iter().flatten()
+            .filter(|item| item["type"] == "message")
+            .flat_map(|item| item["content"].as_array().into_iter().flatten())
+            .filter(|item| item["type"] == "output_text")
+            .filter_map(|item| item["text"].as_str())
+            .collect::<String>();
+        if output.trim().is_empty() {
+            return Err("Модель вернула пустой ответ.".into());
+        }
+        Ok(output)
+    }
+
+    fn request_json(
+        &self, url: &Url, secret: &str, payload: &Value, analysis_max_tokens: Option<u32>,
+    ) -> Result<Value> {
+        let mut request = self.agent.post(url.as_str());
         if let Some(max_tokens) =
             analysis_max_tokens.filter(|limit| *limit > REMOTE_ANALYSIS_MAX_TOKENS)
         {
@@ -665,7 +862,7 @@ impl ChatClient {
                 (u64::from(max_tokens) * 300).div_ceil(u64::from(LOOPBACK_ANALYSIS_MAX_TOKENS));
             request = request
                 .config()
-                .timeout_global(Some(Duration::from_secs(seconds)))
+                .timeout_global(Some(Duration::from_secs(seconds.max(240))))
                 .build();
         }
         if !secret.is_empty() {
@@ -690,22 +887,22 @@ impl ChatClient {
             return Err(ApiRateLimit { retry_after }.into());
         }
         if !response.status().is_success() {
+            if response.status().as_u16() == 400 && payload["reasoning"]["effort"] == "none" {
+                if let Ok(error) = api_json(&mut response) {
+                    let message = error["error"]["message"].as_str().unwrap_or("");
+                    if message.contains("effort")
+                        && message.contains("unknown variant `none`")
+                        && message.contains("expected")
+                        && message.contains("`minimal`")
+                        && error["error"]["code"] == "json_parse_error"
+                    {
+                        return Err(UnsupportedNoneEffort.into());
+                    }
+                }
+            }
             return Err(status_error(Service::Api, response.status().as_u16()));
         }
-        let result = api_json(&mut response)?;
-        if result["choices"][0]["finish_reason"] == "length" {
-            return Err(if analysis_max_tokens.is_some() {
-                AnalysisGenerationLimit.into()
-            } else {
-                "API обрезал ответ по лимиту. Сократите контекст карты.".into()
-            });
-        }
-        result["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::trim)
-            .filter(|content| !content.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| "Модель вернула пустой ответ.".into())
+        api_json(&mut response)
     }
 }
 
@@ -775,6 +972,70 @@ mod tests {
         let mut body = vec![0; length];
         reader.read_exact(&mut body).unwrap();
         (headers, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn retries_once_with_minimal_effort_on_unsupported_none() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = endpoint(&format!("http://{}/v1", listener.local_addr()?))?;
+        let server = thread::spawn(move || {
+            for (effort, body) in [
+                (
+                    "none",
+                    serde_json::json!({"error":{"message":"Invalid JSON data: Failed to deserialize the JSON body into the target type: reasoning.effort: unknown variant `none`, expected one of `minimal`, `low`, `medium`, `high` at line 1","type":"invalid_request_error","code":"json_parse_error"}}).to_string(),
+                ),
+                (
+                    "minimal",
+                    serde_json::json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}).to_string(),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, request) = read_json_request(&mut stream);
+                assert!(headers.starts_with("POST /v1/responses HTTP/"));
+                assert_eq!(request["reasoning"]["effort"], effort);
+                if effort == "none" {
+                    write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                } else {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                }
+            }
+        });
+        let client = ChatClient::new(url);
+        let fallback_calls = std::cell::Cell::new(0);
+        let output = client.analysis_response(
+            "deepseek",
+            "",
+            "prompt",
+            &json!("text"),
+            4096,
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok(())
+            },
+        )?;
+        assert_eq!(fallback_calls.get(), 1);
+        assert_eq!(output, "done");
+        server.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_retry_on_other_400_errors() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = endpoint(&format!("http://{}/v1", listener.local_addr()?))?;
+        let server = thread::spawn(move || {
+            let body = serde_json::json!({"error":{"message":"Invalid JSON data: Failed to deserialize the JSON body into the target type: reasoning.effort: unknown variant `none`, expected one of `minimal`, `low`, `medium`, `high` at line 1","type":"invalid_request_error","code":"invalid_request_error"}}).to_string();
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, request) = read_json_request(&mut stream);
+            assert!(headers.starts_with("POST /v1/responses HTTP/"));
+            assert_eq!(request["reasoning"]["effort"], "none");
+            write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = ChatClient::new(url);
+        let result = client.analysis_response("deepseek", "", "prompt", &json!("text"), 4096, || panic!("unexpected retry"));
+        assert!(result.err().unwrap().to_string().contains("400"));
+        server.join().unwrap();
+        Ok(())
     }
 
     #[test]

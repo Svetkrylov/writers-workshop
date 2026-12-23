@@ -1,0 +1,483 @@
+import { Style, Caption, ActionButton, SectionTitle, Surface } from "style.slint";
+import { ComboBox, SearchField } from "controls.slint";
+import { LineEdit, CheckBox } from "inputs.slint";
+import { ScrollView } from "scroll.slint";
+import { I18n } from "i18n.slint";
+
+export struct WikiProof { label: string, id: string, paragraph: int }
+
+export struct WorldLine {
+    title: string, text: string, source: string, id: string, paragraph: int, link: string, issue: string, quote: string, proofs: [WikiProof],
+}
+
+export component WorldBar inherits VerticalLayout {
+    in-out property <string> year;
+    in-out property <int> chapter;
+    in-out property <bool> unknown;
+    in property <[string]> chapters;
+    in property <[string]> origins;
+    in-out property <int> origin;
+    in-out property <int> status-filter;
+    callback apply();
+    spacing: 5px;
+    HorizontalLayout {
+        spacing: 6px;
+        Caption { text: I18n.tr("Год мира"); vertical-alignment: center; }
+        LineEdit {
+            preferred-width: 90px; min-width: 56px;
+            placeholder-text: I18n.tr("Все"); text <=> root.year;
+            accepted => { root.apply(); }
+        }
+        ActionButton { text: I18n.tr("Применить"); clicked => { root.apply(); } }
+        ActionButton { text: I18n.tr("Сброс"); accessible-label: I18n.tr("Сбросить время"); clicked => {
+            root.year = ""; root.chapter = 0; root.origin = 0; root.status-filter = 0; root.unknown = true; root.apply();
+        } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        ComboBox {
+            model: root.chapters; current-index <=> root.chapter;
+            accessible-label: I18n.tr("Известно читателю");
+            selected => { root.apply(); }
+            horizontal-stretch: 1; min-width: 0px;
+        }
+        CheckBox { text: I18n.tr("Без дат"); checked <=> root.unknown; toggled => { root.apply(); } }
+    }
+    HorizontalLayout {
+        spacing: 6px;
+        ComboBox {
+            model: root.origins; current-index <=> root.origin; min-width: 0px;
+            accessible-label: I18n.tr("Источник"); selected => { root.apply(); }
+        }
+        ComboBox {
+            model: [I18n.tr("Все статусы"),I18n.tr("Подтверждённое сведение"),I18n.tr("Сообщение"),I18n.tr("Версия"),I18n.tr("План"),I18n.tr("Внутри игры")];
+            current-index <=> root.status-filter; min-width: 0px;
+            accessible-label: I18n.tr("Статус"); selected => { root.apply(); }
+        }
+        if !Style.phone-layout : Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+export struct WikiCategory { label: string, count: int }
+export struct WikiItem { id: string, title: string, kind: string, summary: string, picture: image }
+export struct WikiMeta { label: string, value: string }
+export struct WikiSection { heading: string, entries: [WorldLine] }
+
+component WikiText inherits Text {
+    color: Style.ink; font-size: (Style.text-size + 1) * 1px; wrap: word-wrap;
+}
+
+component WikiHeading inherits WikiText {
+    font-family: Style.reading-font; font-weight: 630; font-size: 23px;
+}
+
+component WikiInfo inherits Surface {
+    in property <[WikiMeta]> meta;
+    in property <image> cover;
+    background: Style.sidebar.with-alpha(0.52);
+    VerticalLayout {
+        padding: 14px; spacing: 10px;
+        if root.cover.width > 0 : Rectangle {
+            border-radius: 6px; clip: true; height: min(250px, self.width * 1.15);
+            Image { source: root.cover; image-fit: contain; width: parent.width; height: parent.height; }
+        }
+        for field in root.meta : VerticalLayout {
+            spacing: 3px;
+            if field.value == "" && field.label != "" : WikiHeading { text: field.label; }
+            if field.value != "" : VerticalLayout {
+                spacing: 3px;
+                Caption { text: field.label; color: Style.tag-ink; wrap: word-wrap; }
+                WikiText { text: field.value; }
+            }
+        }
+    }
+}
+
+component ProofList inherits VerticalLayout {
+    in property <[WikiProof]> proofs;
+    callback open(string, int);
+    in-out property <bool> expanded;
+    spacing: 4px; vertical-stretch: 0;
+    if root.proofs.length > 0 : ActionButton {
+        text: I18n.tr("Источники") + " · " + root.proofs.length;
+        compact: true; horizontal-stretch: 0; vertical-stretch: 0; cross-axis-self-alignment: start;
+        accessible-label: I18n.tr("Источники") + " · " + root.proofs.length;
+        clicked => { root.expanded = !root.expanded; }
+    }
+    if root.expanded && root.proofs.length > 0 : VerticalLayout {
+        spacing: 4px; vertical-stretch: 0;
+        for proof in root.proofs : ActionButton {
+            text: proof.label != "" ? proof.label : I18n.tr("Источник");
+            wrap-label: true; compact: true;
+            horizontal-stretch: 0; vertical-stretch: 0; cross-axis-self-alignment: start;
+            clicked => { root.open(proof.id, proof.paragraph); }
+        }
+    }
+}
+
+component WikiResult inherits Surface {
+    in property <WikiItem> item;
+    callback select();
+    background: hit.has-hover ? Style.sidebar : Style.paper;
+    accessible-role: button;
+    accessible-label: root.item.title;
+    accessible-action-default => { root.select(); }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.select(); return accept; }
+            return reject;
+        }
+    }
+    border-color: focus.has-focus ? Style.accent : Style.border;
+    HorizontalLayout {
+        padding: 12px; spacing: 12px;
+        if root.item.picture.width > 0 : Rectangle {
+            width: 52px; height: 56px; border-radius: 6px; clip: true;
+            Image { source: root.item.picture; image-fit: cover; width: parent.width; height: parent.height; }
+        }
+        VerticalLayout {
+            spacing: 3px; horizontal-stretch: 1;
+            Caption { text: root.item.kind; color: Style.tag-ink; wrap: word-wrap; }
+            WikiHeading { text: root.item.title; font-size: 19px; }
+            if root.item.summary != "" : Caption { text: root.item.summary; wrap: word-wrap; }
+        }
+    }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { focus.focus(); root.select(); } }
+}
+
+export component WorldView inherits VerticalLayout {
+    in property <[string]> targets;
+    in property <[WikiSection]> sections;
+    in property <bool> has-reading;
+    in property <[string]> section-names;
+    in-out property <bool> directory;
+    in-out property <int> category;
+    in-out property <int> index-page;
+    in property <int> index-pages;
+    in property <int> index-count;
+    in property <string> project;
+    in property <string> group;
+    in property <string> kind;
+    in property <string> lead;
+    in property <image> cover;
+    in property <[WikiCategory]> categories;
+    in property <[WikiItem]> items;
+    in property <[WikiMeta]> meta;
+    in property <bool> busy;
+    in property <string> status;
+    in-out property <int> target;
+    in-out property <string> query;
+    in-out property <string> year;
+    in-out property <string> compare-year;
+    in-out property <int> chapter;
+    in-out property <bool> unknown;
+    in-out property <bool> directed;
+    in property <[string]> chapters;
+    in property <[string]> origins;
+    in-out property <int> origin;
+    in-out property <int> status-filter;
+    in property <string> title;
+    in property <string> notice;
+    in-out property <bool> refresh-model;
+    in-out property <int> tab;
+    in-out property <image> picture;
+    in property <image> proof-page;
+    in-out property <string> excerpt;
+    private property <bool> show-proof-page;
+    changed excerpt => { root.show-proof-page = false; }
+    private property <bool> filters-open;
+    private property <bool> compact: Style.phone-layout || root.width < 690px;
+    private property <[string]> tabs: [I18n.tr("Обзор"), I18n.tr("Способности"), I18n.tr("Связи"), I18n.tr("История"),
+        I18n.tr("Источники"), I18n.tr("Проверка"), I18n.tr("Сравнить"), I18n.tr("Путь"), I18n.tr("Черновик"), I18n.tr("Сведения Каталога")];
+    private property <[int]> tab-values: [0,9,6,4,7,1,2,3,8,10];
+    private property <int> tab-slot: root.tab == 9 ? 1 : root.tab == 6 ? 2 : root.tab == 4 ? 3
+        : root.tab == 7 ? 4 : root.tab == 1 ? 5 : root.tab == 2 ? 6 : root.tab == 3 ? 7
+        : root.tab == 8 ? 8 : root.tab == 10 ? 9 : 0;
+    private property <int> sections-index;
+    private property <bool> reading-layout: !root.directory && root.excerpt == "" && ((root.tab == 0 && root.has-reading) || root.tab == 8 || root.tab == 9 || root.tab == 10);
+    private property <int> active-section: root.clamp-section(root.sections-index);
+    private property <bool> read-all: true;
+    private property <bool> can-read-all: root.tab == 0 && root.has-reading && root.reading-layout && root.sections.length > 1 && root.sections.length <= 20;
+    private property <bool> showing-all: root.can-read-all && root.read-all;
+    changed title => { root.sections-index = 0; root.read-all = true; root.refresh-model = false; }
+    changed tab => { root.sections-index = 0; root.read-all = true; }
+    changed has-reading => { root.sections-index = 0; root.read-all = true; }
+    changed sections => { root.sections-index = root.clamp-section(root.sections-index); }
+    changed section-names => { root.sections-index = root.clamp-section(root.sections-index); }
+    callback catalog();
+    callback graph();
+    callback update();
+    callback apply-time();
+    callback jump(string);
+    callback proof(string, int);
+    callback resolve(string, string);
+    callback synthesize();
+
+    function reset-scroll() { list.content-y = 0px; }
+    pure function clamp-section(i: int) -> int {
+        return root.sections.length > 0 ? min(max(0, i), root.sections.length - 1) : 0;
+    }
+    function show-read-all() {
+        root.read-all = true;
+        root.reset-scroll();
+    }
+    function choose-section(i: int) {
+        root.read-all = false;
+        root.sections-index = root.clamp-section(i);
+        root.reset-scroll();
+    }
+    function choose-category(i: int) {
+        root.category = i; root.index-page = 0; root.update(); root.reset-scroll();
+    }
+    function choose-tab(slot: int) {
+        root.tab = root.tab-values[slot]; root.update(); root.reset-scroll();
+    }
+
+    spacing: 8px;
+    HorizontalLayout {
+        spacing: 6px;
+        if !root.directory : ActionButton {
+            text: root.compact ? I18n.tr("Статьи") : I18n.tr("Энциклопедия"); icon: "‹"; compact: true;
+            horizontal-stretch: 0; max-width: 185px;
+            clicked => { root.jump(""); root.reset-scroll(); }
+        }
+        if !root.directory && !root.compact : Caption {
+            text: root.group; color: Style.tag-ink; vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ActionButton {
+            text: root.compact ? I18n.tr("Фильтры") : I18n.tr("Срез и источники");
+            selected: root.filters-open; compact: true;
+            clicked => { root.filters-open = !root.filters-open; }
+        }
+        if !root.directory : ActionButton { text: I18n.tr("Каталог"); compact: true; clicked => { root.catalog(); } }
+        if !root.directory : ActionButton { text: I18n.tr("Граф"); compact: true; clicked => { root.graph(); } }
+    }
+    if root.filters-open : Surface {
+        VerticalLayout {
+            padding: 10px;
+            WorldBar {
+                year <=> root.year; chapter <=> root.chapter; chapters: root.chapters; unknown <=> root.unknown;
+                origins: root.origins; origin <=> root.origin; status-filter <=> root.status-filter;
+                apply => { root.apply-time(); root.reset-scroll(); }
+            }
+            if !root.directory : CheckBox {
+                text: I18n.tr("Новые ответы модели при сборке");
+                checked <=> root.refresh-model;
+                enabled: !root.busy;
+            }
+        }
+    }
+    if root.directory : Surface {
+        background: Style.sidebar;
+        VerticalLayout {
+            padding: root.compact ? 14px : 20px; spacing: 6px;
+            Caption { text: root.project; color: Style.tag-ink; wrap: word-wrap; }
+            WikiHeading { text: I18n.tr("Энциклопедия мира"); font-size: root.compact ? 25px : 35px; }
+            SearchField {
+                text <=> root.query;
+                placeholder-text: I18n.tr("Поиск по именам, тегам и сведениям");
+                edited => { root.index-page = 0; root.update(); root.reset-scroll(); }
+            }
+        }
+    }
+    if root.directory && root.compact : ComboBox {
+        model: [I18n.tr("Все статьи"), I18n.tr("Персонажи"), I18n.tr("Предметы"), I18n.tr("Способности"),
+            I18n.tr("Организации"), I18n.tr("Страны"), I18n.tr("География"), I18n.tr("События"), I18n.tr("Мироустройство")];
+        current-index: root.category;
+        accessible-label: I18n.tr("Раздел энциклопедии");
+        selected => { root.choose-category(self.current-index); }
+    }
+    if root.directory : HorizontalLayout {
+        spacing: 6px;
+        Caption {
+            text: (root.categories.length > root.category ? root.categories[root.category].label : "") + " · " + root.index-count;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.index-pages > 1 : ActionButton {
+            text: "‹"; compact: true; enabled: root.index-page > 0; accessible-label: I18n.tr("Предыдущая страница");
+            clicked => { root.index-page -= 1; root.update(); root.reset-scroll(); }
+        }
+        if root.index-pages > 1 : Caption { text: (root.index-page + 1) + " / " + root.index-pages; vertical-alignment: center; }
+        if root.index-pages > 1 : ActionButton {
+            text: "›"; compact: true; enabled: root.index-page + 1 < root.index-pages; accessible-label: I18n.tr("Следующая страница");
+            clicked => { root.index-page += 1; root.update(); root.reset-scroll(); }
+        }
+    }
+    if !root.directory && root.excerpt == "" && !root.compact : HorizontalLayout {
+        spacing: 5px;
+        for label[i] in [I18n.tr("Обзор"),I18n.tr("Способности"),I18n.tr("Связи"),I18n.tr("История"),I18n.tr("Источники")] : ActionButton {
+            text: label; selected: root.tab-slot == i; compact: true;
+            clicked => { root.choose-tab(i); }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        ComboBox {
+            model: [I18n.tr("Инструменты статьи"),I18n.tr("Проверка"),I18n.tr("Сравнить"),I18n.tr("Путь"),I18n.tr("Черновик"),I18n.tr("Сведения Каталога")];
+            horizontal-stretch: 0; max-width: 230px;
+            current-index: max(0, root.tab-slot - 4);
+            accessible-label: I18n.tr("Инструменты статьи");
+            selected => { root.choose-tab(self.current-index == 0 ? 0 : self.current-index + 4); }
+        }
+    }
+    if !root.directory && root.excerpt == "" && root.compact : ComboBox {
+        model: root.tabs; current-index: root.tab-slot; accessible-label: I18n.tr("Вкладка статьи");
+        selected => { root.choose-tab(self.current-index); }
+    }
+    if !root.directory && root.excerpt == "" && root.title != "" && !root.busy && (root.compact || !(root.reading-layout && root.sections.length > 1)) : HorizontalLayout {
+        spacing: 6px;
+        ActionButton { text: I18n.tr("Собрать статью"); compact: true; vertical-stretch: 0;
+            clicked => { root.synthesize(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if !root.directory && root.excerpt == "" && (root.busy || root.status != "") : Caption {
+        text: root.status; wrap: word-wrap; color: Style.tag-ink;
+    }
+    if root.reading-layout && root.sections.length > 1 : HorizontalLayout {
+        spacing: 5px; vertical-stretch: 0;
+        if root.can-read-all : ActionButton {
+            text: I18n.tr("Вся статья"); compact: true; selected: root.showing-all;
+            horizontal-stretch: 0; vertical-stretch: 0;
+            clicked => { root.show-read-all(); }
+        }
+        if !root.compact && !root.showing-all : ActionButton { text: "‹"; compact: true; min-width: 34px; max-width: 34px; horizontal-stretch: 0; vertical-stretch: 0;
+            enabled: root.active-section > 0; accessible-label: I18n.tr("Предыдущий раздел");
+            clicked => { root.choose-section(root.active-section - 1); } }
+        if !root.compact && !root.showing-all : ActionButton { text: "›"; compact: true; min-width: 34px; max-width: 34px; horizontal-stretch: 0; vertical-stretch: 0;
+            enabled: root.active-section < root.sections.length - 1; accessible-label: I18n.tr("Следующий раздел");
+            clicked => { root.choose-section(root.active-section + 1); } }
+        ComboBox {
+            model: root.section-names; current-index: root.active-section;
+            horizontal-stretch: 1; accessible-label: I18n.tr("Оглавление");
+            selected => { root.choose-section(self.current-index); }
+        }
+        if !root.showing-all && !root.compact : Caption { text: (root.active-section + 1) + " / " + root.sections.length; vertical-alignment: center; horizontal-stretch: 0; }
+        if !root.directory && root.excerpt == "" && root.title != "" && !root.busy && !root.compact : ActionButton {
+            text: I18n.tr("Собрать статью"); compact: true; horizontal-stretch: 0; vertical-stretch: 0;
+            clicked => { root.synthesize(); }
+        }
+    }
+    if !root.directory && root.excerpt == "" && root.tab == 2 : HorizontalLayout {
+        spacing: 6px;
+        LineEdit { text <=> root.compare-year; placeholder-text: I18n.tr("Исходный год"); accepted => { root.update(); } }
+        ActionButton { text: I18n.tr("Сравнить"); clicked => { root.update(); } }
+        Rectangle { horizontal-stretch: 1; }
+    }
+    if !root.directory && root.excerpt == "" && root.tab == 3 : HorizontalLayout {
+        spacing: 5px;
+        ComboBox { model: root.targets; current-index <=> root.target; horizontal-stretch: 1; min-width: 0px;
+            selected => { root.update(); } }
+        CheckBox { text: I18n.tr("По стрелкам"); checked <=> root.directed; toggled => { root.update(); } }
+    }
+    HorizontalLayout {
+        vertical-stretch: 1; spacing: 14px;
+        if root.directory && !root.compact : VerticalLayout {
+            width: 184px; spacing: 5px;
+            Caption { text: I18n.tr("Разделы"); }
+            for group[i] in root.categories : ActionButton {
+                text: group.label + "  " + group.count;
+                selected: root.category == i; compact: true; max-width: 10000px; min-width: 0px;
+                clicked => { root.choose-category(i); }
+            }
+            Rectangle { vertical-stretch: 1; }
+        }
+        Surface {
+            horizontal-stretch: 1;
+            background: root.directory ? Style.background : Style.paper;
+            border-width: root.directory ? 0px : 1px;
+            list := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
+                content-height: body.height;
+                body := VerticalLayout {
+                    width: list.visible-width; height: self.preferred-height;
+                    padding: root.directory ? 1px : root.compact ? 14px : 24px;
+                    spacing: root.directory ? 7px : 12px;
+                    if root.directory : VerticalLayout {
+                        spacing: 7px;
+                        for item in root.items : WikiResult {
+                            item: item;
+                            select => { root.jump(item.id); root.reset-scroll(); }
+                        }
+                        if root.index-count == 0 : Caption {
+                            text: I18n.tr("Статьи не найдены. Проверьте поиск, категорию и срез."); wrap: word-wrap;
+                        }
+                    }
+                    if !root.directory : Caption { text: root.kind; color: Style.tag-ink; wrap: word-wrap; }
+                    if !root.directory : WikiHeading { text: root.title; font-size: root.compact ? 28px : 38px; }
+                    if !root.directory : Rectangle { height: 1px; background: Style.border; }
+                    if !root.directory && root.excerpt != "" : VerticalLayout {
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            ActionButton { text: I18n.tr("Вернуться к статье"); clicked => { root.excerpt = ""; root.reset-scroll(); } }
+                            if root.proof-page.width > 0 : ActionButton {
+                                text: root.show-proof-page ? I18n.tr("Показать кадр") : I18n.tr("Показать страницу");
+                                clicked => { root.show-proof-page = !root.show-proof-page; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.picture.width > 0 : Image {
+                            source: root.show-proof-page ? root.proof-page : root.picture;
+                            height: min(520px, self.width * 1.15); image-fit: contain;
+                        }
+                        WikiText { text: root.excerpt; }
+                    }
+                    if !root.directory && root.excerpt == "" : HorizontalLayout {
+                        spacing: 20px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; min-width: 0px; max-width: 10000px; spacing: 16px; alignment: start;
+                            if root.tab == 0 && root.lead != "" : WikiText {
+                                text: root.lead; font-size: (Style.text-size + 3) * 1px;
+                            }
+                            if root.tab == 0 && root.compact && (root.meta.length > 0 || root.cover.width > 0) : WikiInfo {
+                                meta: root.meta;
+                                cover: root.cover;
+                            }
+                            if root.notice != "" : Caption { text: root.notice; wrap: word-wrap; }
+                            for section[si] in (root.reading-layout && root.sections.length > 0 && !root.showing-all ? [root.sections[root.active-section]] : root.sections) : VerticalLayout {
+                                spacing: 8px; vertical-stretch: 0;
+                                if section.heading != "" && !(root.showing-all && root.tab == 0 && root.title != "" && si == 0 && section.heading == I18n.tr("Обзор")) : WikiHeading {
+                                    text: section.heading;
+                                }
+                                for row in section.entries : VerticalLayout {
+                                    spacing: 4px; vertical-stretch: 0;
+                                    if row.title != "" : Caption { text: row.title; color: Style.tag-ink; wrap: word-wrap; }
+                                    if row.text != "" && row.link == "" : WikiText {
+                                        text: row.text;
+                                        font-size: (root.showing-all && root.tab == 0 && root.title != "" && si == 0 && section.heading == I18n.tr("Обзор") && row.title == "" && row.quote == "") ? (Style.text-size + 3) * 1px : (Style.text-size + 1) * 1px;
+                                    }
+                                    if row.quote != "" : Caption { text: row.quote; wrap: word-wrap; }
+                                    if row.link != "" : ActionButton {
+                                        text: row.text; wrap-label: true;
+                                        clicked => { root.jump(row.link); root.reset-scroll(); }
+                                    }
+                                    if row.proofs.length > 0 : ProofList {
+                                        proofs: row.proofs;
+                                        open(id, p) => { root.proof(id,p); root.reset-scroll(); }
+                                    }
+                                    if row.source != "" : ActionButton {
+                                        text: row.source; wrap-label: true; compact: true;
+                                        horizontal-stretch: 0; cross-axis-self-alignment: start;
+                                        clicked => { root.proof(row.id,row.paragraph); root.reset-scroll(); }
+                                    }
+                                    if row.issue != "" : HorizontalLayout {
+                                        note := LineEdit { placeholder-text: I18n.tr("Объяснение автора"); }
+                                        ActionButton { text: I18n.tr("Сохранить"); clicked => { root.resolve(row.issue,note.text); } }
+                                    }
+                                }
+                            }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                        if root.tab == 0 && !root.compact && (root.meta.length > 0 || root.cover.width > 0) : VerticalLayout {
+                            width: min(260px, body.width * 0.30);
+                            WikiInfo { meta: root.meta; cover: root.cover; }
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

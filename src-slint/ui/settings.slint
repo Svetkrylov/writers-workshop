@@ -119,6 +119,8 @@ export component SettingsView inherits FocusScope {
     in-out property <int> map-zoom-max;
     private property <int> removal-index: -1;
     private property <string> removal-name;
+    private property <bool> mcp-single: true;
+    private property <bool> mcp-write: false;
     callback remove-project(int);
     callback save-map-zoom();
     project-removal := RemovalDialog {
@@ -233,6 +235,8 @@ export component SettingsView inherits FocusScope {
     callback save-appearance();
     callback browse-folder(bool);
     callback save-storage(bool);
+    callback export-mcp(bool, bool);
+    callback refresh-mcp();
     callback test-connection(bool, bool);
     callback save-connection(bool);
     callback forget-connection-secret(bool);
@@ -267,6 +271,9 @@ export component SettingsView inherits FocusScope {
             PhoneSettingsGroup { heading: I18n.tr("Хранилище"); links: [
                 { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") },
                 { page: 4, label: I18n.tr("Синхронизация") },
+            ]; select(page) => { root.tab = page; } }
+            if !Style.mobile-build : PhoneSettingsGroup { heading: I18n.tr("MCP"); links: [
+                { page: 21, label: I18n.tr("MCP") },
             ]; select(page) => { root.tab = page; } }
             PhoneSettingsGroup { heading: I18n.tr("Рукописи"); links: [
                 { page: 8, label: I18n.tr("Редактор") }, { page: 11, label: I18n.tr("Промпты правки") },
@@ -303,8 +310,9 @@ export component SettingsView inherits FocusScope {
                     { page: 15, label: I18n.tr("Язык") }, { page: 17, label: I18n.tr("Горячие клавиши") },
                     { page: 20, label: "Android" },
                 ]; }
-                SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10; active <=> root.tab; links: [
+                SettingsGroup { heading: I18n.tr("Хранилище"); current: root.tab == 3 || root.tab == 4 || root.tab == 10 || root.tab == 21; active <=> root.tab; links: [
                     { page: 3, label: I18n.tr("База данных") }, { page: 10, label: I18n.tr("Экспорт") }, { page: 4, label: I18n.tr("Синхронизация") },
+                    { page: 21, label: I18n.tr("MCP") },
                 ]; }
                 if !Style.mobile-build : SettingsGroup { heading: I18n.tr("Карты"); current: root.tab == 9 || root.tab == 12 || root.tab == 16; active <=> root.tab; links: [
                     { page: 16, label: I18n.tr("Просмотр карт") }, { page: 9, label: I18n.tr("Генератор карт") }, { page: 12, label: I18n.tr("Движок карт") },
@@ -570,6 +578,46 @@ export component SettingsView inherits FocusScope {
             Rectangle { horizontal-stretch: 1; }
         }
         Rectangle { vertical-stretch: 1; }
+    }
+
+    if root.tab == 21 && !Style.mobile-build : VerticalLayout {
+        spacing: 9px;
+        SectionTitle { text: I18n.tr("Подключение по MCP"); }
+        Caption { text: I18n.tr("Внешний ИИ-клиент запускает локальный процесс и видит данные выбранного проекта."); wrap: word-wrap; }
+        CheckBox {
+            text: I18n.tr("Только текущий проект");
+            checked <=> root.mcp-single;
+        }
+        if root.mcp-single && root.active-project < 0 : Caption {
+            text: I18n.tr("Выберите проект или снимите флажок, чтобы открыть клиенту все проекты.");
+            wrap: word-wrap;
+        }
+        CheckBox {
+            text: I18n.tr("Разрешить создание и редактирование");
+            checked <=> root.mcp-write;
+        }
+        Caption {
+            text: I18n.tr("Эта конфигурация не разрешает удаление. Чтобы создать проект, разрешите редактирование и снимите ограничение на текущий проект.");
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            ActionButton {
+                text: I18n.tr("Сохранить настройки MCP…");
+                primary: true;
+                enabled: !(root.mcp-single && root.active-project < 0);
+                clicked => { root.export-mcp(root.mcp-single, root.mcp-write); }
+            }
+            ActionButton {
+                text: I18n.tr("Обновить проекты");
+                enabled: root.project-actions-enabled;
+                clicked => { root.refresh-mcp(); }
+            }
+        }
+        Caption {
+            text: I18n.tr("Импортируйте секцию mcpServers в конфигурацию клиента. После внешних правок нажмите «Обновить проекты».");
+            wrap: word-wrap;
+        }
     }
 
     if root.tab == 3 : VerticalLayout {

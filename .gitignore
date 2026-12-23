@@ -23,6 +23,7 @@
 !/crates/archive-core/examples/*.rs
 
 !/src-slint/
+!/src-slint/MCP.md
 !/src-slint/Cargo.toml
 !/src-slint/Cargo.lock
 !/src-slint/build.rs

@@ -767,6 +767,7 @@ fn apply(
                 &start,
                 &end,
                 &ReviewedRelation {
+                    period: None,
                     from: edge.from.clone(),
                     to: edge.to.clone(),
                     label: label.into(),
@@ -797,6 +798,7 @@ fn apply(
             continue;
         }
         draft.packet.relations.push(ReviewedRelation {
+            period: None,
             from: edge.from,
             to: edge.to,
             label: label.into(),
@@ -1059,6 +1061,7 @@ mod tests {
             record("card-6", Kind::Event, 3, "Перрин вернул компас Мире"),
         ];
         draft.packet.relations.push(ReviewedRelation {
+            period: None,
             from: "card-1".into(),
             to: "card-3".into(),
             label: "Владеет".into(),
@@ -1218,6 +1221,7 @@ mod tests {
     fn does_not_turn_event_participation_into_a_last_state() {
         let (body, mut draft) = fixture();
         draft.packet.relations.push(ReviewedRelation {
+            period: None,
             from: "card-1".into(),
             to: "card-5".into(),
             label: "Участвует в".into(),

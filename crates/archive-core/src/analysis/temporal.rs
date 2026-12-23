@@ -404,13 +404,14 @@ pub(super) fn spelled_number(text: &str) -> Option<i64> {
     if combined == 0 {
         return None;
     }
-    let compound_year = match values.as_slice() {
-        [first, second] => (10..=99).contains(first) && (0..=99).contains(second),
-        [first, second, third] => {
-            (10..=99).contains(first) && (0..=99).contains(second) && second + third < 100
-        }
-        _ => false,
-    };
+    let compound_year = !folded.chars().any(|c| matches!(c, 'а'..='я' | 'ё'))
+        && match values.as_slice() {
+            [first, second] => (10..=99).contains(first) && (0..=99).contains(second),
+            [first, second, third] => {
+                (10..=99).contains(first) && (0..=99).contains(second) && second + third < 100
+            }
+            _ => false,
+        };
     let year = match values.as_slice() {
         [first, second] if compound_year => first * 100 + second,
         [first, second, third] if compound_year => first * 100 + second + third,
@@ -418,6 +419,105 @@ pub(super) fn spelled_number(text: &str) -> Option<i64> {
     };
     let marker = has_any_word(&folded, YEAR_WORDS) || is_bce(&folded);
     (marker || year >= 1000 || compound_year).then_some(if is_bce(&folded) { -year } else { year })
+}
+
+/// Read a year from the continuous number phrase next to a calendar marker.
+/// The generic date parser can also recognise bare numbers in a time label.
+/// Evidence in prose needs a marker so an age, quantity, or duration cannot
+/// become a calendar year.
+pub(super) fn spelled_year_in_quote(quote: &str) -> Option<i32> {
+    let mut years = quote
+        .split(['.', ',', ';', '!', '?', '…'])
+        .flat_map(spelled_years);
+    let year = years.next()?;
+    years.all(|other| other == year).then_some(year)
+}
+
+fn spelled_years(quote: &str) -> Vec<i32> {
+    let folded = catalog_key(quote);
+    let words = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let mut result = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        if !matches!(*word, "год" | "года" | "году" | "годом" | "year") {
+            continue;
+        }
+        let mut start = index;
+        while start > 0
+            && (number_word(words[start - 1]).is_some()
+                || matches!(
+                    words[start - 1],
+                    "hundred" | "thousand" | "тысяча" | "тысячи" | "тысяч"
+                )
+                || words[start - 1] == "and" && start < index)
+        {
+            start -= 1;
+        }
+        if start == index
+            || matches!(words[start], "and")
+            || start.checked_sub(1).is_some_and(|p| {
+                matches!(
+                    words[p],
+                    "через"
+                        | "спустя"
+                        | "за"
+                        | "целый"
+                        | "еще"
+                        | "another"
+                        | "for"
+                        | "примерно"
+                        | "около"
+                        | "приблизительно"
+                        | "about"
+                        | "around"
+                )
+            })
+            || words.get(index + 1).is_some_and(|word| {
+                matches!(
+                    *word,
+                    "спустя"
+                        | "назад"
+                        | "службы"
+                        | "жизни"
+                        | "обучения"
+                        | "работы"
+                        | "плена"
+                        | "подряд"
+                        | "срока"
+                )
+            })
+        {
+            continue;
+        }
+        // In Russian calendar references the final numeral is ordinal. A
+        // cardinal followed by «год» can describe a duration.
+        let last = words[index - 1];
+        if last.chars().any(|c| matches!(c, 'а'..='я' | 'ё'))
+            && !["ый", "ий", "ой", "ого", "его", "ем", "ом"]
+                .iter()
+                .any(|suffix| last.ends_with(suffix))
+        {
+            continue;
+        }
+        let end = if words.get(index + 1..index + 4) == Some(&["до", "нашей", "эры"]) {
+            index + 4
+        } else if words
+            .get(index + 1)
+            .is_some_and(|word| matches!(*word, "bce" | "bc"))
+        {
+            index + 2
+        } else {
+            index + 1
+        };
+        let phrase = words[start..end].join(" ");
+        let Some(year) = spelled_number(&phrase).and_then(|year| i32::try_from(year).ok()) else {
+            continue;
+        };
+        result.push(year);
+    }
+    result
 }
 
 fn number_word(token: &str) -> Option<i64> {
@@ -815,6 +915,31 @@ mod tests {
 
     #[test]
     fn reads_spelled_out_years_without_treating_durations_as_dates() {
+        assert_eq!(
+            spelled_year_in_quote(
+                "На дворе был тысяча девятьсот девяносто девятый год, и мне было шесть лет."
+            ),
+            Some(1999)
+        );
+        assert_eq!(
+            spelled_year_in_quote("В триста двенадцатом году"),
+            Some(312)
+        );
+        assert_eq!(spelled_year_in_quote("В девяносто девятом году"), Some(99));
+        assert_eq!(
+            spelled_year_in_quote("В семьдесят первом году до нашей эры"),
+            Some(-71)
+        );
+        assert_eq!(spelled_year_in_quote("через год"), None);
+        assert_eq!(
+            spelled_year_in_quote("полный двести первый год службы"),
+            None
+        );
+        assert_eq!(spelled_year_in_quote("Он простоял двадцать один год"), None);
+        assert_eq!(
+            spelled_year_in_quote("В триста первом году, потом в триста пятом году"),
+            None
+        );
         assert_eq!(
             years("тысяча девятьсот девяносто девятый год"),
             Some((1999, None, false))

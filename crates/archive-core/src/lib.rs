@@ -2,6 +2,7 @@ pub mod analysis;
 pub mod analysis_history;
 pub mod ebooks;
 pub mod fonts;
+pub mod library;
 pub mod maps;
 pub mod model;
 pub mod storage;

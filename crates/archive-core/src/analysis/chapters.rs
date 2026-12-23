@@ -39,6 +39,23 @@ pub fn find(body: &str) -> Vec<Chapter> {
         headings.drain(..contents);
     }
 
+    // Some EPUBs repeat the opening heading around the title page.
+    if let [first, second, ..] = headings.as_slice() {
+        if first.0 <= 20
+            && first.1 == second.1
+            && second.0 - first.0 <= 2
+            && body
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .skip(first.0 as usize)
+                .take((second.0 - first.0 - 1) as usize)
+                .all(|s| s.chars().count() <= 80 && !s.ends_with(['.', '!', '?']))
+        {
+            headings.remove(1);
+        }
+    }
+
     headings
         .iter()
         .enumerate()
@@ -171,6 +188,13 @@ fn ordinal(label: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_opening_heading_around_book_title_keeps_one_chapter() {
+        let chapters = find("Глава 1\nНазвание\nГлава 1\nСцена.\nГлава 2\nПродолжение.");
+        assert_eq!(select(&chapters, "1").unwrap(), vec![1..=4]);
+        assert_eq!(find("Глава 1\nСцена.\nГлава 1\nВторая сцена.").len(), 2);
+    }
 
     #[test]
     fn skips_epub_contents_and_preserves_original_paragraph_numbers() {

@@ -4,6 +4,7 @@ import { ComboBox, SearchField } from "controls.slint";
 import { I18n } from "i18n.slint";
 import { Slider } from "std-widgets.slint";
 import { ActionButton, Caption, PanelDivider, SectionTitle, Style, Surface } from "style.slint";
+import { WorldAnalysisForm } from "world_analysis.slint";
 
 export struct LocalConfig {
     server: string, model: string, gpu: bool, context-tokens: int, cache-index: int, reserve-index: int,
@@ -192,6 +193,18 @@ export component LocalModelSettings inherits VerticalLayout {
 }
 
 export component AnalysisView inherits VerticalLayout {
+    in-out property <bool> world-mode;
+    in-out property <bool> comic-input;
+    in-out property <bool> advanced;
+    in-out property <int> world-engine;
+    in-out property <string> world-limit;
+    in-out property <bool> manga;
+    in-out property <bool> manual;
+    in-out property <string> projector;
+    in-out property <string> ocr-language;
+    callback library();
+    callback comics();
+    callback choose-projector();
     in property <[string]> sources;
     in-out property <int> source-index;
     in property <[string]> chapter-starts;
@@ -219,6 +232,7 @@ export component AnalysisView inherits VerticalLayout {
     in-out property <int> left-share;
     in-out property <int> right-share;
     private property <int> detail-tab;
+    private property <bool> narrow: Style.phone-layout || root.width < 600px;
     callback choose-draft(int);
     callback save-layout();
     in property <[AnalysisItem]> items;
@@ -243,14 +257,23 @@ export component AnalysisView inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         SectionTitle {
-            text: root.history ? I18n.tr("Проверка черновика") : root.via-api ? I18n.tr("Анализ через API") : I18n.tr("Локальный анализ");
+            text: root.history ? I18n.tr("Проверка черновика") : I18n.tr("Анализ");
             vertical-alignment: center;
         }
         Rectangle { horizontal-stretch: 1; }
-        if !root.history : ActionButton {
+        ActionButton {
+            icon-image: @image-url("icons/source.svg");
+            text: root.narrow ? "" : I18n.tr("Открыть статьи");
+            accessible-label: I18n.tr("Открыть статьи");
+            width: root.narrow ? Style.button-size * 1px : self.preferred-width;
+            compact: !root.narrow;
+            clicked => { root.library(); }
+        }
+        ActionButton {
             icon-image: @image-url("icons/settings.svg");
-            text: I18n.tr("Настройки");
-            enabled: !root.busy;
+            accessible-label: I18n.tr("Настройки");
+            width: Style.button-size * 1px;
+            enabled: !root.busy && !root.history;
             clicked => { root.configure(); }
         }
         ActionButton {
@@ -262,17 +285,70 @@ export component AnalysisView inherits VerticalLayout {
     }
     HorizontalLayout {
         spacing: 6px;
-        ActionButton { text: I18n.tr("Новый анализ"); selected: !root.history; clicked => { root.history = false; } }
-        ActionButton { text: I18n.tr("Черновики анализа"); selected: root.history; clicked => { root.history = true; } }
+        ActionButton {
+            text: root.narrow ? I18n.tr("Анализ") : I18n.tr("Обычный анализ");
+            compact: true;
+            min-width: 0px;
+            selected: !root.history && !root.world-mode;
+            enabled: !root.busy || !root.world-mode;
+            clicked => { root.world-mode = false; root.history = false }
+        }
+        ActionButton {
+            text: I18n.tr("Энциклопедия");
+            compact: true;
+            min-width: 0px;
+            selected: !root.history && root.world-mode;
+            enabled: !root.busy || root.world-mode;
+            clicked => { root.world-mode = true; root.history = false }
+        }
+        ActionButton {
+            text: I18n.tr("Черновики");
+            compact: true;
+            min-width: 0px;
+            selected: root.history;
+            clicked => { root.history = true; }
+        }
         Rectangle { horizontal-stretch: 1; }
     }
-    if !root.history : Caption {
+    if !root.history && !root.world-mode : Caption {
         text: (root.via-api ? (root.api-model == "" ? I18n.tr("Внешний API") : root.api-model)
             : (root.model-name == "" ? I18n.tr("Локальная модель") : root.model-name))
             + " · " + I18n.tr(root.preset == 0 ? "Быстрый" : root.preset == 2 ? "Подробный" : "Сбалансированный")
             + " · " + (root.fragment == "" ? I18n.tr("Авто") : root.fragment + " " + I18n.tr("КиБ"));
     }
-    if !root.history : VerticalLayout {
+    if !root.history && root.world-mode : WorldAnalysisForm {
+        vertical-stretch: 1;
+        comic-input <=> root.comic-input;
+        advanced <=> root.advanced;
+        manga <=> root.manga;
+        manual <=> root.manual;
+        world-limit <=> root.world-limit;
+        projector <=> root.projector;
+        ocr-language <=> root.ocr-language;
+        chapter-list <=> root.chapter-list;
+        title <=> root.title;
+        text <=> root.text;
+        world-engine <=> root.world-engine;
+        source-index <=> root.source-index;
+        chapter-from <=> root.chapter-from;
+        chapter-to <=> root.chapter-to;
+        sources: root.sources;
+        chapter-starts: root.chapter-starts;
+        chapter-ends: root.chapter-ends;
+        busy: root.busy;
+        running: root.running;
+        paused: root.paused;
+        model-name: root.model-name;
+        api-model: root.api-model;
+        status: root.status;
+        comics => { root.comics(); }
+        choose-projector => { root.choose-projector(); }
+        start => { root.start(); }
+        source-changed => { root.source-changed(); }
+        pause-job(paused) => { root.pause-job(paused); }
+        cancel-job => { root.cancel-job(); }
+    }
+    if !root.history && !root.world-mode : VerticalLayout {
         vertical-stretch: root.source-index <= 0 ? 1 : 0;
         spacing: 8px;
         fields-scroll := ScrollView {
@@ -508,8 +584,8 @@ export component AnalysisView inherits VerticalLayout {
         ActionButton { text: I18n.tr("Удалить черновик…"); clicked => { root.discard(); } }
         Rectangle { horizontal-stretch: 1; }
     }
-    Caption { text: I18n.tr(root.status); visible: root.status != ""; }
-    if (root.history && !root.has-draft) || (!root.history && root.source-index > 0) : Rectangle {
+    if root.history || !root.world-mode : Caption { text: I18n.tr(root.status); visible: root.status != ""; }
+    if !(!root.history && root.world-mode) && ((root.history && !root.has-draft) || (!root.history && root.source-index > 0)) : Rectangle {
         vertical-stretch: 1;
     }
 }

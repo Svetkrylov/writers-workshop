@@ -18,8 +18,9 @@ const SELECT_RECORDS: &str = "SELECT id,kind,title,summary,aliases,tags,properti
   FROM (SELECT data,source_id FROM record_facts WHERE record_id=records.id ORDER BY id))
  FROM records";
 const SELECT_RELATIONS: &str = "SELECT id,source_id,target_id,label,directed,start_event_id,end_event_id,end_unknown,evidence_source_id,evidence_paragraph FROM relations";
-pub(crate) const SCHEMA_VERSION: u32 = 10;
+pub(crate) const SCHEMA_VERSION: u32 = 12;
 pub const MAX_RECORD_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_WIKI_ARTICLE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct CardImage {
     pub image: Vec<u8>,
@@ -213,6 +214,77 @@ impl Archive {
 
     pub fn save_record(&self, project_id: &str, record: Record) -> Result<Record> {
         self.save_record_with_attachment(project_id, record, None, RecordImageEdit::default())
+    }
+
+    pub fn wiki_article(
+        &self,
+        project_id: &str,
+        record_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let db = self.connection(project_id)?;
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT data FROM wiki_articles WHERE record_id=?1",
+                [record_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_wiki_article<F>(
+        &self,
+        project_id: &str,
+        record_id: &str,
+        update: F,
+    ) -> Result<serde_json::Value>
+    where
+        F: FnOnce(Option<serde_json::Value>) -> Result<serde_json::Value>,
+    {
+        let mut db = self.connection(project_id)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let raw: Option<String> = tx
+            .query_row(
+                "SELECT data FROM wiki_articles WHERE record_id=?1",
+                [record_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = match raw {
+            Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw)?),
+            None => None,
+        };
+        let article = update(current)?;
+        let object = article
+            .as_object()
+            .ok_or_else(|| invalid("Статья энциклопедии должна быть JSON-объектом."))?;
+        let proposal = object
+            .get("proposal")
+            .and_then(|value| value.as_object())
+            .ok_or_else(|| invalid("Статья энциклопедии должна содержать proposal."))?;
+        let target = proposal
+            .get("record_id")
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| invalid("В proposal отсутствует record_id."))?;
+        if target != record_id {
+            return Err(invalid(
+                "record_id статьи не совпадает с целевой записью.",
+            ));
+        }
+        let raw = serde_json::to_string(&article)?;
+        if raw.len() > MAX_WIKI_ARTICLE_BYTES {
+            return Err(invalid("Статья энциклопедии превышает допустимый размер."));
+        }
+        tx.execute(
+            "INSERT INTO wiki_articles (record_id, data) VALUES (?1, ?2)
+             ON CONFLICT(record_id) DO UPDATE SET data=excluded.data",
+            params![record_id, raw],
+        )?;
+        tx.commit()?;
+        Ok(article)
     }
 
     pub fn save_record_from_fragment(
@@ -745,7 +817,14 @@ impl Archive {
                     continue;
                 }
             }
-            write_relation(&tx, relation)?;
+            let relation = write_relation(&tx, relation)?;
+            if let Some(mut time) = entry.period {
+                time.observation = time.observation.and_then(|key| ids.get(&key).cloned());
+                tx.execute(
+                    "INSERT INTO world_periods (relation_id, data) VALUES (?1,?2)",
+                    params![relation.id, serde_json::to_string(&time)?],
+                )?;
+            }
             relation_count += 1;
         }
         if draft.is_none()
@@ -855,6 +934,12 @@ pub(crate) fn open_at_version(path: &Path, create: bool, target: u32) -> Result<
         }
         if version < 10 && target >= 10 {
             tx.execute_batch(include_str!("../migrations/010_analysis_drafts.sql"))?;
+        }
+        if version < 11 && target >= 11 {
+            tx.execute_batch(include_str!("../migrations/011_encyclopedia.sql"))?;
+        }
+        if version < 12 && target >= 12 {
+            tx.execute_batch(include_str!("../migrations/012_wiki_articles.sql"))?;
         }
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(invalid("В базе проекта есть повреждённые ссылки."));
@@ -1330,7 +1415,11 @@ fn journal<T: Serialize>(
     Ok(())
 }
 
-fn write_source(tx: &Transaction<'_>, title: String, body: String) -> Result<SourceInfo> {
+pub(crate) fn write_source(
+    tx: &Transaction<'_>,
+    title: String,
+    body: String,
+) -> Result<SourceInfo> {
     let title = required(title, 180, "Введите название источника.")?;
     let body = body
         .replace("\r\n", "\n")
@@ -1513,7 +1602,7 @@ mod tests {
         let card = archive.world(&project.id)?.records.remove(0);
         {
             let db = archive.connection(&project.id)?;
-            db.execute_batch("DROP TABLE record_gallery; DROP TABLE analysis_drafts;")?;
+            db.execute_batch("DROP TABLE wiki_articles; DROP TABLE world_reviews; DROP TABLE comic_pages; DROP TABLE world_periods; DROP TABLE record_gallery; DROP TABLE analysis_drafts;")?;
             db.execute_batch(include_str!("../migrations/008_record_images.sql"))?;
             db.execute(
                 "INSERT INTO record_images(record_id,image,thumbnail) VALUES(?1,?2,?3)",
@@ -1598,6 +1687,7 @@ mod tests {
                 reference("b", &world.records[1]),
             ],
             relations: vec![ReviewedRelation {
+                period: None,
                 from: from.into(),
                 to: to.into(),
                 label: label.into(),
@@ -1664,6 +1754,8 @@ mod tests {
             key: key.into(),
             record_key: "existing".into(),
             claim: Claim {
+                questions: vec![],
+                period: None,
                 field: "Место".into(),
                 value: value.into(),
                 time: Some(time.into()),

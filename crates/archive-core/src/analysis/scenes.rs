@@ -23,6 +23,7 @@ enum SplitStrategy<'a> {
     Greedy,
     Inferred(&'a BTreeSet<u32>),
     Balanced,
+    Comic,
 }
 
 pub(super) fn split<'a>(
@@ -47,6 +48,14 @@ pub(super) fn split_balanced<'a>(
     scope: &[RangeInclusive<u32>],
 ) -> Vec<ScenePart<'a>> {
     split_with(body, budget, scope, SplitStrategy::Balanced)
+}
+
+pub(super) fn split_comic<'a>(
+    body: &'a str,
+    budget: usize,
+    scope: &[RangeInclusive<u32>],
+) -> Vec<ScenePart<'a>> {
+    split_with(body, budget, scope, SplitStrategy::Comic)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,12 +90,13 @@ fn split_with<'a>(
     let mut ranges: Vec<_> = scope.iter().filter(|range| !range.is_empty()).collect();
     ranges.sort_unstable_by_key(|range| *range.start());
     let mut range_index = 0;
-    for (index, line) in body
+    let mut lines = body
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .enumerate()
-    {
+        .peekable();
+    while let Some((index, line)) = lines.next() {
         let paragraph = index as u32 + 1;
         if !scope.is_empty() {
             while ranges
@@ -101,6 +111,15 @@ fn split_with<'a>(
             if paragraph < *range.start() {
                 continue;
             }
+        }
+        if matches!(strategy, SplitStrategy::Comic)
+            && line.strip_prefix("Глава ").is_some_and(|n| n.parse::<u32>().is_ok())
+            && lines.peek().is_some_and(|(_, next)| crate::library::is_comic_frame(next))
+        {
+            // The archive assigns a chapter-shaped heading to every page for chronology.
+            // It is not a story boundary and the frame already carries the page number.
+            previous_paragraph = Some(paragraph);
+            continue;
         }
         let marker = starts_scene(line);
         let boundary = previous_paragraph.is_some_and(|previous| previous + 1 < paragraph)
@@ -155,7 +174,7 @@ fn split_with<'a>(
     }
 
     let groups: Vec<_> = groups.into_iter().zip(scenes).collect();
-    let groups = if matches!(strategy, SplitStrategy::Balanced) {
+    let groups = if matches!(strategy, SplitStrategy::Balanced | SplitStrategy::Comic) {
         balance_scene_parts(groups, budget)
     } else {
         groups
@@ -164,6 +183,7 @@ fn split_with<'a>(
     let mut remaining = groups.into_iter().peekable();
     let mut previous: Option<Passage<'_>> = None;
     let mut previous_scene = None;
+    let adjacency = if matches!(strategy, SplitStrategy::Comic) { 2 } else { 1 };
     while let Some((group, scene)) = remaining.next() {
         let last = group.last().copied();
         let next_part = remaining.peek();
@@ -171,7 +191,7 @@ fn split_with<'a>(
         if let Some(previous) = previous.filter(|previous| {
             group
                 .first()
-                .is_some_and(|first| previous.paragraph + 1 >= first.paragraph)
+                .is_some_and(|first| previous.paragraph + adjacency >= first.paragraph)
         }) {
             let start = previous
                 .text
@@ -185,7 +205,7 @@ fn split_with<'a>(
         passages.extend(group);
         if let Some(next) = next_part
             .and_then(|(group, _)| group.first())
-            .filter(|next| last.is_some_and(|last| last.paragraph + 1 >= next.paragraph))
+            .filter(|next| last.is_some_and(|last| last.paragraph + adjacency >= next.paragraph))
         {
             let end = next.text.floor_char_boundary(next.text.len().min(480));
             passages.push(Passage {

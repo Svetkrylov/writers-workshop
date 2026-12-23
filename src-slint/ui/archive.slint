@@ -1,5 +1,7 @@
 import { PhoneEmptyProject, PhoneHeader, PhoneMenu, PhoneNavigation } from "phone.slint";
 import { Item } from "item.slint";
+import { WorldView, WorldLine, WikiCategory, WikiItem, WikiMeta, WikiSection, WikiProof } from "world.slint";
+export { WorldLine, WikiCategory, WikiItem, WikiMeta, WikiSection, WikiProof }
 import { HorizontalTimeline, TimelineCard, TimelineMoment } from "timeline.slint";
 import { ScrollView } from "scroll.slint";
 import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
@@ -129,6 +131,7 @@ export component ArchiveWindow inherits Window {
     private property <bool> phone-can-go-back: root.phone-menu-open || root.form != 0
         || (root.page == 0 && root.catalog-detail-open)
         || (root.page == 3 && root.reader-source-key != "")
+        || (root.page == 8 && (!root.wiki-directory || root.world-excerpt != ""))
         || root.page == 4;
     function open-phone-page(page: int) {
         root.phone-menu-open = false;
@@ -140,6 +143,7 @@ export component ArchiveWindow inherits Window {
         if page == 6 { root.open-writing(); }
         else if page == 7 { root.open-maps(); }
         else if page == 5 { root.open-analysis(""); }
+        else if page == 8 { root.world-open(""); }
         else {
             if page == 0 { root.catalog-detail-open = false; }
             root.page = page;
@@ -151,6 +155,8 @@ export component ArchiveWindow inherits Window {
         else if root.form != 0 { root.form = 0; root.status = ""; }
         else if root.page == 0 && root.catalog-detail-open { root.catalog-detail-open = false; }
         else if root.page == 3 && root.reader-source-key != "" { root.close-reader(); }
+        else if root.page == 8 && root.world-excerpt != "" { root.world-excerpt = ""; }
+        else if root.page == 8 && !root.wiki-directory { root.world-open(""); }
         else if root.page == 4 {
             if root.settings-tab >= 0 { root.settings-tab = -1; }
             else { root.page = root.phone-return-page; }
@@ -175,8 +181,8 @@ export component ArchiveWindow inherits Window {
     }
     private property <length> workspace-width: max(0px, root.width - Style.safe-left - Style.safe-right - root.sidebar-width - 2 * root.horizontal-content-padding);
     private property <length> catalog-divider-width: max(8px, Style.spacing * 1px);
-    private property <length> catalog-max: max(210px, root.width - root.sidebar-width - 2 * root.content-padding
-        - root.catalog-divider-width - 290px);
+    private property <length> catalog-max: clamp(root.width - root.sidebar-width - 2 * root.content-padding
+        - root.catalog-divider-width - 290px, 210px, 840px);
     private property <length> catalog-width: Style.phone-layout ? root.workspace-width : clamp(root.catalog-preferred * 1px, 210px, root.catalog-max);
     in-out property <string> query;
     in property <bool> has-project;
@@ -538,6 +544,8 @@ export component ArchiveWindow inherits Window {
     callback browse-folder(bool);
     callback save-files();
     callback save-storage(bool);
+    callback export-mcp(bool, bool);
+    callback refresh-mcp();
     callback test-connection(bool, bool);
     callback save-connection(bool);
     callback forget-connection-secret(bool);
@@ -569,6 +577,73 @@ export component ArchiveWindow inherits Window {
     callback save-analysis-settings(AnalysisConfig, MaintenanceConfig) -> string;
     callback start-analysis();
     callback refresh-analysis-chapters();
+    in-out property <bool> world-mode;
+    in-out property <bool> world-comic-input;
+    in-out property <bool> world-advanced;
+    in-out property <bool> world-library;
+    in-out property <int> world-engine: Style.mobile-build ? 1 : 0;
+    in-out property <string> world-limit;
+    in-out property <string> world-projector;
+    in-out property <string> world-ocr-language;
+    in-out property <bool> world-manga;
+    in-out property <bool> world-manual;
+    in-out property <image> comic-frame;
+    private property <bool> comic-focus;
+    in-out property <bool> comic-review;
+    in-out property <image> comic-page;
+    in-out property <string> comic-status;
+    in-out property <string> comic-body;
+    in-out property <string> comic-rect;
+    callback edit-comic(int);
+    callback world-open(string);
+    in-out property <bool> wiki-directory: true;
+    in-out property <int> wiki-category;
+    in-out property <int> wiki-page;
+    in-out property <int> wiki-pages;
+    in-out property <int> wiki-count;
+    in-out property <string> wiki-project;
+    in-out property <string> wiki-group;
+    in-out property <string> wiki-kind;
+    in-out property <string> wiki-lead;
+    in-out property <image> wiki-cover;
+    in-out property <[WikiCategory]> wiki-categories;
+    in-out property <[WikiItem]> wiki-items;
+    in-out property <[WikiMeta]> wiki-meta;
+    in-out property <[WikiSection]> wiki-sections;
+    in-out property <bool> wiki-reading;
+    in-out property <bool> wiki-refresh-model;
+    in-out property <[string]> wiki-section-names;
+    in-out property <image> wiki-proof-page;
+    callback wiki-catalog();
+    callback wiki-synthesize();
+    in-out property <string> world-year;
+    in-out property <string> world-compare;
+    in-out property <int> world-chapter;
+    in-out property <bool> world-unknown: true;
+    in-out property <bool> world-directed;
+    in-out property <[string]> world-chapters;
+    in-out property <[string]> world-origins;
+    in-out property <int> world-origin;
+    in-out property <int> world-status-filter;
+    in-out property <[string]> world-names;
+    in-out property <[string]> world-targets;
+    in-out property <[WorldLine]> world-lines;
+    in-out property <string> world-title;
+    in-out property <string> world-query;
+    in-out property <string> world-notice;
+    in-out property <int> world-tab;
+    in-out property <int> world-current: -1;
+    in-out property <int> world-target: -1;
+    in-out property <image> world-picture;
+    in-out property <string> world-excerpt;
+    callback world-refresh();
+    callback world-pick(int);
+    callback world-time();
+    callback world-graph();
+    callback world-proof(string,int);
+    callback world-resolve(string,string);
+    callback world-comics();
+    callback world-choose-projector();
     callback pause-analysis(bool);
     callback discard-analysis();
     callback mark-analysis-item(int, bool, int);
@@ -715,6 +790,11 @@ export component ArchiveWindow inherits Window {
                             : index == 2 ? @image-url("icons/graph.svg") : @image-url("icons/source.svg");
                         selected: root.page == index && root.form == 0;
                         clicked => { root.form = 0; root.page = index; root.refresh-view(); }
+                    }
+                    ActionButton {
+                        text: I18n.tr("Энциклопедия"); icon-image: @image-url("icons/globe.svg");
+                        selected: root.page == 8 && root.form == 0;
+                        clicked => { root.world-open(""); }
                     }
                     ActionButton {
                         text: I18n.tr("Анализ");
@@ -989,6 +1069,8 @@ export component ArchiveWindow inherits Window {
                     save-android-preferences => { root.save-android-preferences(); }
                     browse-folder(export) => { root.browse-folder(export); }
                     save-storage(export) => { root.save-storage(export); }
+                    export-mcp(single, write) => { root.export-mcp(single, write); }
+                    refresh-mcp => { root.refresh-mcp(); }
                     test-connection(api, completion) => { root.test-connection(api, completion); }
                     save-connection(api) => { root.save-connection(api); }
                     forget-connection-secret(api) => { root.forget-connection-secret(api); }
@@ -1151,7 +1233,83 @@ export component ArchiveWindow inherits Window {
                 cancel-job => { root.cancel-local-job(); }
                 configure => { root.settings-tab = Style.mobile-build || root.local-model-name != "" ? 5 : 7; root.page = 4; }
             }
-            if root.form == 0 && root.page == 5 && root.has-project : AnalysisView {
+            if root.form == 0 && root.page == 8 && root.has-project : WorldView {
+                vertical-stretch: 1;
+                width: root.workspace-width;
+                title: root.world-title; notice: root.world-notice;
+                targets: root.world-targets; sections: root.wiki-sections;
+                has-reading: root.wiki-reading; refresh-model <=> root.wiki-refresh-model;
+                section-names: root.wiki-section-names;
+                busy: root.local-busy; status: root.local-status;
+                directory <=> root.wiki-directory; category <=> root.wiki-category;
+                index-page <=> root.wiki-page; index-pages: root.wiki-pages; index-count: root.wiki-count;
+                project: root.wiki-project; group: root.wiki-group; kind: root.wiki-kind;
+                lead: root.wiki-lead; cover: root.wiki-cover; categories: root.wiki-categories;
+                items: root.wiki-items; meta: root.wiki-meta;
+                year <=> root.world-year; compare-year <=> root.world-compare;
+                chapter <=> root.world-chapter; chapters: root.world-chapters; unknown <=> root.world-unknown;
+                origins: root.world-origins; origin <=> root.world-origin; status-filter <=> root.world-status-filter;
+                directed <=> root.world-directed;
+                tab <=> root.world-tab; query <=> root.world-query;
+                target <=> root.world-target;
+                excerpt <=> root.world-excerpt; picture <=> root.world-picture; proof-page: root.wiki-proof-page;
+                catalog => { root.wiki-catalog(); root.catalog-detail-open = root.selected.key != ""; }
+                graph => { root.world-graph(); }
+                update => { root.world-refresh(); }
+                apply-time => { root.world-time(); }
+                jump(id) => { root.world-open(id); }
+                proof(id,p) => { root.world-proof(id,p); }
+                resolve(key,note) => { root.world-resolve(key,note); }
+                synthesize => { root.wiki-synthesize(); }
+            }
+            if root.form == 0 && root.page == 5 && root.has-project && root.comic-review : VerticalLayout {
+                vertical-stretch: 1;
+                width: root.workspace-width;
+                spacing: 6px;
+                Caption { text: root.comic-status; wrap: word-wrap; }
+                Image { source: root.comic-focus ? root.comic-frame : root.comic-page; image-fit: contain; vertical-stretch: 1; min-height: 60px; }
+                HorizontalLayout {
+                    ActionButton { text: "‹"; clicked => { root.edit-comic(-1); } }
+                    Caption { text: I18n.tr("Страница"); vertical-alignment: center; }
+                    ActionButton { text: "›"; clicked => { root.edit-comic(1); } }
+                    ActionButton { text: "‹"; clicked => { root.edit-comic(-2); } }
+                    Caption { text: I18n.tr("Кадр"); vertical-alignment: center; }
+                    ActionButton { text: "›"; clicked => { root.edit-comic(2); } }
+                    ActionButton {
+                        text: root.comic-focus ? I18n.tr("Показать страницу") : I18n.tr("Показать кадр");
+                        clicked => { root.comic-focus = !root.comic-focus; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                TextEdit { text <=> root.comic-body; wrap: word-wrap; preferred-height: 110px; placeholder-text: I18n.tr("Реплики, говорящие и описание изображения"); }
+                LineEdit { text <=> root.comic-rect; placeholder-text: "x1 y1 x2 y2  ·  0–1000"; accepted => { root.edit-comic(0); } }
+                HorizontalLayout {
+                    ActionButton { text: "↑"; accessible-label: I18n.tr("Раньше"); clicked => { root.edit-comic(-3); } }
+                    ActionButton { text: "↓"; accessible-label: I18n.tr("Позже"); clicked => { root.edit-comic(3); } }
+                    ActionButton { text: "+"; accessible-label: I18n.tr("Добавить кадр"); clicked => { root.edit-comic(4); } }
+                    ActionButton { text: "−"; accessible-label: I18n.tr("Убрать кадр"); clicked => { root.edit-comic(5); } }
+                    ActionButton { text: I18n.tr("Обновить"); clicked => { root.edit-comic(0); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    ActionButton { text: I18n.tr("Сохранить источник"); primary: true; clicked => { root.edit-comic(8); } }
+                    ActionButton { text: I18n.tr("Отменить"); clicked => { root.edit-comic(9); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+            if root.form == 0 && root.page == 5 && root.has-project && !root.comic-review : AnalysisView {
+                world-mode <=> root.world-mode;
+                comic-input <=> root.world-comic-input;
+                advanced <=> root.world-advanced;
+                world-engine <=> root.world-engine;
+                world-limit <=> root.world-limit;
+                manga <=> root.world-manga;
+                manual <=> root.world-manual;
+                projector <=> root.world-projector;
+                ocr-language <=> root.world-ocr-language;
+                library => { root.world-open(""); }
+                comics => { root.world-comics(); }
+                choose-projector => { root.world-choose-projector(); }
                 vertical-stretch: 1;
                 width: root.workspace-width;
                 sources: root.analysis-sources;
@@ -1414,6 +1572,10 @@ export component ArchiveWindow inherits Window {
                                         ActionButton { text: root.selected.archived ? I18n.tr("Восстановить") : I18n.tr("В архив"); clicked => { root.toggle-archive(); } }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
+                                    if root.selected.key != "" && !root.selected.archived : ActionButton {
+                                        text: I18n.tr("Открыть в энциклопедии");
+                                        clicked => { root.world-open(root.selected.key); }
+                                    }
                                     Rectangle { vertical-stretch: 1; }
                                 }
                             }
@@ -1541,6 +1703,11 @@ export component ArchiveWindow inherits Window {
                     vertical-stretch: 1;
                     fullscreen <=> root.graph-fullscreen;
                     board: root.graph-board;
+                    year <=> root.world-year; chapter <=> root.world-chapter; unknown <=> root.world-unknown;
+                    chapters: root.world-chapters;
+                    origins: root.world-origins; origin <=> root.world-origin; status-filter <=> root.world-status-filter;
+                    apply-time => { root.world-time(); }
+                    article => { root.world-open(root.graph-board.root); }
                     display <=> root.graph-display;
                     palette: root.graph-palette;
                     palette-names: root.graph-palette-names;

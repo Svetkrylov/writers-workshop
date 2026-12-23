@@ -17,11 +17,35 @@ pub struct AnalysisCheckpoint {
 }
 
 pub struct CheckpointKey {
+    payload: Payload,
     stage: PromptStage,
     digest: [u8; 32],
 }
 
+enum Payload {
+    Standard,
+    Findings,
+    Verification,
+    Relations,
+    Questions,
+    Comic,
+    ComicPanels,
+}
 impl CheckpointKey {
+    fn accepts(&self, value: &Value) -> bool {
+        match self.payload {
+            Payload::Standard => valid(self.stage, value),
+            Payload::Findings => value["world"]["facts"].is_array(),
+            Payload::Verification => {
+                value["world"]["reject"].is_array() && value["world"]["uncertain"].is_array()
+            }
+            Payload::Questions => value["world"]["issues"].is_array(),
+            Payload::Relations => value["world"]["decisions"].is_array(),
+            Payload::Comic => value["regions"].is_array(),
+            Payload::ComicPanels => value["panels"].is_array(),
+        }
+    }
+
     pub fn new(stage: PromptStage, prompt: &str, input: &Value, schema: &Value) -> Result<Self> {
         let digest = fingerprint(&[
             stage.title().as_bytes(),
@@ -29,7 +53,28 @@ impl CheckpointKey {
             &serde_json::to_vec(input)?,
             &serde_json::to_vec(schema)?,
         ]);
-        Ok(Self { stage, digest })
+        let payload = if schema["comic"] == 2 {
+            Payload::ComicPanels
+        } else if schema["comic"] == 1 {
+            Payload::Comic
+        } else if schema["world"] == 1 {
+            if input.get("candidates").is_some() {
+                Payload::Verification
+            } else if input.get("check").is_some() {
+                Payload::Questions
+            } else if input.get("relation_candidates").is_some() {
+                Payload::Relations
+            } else {
+                Payload::Findings
+            }
+        } else {
+            Payload::Standard
+        };
+        Ok(Self {
+            stage,
+            digest,
+            payload,
+        })
     }
 }
 
@@ -100,7 +145,7 @@ impl AnalysisCheckpoint {
             return None;
         }
         match self.read(&request.digest) {
-            Ok(Some(answer)) if valid(request.stage, &answer) => {
+            Ok(Some(answer)) if request.accepts(&answer) => {
                 self.replayed.set(self.replayed.get() + 1);
                 Some(answer)
             }
@@ -113,7 +158,7 @@ impl AnalysisCheckpoint {
     }
 
     pub fn save(&self, request: &CheckpointKey, answer: &Value) {
-        if !self.failed.get() && valid(request.stage, answer) {
+        if !self.failed.get() && request.accepts(answer) {
             let saved = self.db.execute(
                 "INSERT OR REPLACE INTO responses (project, job, request, response)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -265,7 +310,9 @@ mod tests {
             &json!({"model":"same", "prompt_overrides":{"catalog":"new prompt"}}),
         )?;
         assert_eq!(
-            replay.complete(stage, "prompt", &data, &schema, || panic!("unexpected recompute"))?,
+            replay.complete(stage, "prompt", &data, &schema, || panic!(
+                "unexpected recompute"
+            ))?,
             new_answer
         );
         Ok(())

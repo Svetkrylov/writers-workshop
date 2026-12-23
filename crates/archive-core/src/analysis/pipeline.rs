@@ -437,6 +437,8 @@ impl Revision {
             evidence.truncate(1);
         }
         let claim = Claim {
+            questions: vec![],
+            period: None,
             field: previous.claim.field.clone(),
             value: revision.value.trim().into(),
             status: revision.status,
@@ -569,6 +571,16 @@ impl AnalysisDraft {
             used_titles: HashSet::new(),
             reference_positions: HashMap::new(),
         }
+    }
+
+    pub(super) fn index_references(&mut self) {
+        self.reference_positions = self
+            .packet
+            .references
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key.clone(), i))
+            .collect();
     }
 
     pub fn relation_key(index: usize) -> String {
@@ -1311,6 +1323,8 @@ pub fn analyze_scoped_with_inference(
                     continue;
                 }
                 claims.push(Claim {
+                    questions: vec![],
+                    period: None,
                     field: fact.field.trim().to_owned(),
                     value: fact.value.trim().to_owned(),
                     status: fact.status,
@@ -1692,6 +1706,8 @@ pub fn analyze_scoped_with_inference(
                 let owner_facts = facts_by_owner.entry(key.clone()).or_default();
                 if let Some(value) = event.clarification.filter(|value| fits(value, 1200)) {
                     let claim = Claim {
+                        questions: vec![],
+                        period: None,
                         field: "Уточнение события".into(),
                         value,
                         status: event.status.unwrap_or(ClaimStatus::Stated),
@@ -1842,6 +1858,14 @@ pub fn analyze_scoped_with_inference(
                 );
             }
             draft.packet.relations.push(ReviewedRelation {
+                period: edge
+                    .observed_at
+                    .as_ref()
+                    .and_then(|k| known.get(k))
+                    .map(|(key, _)| super::encyclopedia::Period {
+                        observation: Some(key.clone()),
+                        ..Default::default()
+                    }),
                 from: from.clone(),
                 to: to.clone(),
                 label: label.to_owned(),
@@ -1872,6 +1896,7 @@ pub fn analyze_scoped_with_inference(
                     register_reference(&mut draft, card, &proof);
                 }
                 draft.packet.relations.push(ReviewedRelation {
+                    period: None,
                     from: person.clone(),
                     to: event.clone(),
                     label: if matches!(language, AnalysisLanguage::English) {
@@ -2515,7 +2540,7 @@ fn stated_fact_issue(item: &Value, passages: &[Passage<'_>]) -> Option<&'static 
     None
 }
 
-fn tentative(text: &str) -> bool {
+pub(super) fn tentative(text: &str) -> bool {
     text.contains('?')
         || catalog_key(text)
             .split(|c: char| !c.is_alphabetic())

@@ -1,6 +1,6 @@
 [package]
 name = "writer-archive-slint"
-version = "0.3.16"
+version = "0.3.17"
 edition = "2021"
 authors = ["Светозар Крылов (Key_of_Stars)"]
 license = "Apache-2.0"
@@ -45,6 +45,7 @@ slint = { version = "=1.19.0", default-features = false, features = ["std", "bac
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
+windows = { version = "0.62", features = ["Globalization", "Graphics_Imaging", "Media_Ocr", "Storage_Streams", "Win32_System_WinRT"] }
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

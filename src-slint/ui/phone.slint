@@ -131,7 +131,7 @@ export component PhoneNavigation inherits Rectangle {
         PhoneTab {
             label: I18n.tr("Ещё");
             glyph: @image-url("icons/more.svg");
-            active: root.menu-open || root.page == 2 || root.page == 3 || root.page == 4 || root.page == 5 || root.page == 7;
+            active: root.menu-open || root.page == 2 || root.page == 3 || root.page == 4 || root.page == 5 || root.page == 7 || root.page == 8;
             clicked => { root.toggle-menu(); }
         }
     }
@@ -162,6 +162,7 @@ export component PhoneMenu inherits Rectangle {
                 VerticalLayout {
                     padding: 8px;
                     spacing: 6px;
+                    ActionButton { max-width: 10000px; text: I18n.tr("Энциклопедия"); icon-image: @image-url("icons/globe.svg"); clicked => { root.select(8); } }
                     ActionButton { max-width: 10000px; text: I18n.tr("Карта"); icon-image: @image-url("icons/map.svg"); clicked => { root.select(7); } }
                     ActionButton { max-width: 10000px; text: I18n.tr("Связи"); icon-image: @image-url("icons/graph.svg"); clicked => { root.select(2); } }
                     ActionButton { max-width: 10000px; text: I18n.tr("Источники"); icon-image: @image-url("icons/source.svg"); clicked => { root.select(3); } }

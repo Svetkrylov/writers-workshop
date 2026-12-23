@@ -176,6 +176,12 @@ fn mime_types(extension: &str) -> &'static [&'static str] {
         "epub" => &["application/epub+zip"],
         "fb2" | "fbz" => &["application/x-fictionbook+xml", "application/zip"],
         "zip" => &["application/zip"],
+        "cbz" => &[
+            "application/vnd.comicbook+zip",
+            "application/zip",
+            "application/octet-stream",
+        ],
+        "pdf" => &["application/pdf"],
         "txt" => &["text/plain"],
         "md" => &["text/markdown", "text/plain"],
         "docx" => &["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],

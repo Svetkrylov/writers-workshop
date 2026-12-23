@@ -1,3 +1,9 @@
+#[path = "article_replay.rs"]
+pub(crate) mod article_replay;
+#[path = "article_scene_frames.rs"]
+mod article_scene_frames;
+#[path = "article_scene_dialogue.rs"]
+mod article_scene_dialogue;
 use crate::{
     analysis_checkpoint::{self, AnalysisCheckpoint},
     connections::{self, AnalysisRequest},
@@ -25,12 +31,15 @@ use std::{
 };
 use writer_archive_core::{
     analysis::{
+        article_synthesis::ArticleProposal,
         chapters,
+        encyclopedia,
         pipeline::{AnalysisDraft, AnalysisPreset, AnalysisScope, MAX_INPUT_BYTES},
         AnalysisLanguage, Excerpt, ReviewedReference,
     },
     analysis_history::SavedDraft,
     model::{RelativeOrder, World},
+    storage::Archive,
 };
 
 pub struct PendingAnalysis {
@@ -39,6 +48,7 @@ pub struct PendingAnalysis {
 }
 
 struct AnalysisInput {
+    encyclopedia: bool,
     title: String,
     body: String,
     source_id: Option<String>,
@@ -62,6 +72,7 @@ enum Update {
 }
 
 enum Outcome {
+    Comic(String, crate::comics::Draft),
     Tested(String),
     Assessed(local_model::Assessment),
     Engine(PathBuf, bool),
@@ -72,6 +83,194 @@ enum Outcome {
     MapImage(String, Rendered),
     MapWeights,
     MapEngine(PathBuf, String),
+    WikiDraft(crate::world::WikiDraftSeed, ArticleProposal, Vec<crate::world::WikiCitation>),
+    WikiReading(crate::world::WikiDraftSeed, crate::world::PreparedReading),
+    WikiReadingFailed(
+        crate::world::WikiDraftSeed,
+        ArticleProposal,
+        Vec<crate::world::WikiCitation>,
+        String,
+    ),
+}
+
+fn article_episode_starts(body: &str) -> Vec<(u32, String)> {
+    let comic = body
+        .lines()
+        .any(|line| line.starts_with("[стр. ") && line.contains(", кадр "));
+    if !comic {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    for (index, line) in body.lines().map(str::trim).filter(|line| !line.is_empty()).enumerate() {
+        if !line.starts_with("[стр. ") || !line.contains(", кадр ") {
+            continue;
+        }
+        let Some(header_end) = line.find("] ") else {
+            continue;
+        };
+        let rest = &line[header_end + 2..];
+        if !rest.starts_with("[Том ") {
+            continue;
+        }
+        let Some(meta_end) = rest.find("] ") else {
+            continue;
+        };
+        let meta = &rest[1..meta_end];
+        let Some(volume_marker) = meta.find(", файл ") else {
+            continue;
+        };
+        let volume = &meta["Том ".len()..volume_marker];
+        let Some(section_marker) = meta.rfind(", раздел ") else {
+            continue;
+        };
+        let section = &meta[section_marker + ", раздел ".len()..];
+        let Some(sheet_marker) = section.rfind(", лист тома ") else {
+            continue;
+        };
+        let section = &section[..sheet_marker];
+        starts.push((index as u32 + 1, format!("{volume}\u{1}{section}")));
+    }
+    if starts.is_empty() {
+        starts.push((1, "comic".to_owned()));
+    }
+    starts
+}
+
+pub(crate) fn build_article_draft_with_requests(
+    archive: &Archive,
+    seed: &crate::world::WikiDraftSeed,
+    request: &mut crate::world_model::article_requests::ArticleRequests<'_>,
+    control: &JobControl,
+) -> Result<(ArticleProposal, Vec<crate::world::WikiCitation>)> {
+    let mut evidence = seed.evidence.clone();
+    let mut passages = Vec::new();
+    let mut positions = HashMap::new();
+    let mut scenes = Vec::new();
+    for src in &seed.scan_sources {
+        control.checkpoint()?;
+        let source = archive.source(&seed.project_id, src)?;
+        let chapters = chapters::find(&source.body);
+        let comic_starts = article_episode_starts(&source.body);
+        let anchors = seed
+            .citations
+            .iter()
+            .filter(|(_, key, _)| key == src)
+            .map(|(_, _, p)| *p)
+            .collect::<Vec<_>>();
+        let episode_key_for = |p: u32| -> String {
+            if comic_starts.is_empty() {
+                let start = chapters
+                    .iter()
+                    .rev()
+                    .find(|c| *c.paragraphs.start() <= p)
+                    .map(|c| *c.paragraphs.start())
+                    .unwrap_or(1);
+                format!("{src}#{start}")
+            } else {
+                let index = comic_starts.partition_point(|(line, _)| *line <= p);
+                let key = &comic_starts[index.saturating_sub(1)].1;
+                format!("{src}#{key}")
+            }
+        };
+        for (id, key, p) in &seed.citations {
+            if key == src {
+                if let Some(record_fact) = evidence.iter_mut().find(|item| &item.id == id) {
+                    record_fact.episode_key = episode_key_for(*p);
+                }
+            }
+        }
+        let selected = encyclopedia::article_passages(&source.body, &seed.names, &anchors);
+        if !comic_starts.is_empty() {
+            scenes.extend(article_scene_frames::collect(
+                src,
+                &source.body,
+                &seed.names,
+                &comic_starts,
+                &selected,
+            ));
+        }
+        for (p, text) in selected {
+            let id = format!("p{}", passages.len() + 1);
+            let key = episode_key_for(p);
+            for (fact_id, known_src, known_p) in &seed.citations {
+                if known_src == src && *known_p == p {
+                    if let Some(item) = evidence.iter_mut().find(|ev| &ev.id == fact_id) {
+                        item.excerpt.clone_from(&text);
+                    }
+                }
+            }
+            passages.push(crate::article_discovery::Passage {
+                id: id.clone(),
+                episode_key: key,
+                paragraph: p,
+                text,
+            });
+            positions.insert(id, (src.clone(), p));
+        }
+    }
+    let mut citations = Vec::new();
+    for f in crate::article_discovery::discover_with_requests(&seed.title, &seed.names, &passages, request)? {
+        if let Some((src, p)) = positions.get(&f.passage_id) {
+            citations.push((f.evidence.id.clone(), src.clone(), *p));
+            evidence.push(f.evidence);
+        }
+    }
+    let mut proposal = if evidence.is_empty() && !scenes.is_empty() {
+        ArticleProposal {
+            record_id: seed.record_id.clone(),
+            title: seed.title.clone(),
+            sections: Vec::new(),
+        }
+    } else {
+        crate::world_model::synthesize_article_with_requests(
+            &seed.record_id,
+            &seed.title,
+            &evidence,
+            request,
+        )?
+    };
+    control.checkpoint()?;
+    if !scenes.is_empty() {
+        article_scene_dialogue::extend(
+            &scenes,
+            &seed.names,
+            &mut proposal,
+            &mut citations,
+            request,
+        )?;
+        control.checkpoint()?;
+    }
+    if proposal.sections.is_empty() {
+        return Err("Нет подтверждённых сведений для статьи".into());
+    }
+    Ok((proposal, citations))
+}
+
+fn finish_wiki_synthesis(
+    archive: &Archive,
+    seed: crate::world::WikiDraftSeed,
+    request: &mut crate::world_model::article_requests::ArticleRequests<'_>,
+    control: &JobControl,
+) -> Result<Outcome> {
+    let (proposal, citations) = build_article_draft_with_requests(archive, &seed, request, control)?;
+    if seed.scan_sources.is_empty() {
+        return Ok(Outcome::WikiDraft(seed, proposal, citations));
+    }
+    match crate::world::prepare_reading(archive, &seed, proposal.clone(), citations.clone(), request) {
+        Ok(prepared) => {
+            control.checkpoint()?;
+            Ok(Outcome::WikiReading(seed, prepared))
+        }
+        Err(error) => {
+            control.checkpoint()?;
+            Ok(Outcome::WikiReadingFailed(
+                seed,
+                proposal,
+                citations,
+                format!("Не удалось подготовить прочитанную версию статьи: {error}"),
+            ))
+        }
+    }
 }
 
 impl Drop for LocalJob {
@@ -549,6 +748,7 @@ impl App {
     }
 
     pub fn open_analysis(&mut self, window: &ArchiveWindow, source_id: Option<&str>) -> Result<()> {
+        window.set_world_library(false);
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
         self.refresh_analysis_sources(window);
         if let Some(id) = source_id {
@@ -558,6 +758,8 @@ impl App {
                 .position(|source| source.id == id)
                 .ok_or("Источник не найден.")?;
             window.set_analysis_source_index(index as i32 + 1);
+            window.set_world_comic_input(false);
+            window.set_world_advanced(false);
         }
         self.refresh_analysis_chapters(window)?;
         self.list_analysis_drafts(window, None)?;
@@ -573,6 +775,10 @@ impl App {
     }
 
     pub fn reset_analysis_form(&self, window: &ArchiveWindow) {
+        window.set_world_mode(false);
+        window.set_world_comic_input(false);
+        window.set_world_advanced(false);
+        window.set_world_library(false);
         window.set_analysis_history(false);
         window.set_analysis_source_index(0);
         self.clear_analysis_chapters(window);
@@ -670,6 +876,83 @@ impl App {
         Ok(())
     }
 
+    fn world_backend(
+        &self,
+        index: i32,
+    ) -> Result<Option<(url::Url, String, Option<std::num::NonZeroU32>)>> {
+        let net = &self.preferences.connections;
+        Ok(match index {
+            0 if !cfg!(target_os = "android") => None,
+            1 | 2 => Some((
+                connections::endpoint(crate::world_model::BAI)?,
+                if index == 1 {
+                    crate::world_model::QWEN
+                } else {
+                    crate::world_model::DEEPSEEK
+                }
+                .to_owned(),
+                None,
+            )),
+            3 if !net.api_model.trim().is_empty() => Some((
+                connections::endpoint(&net.api_url)?,
+                net.api_model.clone(),
+                net.api_max_tokens,
+            )),
+            _ => return Err("Укажите поддерживаемую модель и адрес API.".into()),
+        })
+    }
+
+    pub fn start_comic(&mut self, ui: &ArchiveWindow, paths: Vec<PathBuf>) -> Result<()> {
+        let Some(first) = paths.first() else {
+            return Ok(());
+        };
+        let project = self
+            .world
+            .as_ref()
+            .ok_or("Откройте проект.")?
+            .project
+            .id
+            .clone();
+        let title = first
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .chars()
+            .take(180)
+            .collect::<String>();
+        let folder = self.data_folder().to_owned();
+        let manual = ui.get_world_manual();
+        let api = if manual {
+            None
+        } else {
+            self.world_backend(ui.get_world_engine())?
+        };
+        let projector = PathBuf::from(ui.get_world_projector().as_str());
+        let profile = self.preferences.local_model.clone();
+        let rtl = ui.get_world_manga();
+        let ocr_language = ui.get_world_ocr_language().trim().to_owned();
+        let limit = if manual || ui.get_world_limit().trim().is_empty() {
+            0
+        } else {
+            ui.get_world_limit().trim().parse::<usize>()?
+        };
+        if !manual && api.is_none() && !projector.is_file() && (!cfg!(target_os = "windows") || !projector.as_os_str().is_empty()) {
+            return Err(
+                "Укажите проектор mmproj для модели со зрением или выберите ручную разметку."
+                    .into(),
+            );
+        }
+        let vision = !manual && (api.is_some() || projector.is_file());
+        self.spawn_local(ui,Operation::Analysis,"Разбор страниц…",move |control,progress|{
+            let images=crate::comics::read(paths,control)?;
+            let cache=AnalysisCheckpoint::open(&folder,&format!("comic-{project}"),"",&json!({"api":api.as_ref().map(|(url,m,_)|(url.as_str(),m)),"profile":profile,"projector":projector})).ok();
+            let engine=if vision{Some(crate::world_model::Engine::open(api.as_ref(),&profile,control,Some(&projector),limit.try_into()?)?)}else{None};
+            let mode=if manual{crate::comics::Recognition::Manual}else{crate::comics::Recognition::Automatic{engine:engine.as_ref(),language:&ocr_language}};
+            let pages=crate::comics::parse(images,mode,rtl,control,progress,cache.as_ref())?;
+            Ok(Outcome::Comic(project,crate::comics::Draft{title,pages,page:0,region:0}))
+        })
+    }
+
     pub fn start_analysis(&mut self, window: &ArchiveWindow) -> Result<()> {
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
         let index = window.get_analysis_source_index();
@@ -718,6 +1001,7 @@ impl App {
         self.enqueue_analysis(
             window,
             AnalysisInput {
+                encyclopedia: window.get_world_mode(),
                 title,
                 body,
                 source_id,
@@ -746,6 +1030,7 @@ impl App {
             self.enqueue_analysis(
                 window,
                 AnalysisInput {
+                    encyclopedia: false,
                     title: title.clone(),
                     body: body.clone(),
                     source_id: None,
@@ -757,6 +1042,8 @@ impl App {
         }
         window.set_analysis_source_index(0);
         self.clear_analysis_chapters(window);
+        window.set_world_comic_input(false);
+        window.set_world_advanced(false);
         window.set_analysis_via_api(via_api);
         window.set_analysis_language(if english { 2 } else { 1 });
         window.set_analysis_title(title.into());
@@ -769,6 +1056,7 @@ impl App {
 
     fn enqueue_analysis(&mut self, window: &ArchiveWindow, input: AnalysisInput) -> Result<()> {
         let AnalysisInput {
+            encyclopedia,
             title,
             body,
             source_id,
@@ -776,7 +1064,21 @@ impl App {
             language,
             via_api,
         } = input;
-        let via_api = cfg!(target_os = "android") || via_api;
+        let world_engine = window.get_world_engine();
+        let via_api = if encyclopedia {
+            world_engine != 0 || cfg!(target_os = "android")
+        } else {
+            cfg!(target_os = "android") || via_api
+        };
+        let limit = if encyclopedia && !window.get_world_limit().trim().is_empty() {
+            window
+                .get_world_limit()
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| "Укажите целое число запросов.")?
+        } else {
+            0
+        };
         let world = self.world.as_ref().ok_or("Откройте проект.")?;
         if body.trim().is_empty() || body.len() > MAX_INPUT_BYTES {
             return Err("Вставьте текст или выберите источник объёмом до 32 МиБ.".into());
@@ -786,7 +1088,9 @@ impl App {
         }
         let project = world.project.id.clone();
         let profile = self.preferences.local_model.clone();
-        let api = if via_api {
+        let api = if encyclopedia {
+            self.world_backend(world_engine)?
+        } else if via_api {
             let net = &self.preferences.connections;
             if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
                 return Err("Сохраните URL и модель внешнего API в настройках.".into());
@@ -824,7 +1128,7 @@ impl App {
             },
             move |control, progress| {
                 let context = writer_archive_core::storage::Archive::new(folder.clone())?.world(&project)?;
-                let context = if scope.previous_source.is_some() { context } else { period.filter_context(context) };
+                let context = if encyclopedia || scope.previous_source.is_some() { context } else { period.filter_context(context) };
                 let backend = match &api {
                     Some((url, model, max_tokens)) => json!({
                         "url":url.as_str(), "model":model, "max_tokens":max_tokens,
@@ -839,8 +1143,23 @@ impl App {
                     "source_id":source_id, "scope":scope.paragraphs, "previous_source":scope.previous_source,
                     "backend":backend, "options":options, "language":format!("{language:?}"),
                 });
-                let checkpoint = AnalysisCheckpoint::open(&folder, &project, &body, &settings).ok();
+                let checkpoint = if encyclopedia {
+                    AnalysisCheckpoint::open(
+                        &folder, &format!("encyclopedia-{project}"), "",
+                        &json!({"backend":backend,"language":format!("{language:?}")}),
+                    ).ok()
+                } else {
+                    AnalysisCheckpoint::open(&folder, &project, &body, &settings).ok()
+                };
                 let mut draft = match api {
+                    ref provider if encyclopedia => {
+                        let mut scope = scope;
+                        scope.previous_source = source_id.clone();
+                        crate::world_model::analyze(
+                            &body, &scope, &context, language, options, provider.as_ref(), &profile,
+                            checkpoint.as_ref(), control, progress, limit,
+                        )?
+                    }
                     Some((url, model, max_tokens)) => connections::analyze(
                         url,
                         &model,
@@ -1090,7 +1409,7 @@ impl App {
         window: &ArchiveWindow,
         operation: Operation,
         status: &str,
-        task: impl FnOnce(&JobControl, &mut dyn FnMut(String)) -> Result<Outcome> + Send + 'static,
+        task: impl FnOnce(&JobControl, &mut (dyn FnMut(String) + Send)) -> Result<Outcome> + Send + 'static,
     ) -> Result<()> {
         if self.local_job.is_some() {
             return Err("Дождитесь завершения текущей задачи модели.".into());
@@ -1207,6 +1526,147 @@ impl App {
         }
     }
 
+    pub(crate) fn start_wiki_synthesis(&mut self, ui: &ArchiveWindow) -> Result<()> {
+        let seed = self.wiki_draft_seed(ui)?;
+        let api = self.world_backend(ui.get_world_engine())?;
+        let profile = self.preferences.local_model.clone();
+        let projects = self.data_folder().join("projects");
+        let folder = self.data_folder().to_path_buf();
+        let refresh = ui.get_wiki_refresh_model();
+        self.spawn_local(
+            ui,
+            Operation::Analysis,
+            "Синтез статьи по проверенным фактам…",
+            move |control, progress| {
+                let archive = Archive::new(projects)?;
+                let engine = crate::world_model::Engine::open(
+                    api.as_ref(),
+                    &profile,
+                    control,
+                    None,
+                    0,
+                )?;
+                let on_bai = matches!(&api, Some((url, model, _)) if url.as_str().trim_end_matches('/') == crate::world_model::BAI && model == crate::world_model::DEEPSEEK);
+                let settings = match &api {
+                    Some((url, model, max_tokens)) => json!({
+                        "backend": url.as_str(),
+                        "model": model,
+                        "max_tokens": max_tokens,
+                    }),
+                    None => {
+                        let model = analysis_checkpoint::file_identity(&profile.model);
+                        let server = analysis_checkpoint::file_identity(&profile.server);
+                        json!({
+                            "profile": &profile,
+                            "model": model,
+                            "server": server,
+                        })
+                    }
+                };
+                let cache = article_replay::open(&folder, &seed.project_id, &seed.record_id, &settings, refresh);
+                match &engine {
+                    crate::world_model::Engine::Api(client) if on_bai => {
+                        let progress = std::sync::Mutex::new((0usize, progress));
+                        let remote = |prompt: &str, payload: serde_json::Value| {
+                            control.checkpoint()?;
+                            {
+                                let mut guard = progress.lock().map_err(|_| "Ошибка прогресса.")?;
+                                guard.0 += 1;
+                                let step = guard.0;
+                                let hits = cache.as_ref().map_or(0, |cache| cache.hits());
+                                let label = if hits == 0 {
+                                    format!("Статья · шаг {step}…")
+                                } else {
+                                    format!("Статья · шаг {step} · из сохранённых {hits}")
+                                };
+                                (guard.1)(label);
+                            }
+                            let send = |payload: serde_json::Value| {
+                                crate::world_model::send_article_remote(client, prompt, payload, control)
+                            };
+                            match cache.as_ref() {
+                                Some(cache) => cache.complete(prompt, payload, send),
+                                None => send(payload),
+                            }
+                        };
+                        let mut requests = crate::world_model::article_requests::ArticleRequests::Remote(&remote);
+                        finish_wiki_synthesis(&archive, seed, &mut requests, control)
+                    }
+                    _ => {
+                        let mut step = 0usize;
+                        let mut serial = |prompt: &str, payload: serde_json::Value| {
+                            control.checkpoint()?;
+                            step = step.saturating_add(1);
+                            let current = step;
+                            let hits = cache.as_ref().map_or(0, |cache| cache.hits());
+                            let label = if hits == 0 {
+                                format!("Статья · шаг {current}…")
+                            } else {
+                                format!("Статья · шаг {current} · из сохранённых {hits}")
+                            };
+                            progress(label);
+                            let send = |payload: serde_json::Value| {
+                                engine.send(prompt, serde_json::Value::String(payload.to_string()), control)
+                            };
+                            match cache.as_ref() {
+                                Some(cache) => cache.complete(prompt, payload, send),
+                                None => send(payload),
+                            }
+                        };
+                        let mut requests = crate::world_model::article_requests::ArticleRequests::Serial(&mut serial);
+                        finish_wiki_synthesis(&archive, seed, &mut requests, control)
+                    }
+                }
+            },
+        )?;
+        ui.set_wiki_refresh_model(false);
+        Ok(())
+    }
+
+    fn finish_wiki_reading_commit(
+        &mut self,
+        window: &ArchiveWindow,
+        seed: &crate::world::WikiDraftSeed,
+        prepared: crate::world::PreparedReading,
+    ) -> Result<()> {
+        let fresh = self.wiki_draft_seed(window)?;
+        if window.get_page() != 8 || window.get_wiki_directory() || fresh != *seed {
+            return Err("Черновик устарел".into());
+        }
+        crate::world::commit_reading(&self.archive, seed, prepared)?;
+        self.library.draft = None;
+        window.set_world_tab(0);
+        self.world_refresh(window, None)?;
+        window.set_local_status("Статья сохранена и показана читателю.".into());
+        Ok(())
+    }
+
+    fn finish_wiki_reading_failure(
+        &mut self,
+        window: &ArchiveWindow,
+        seed: &crate::world::WikiDraftSeed,
+        proposal: ArticleProposal,
+        citations: Vec<crate::world::WikiCitation>,
+        warning: String,
+    ) -> Result<()> {
+        let fresh = self.wiki_draft_seed(window)?;
+        if window.get_page() != 8 || window.get_wiki_directory() || fresh != *seed {
+            return Err("Черновик устарел".into());
+        }
+        let has_previous = self.archive.wiki_article(&seed.project_id, &seed.record_id)?.is_some();
+        if has_previous {
+            let mut all = seed.citations.clone();
+            all.extend(citations);
+            self.library.draft = Some((seed.clone(), proposal, all));
+            window.set_world_tab(8);
+            self.world_refresh(window, None)?;
+        } else {
+            self.world_accept_draft(window, seed, proposal, citations)?;
+        }
+        window.set_local_status(warning.into());
+        Ok(())
+    }
+
     fn complete_local(&mut self, window: &ArchiveWindow, result: Outcome) -> Result<()> {
         match result {
             Outcome::Tested(message) => window.set_local_status(message.into()),
@@ -1233,6 +1693,16 @@ impl App {
             Outcome::Revision(revision) => {
                 self.finish_writing_revision(window, *revision);
                 window.set_local_status("Правка готова к просмотру.".into());
+            }
+            Outcome::WikiDraft(seed, proposal, citations) => {
+                self.world_accept_draft(window, &seed, proposal, citations)?;
+                window.set_local_status("Черновик статьи готов к просмотру.".into());
+            }
+            Outcome::WikiReading(seed, prepared) => {
+                self.finish_wiki_reading_commit(window, &seed, prepared)?;
+            }
+            Outcome::WikiReadingFailed(seed, proposal, citations, warning) => {
+                self.finish_wiki_reading_failure(window, &seed, proposal, citations, warning)?;
             }
             Outcome::Assessed(assessment) => {
                 let mut advice = LocalAdvice {
@@ -1269,6 +1739,16 @@ impl App {
                 window.set_local_config(config);
                 self.save_local_profile(window)?;
                 window.set_local_status("Модель GGUF загружена и проверена.".into());
+            }
+            Outcome::Comic(project, draft) => {
+                if self.world.as_ref().is_none_or(|w| w.project.id != project) {
+                    return Err("Проект изменился. Откройте комикс повторно.".into());
+                }
+                window.set_page(5);
+                window.set_form(0);
+                window.set_world_library(false);
+                draft.show(window)?;
+                self.comic = Some(draft);
             }
             Outcome::Draft(mut draft) => {
                 let world = self.archive.world(&draft.project)?;
@@ -1528,7 +2008,11 @@ fn proposal_rows(draft: &AnalysisDraft, world: &World) -> Vec<AnalysisItem> {
                 format!(
                     "{from} {} {to}\nНачало — {start}. Окончание — {until}.\n\n{}",
                     if entry.directed { "→" } else { "↔" },
-                    evidence(std::slice::from_ref(&entry.evidence))
+                    format!(
+                        "{}\n{}",
+                        entry.period.as_ref().map(|t| t.label()).unwrap_or_default(),
+                        evidence(std::slice::from_ref(&entry.evidence))
+                    )
                 ),
             ))
         });

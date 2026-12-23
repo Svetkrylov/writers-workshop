@@ -35,7 +35,7 @@ const MAX_JSON_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ROW_BYTES: i32 = 64 * 1024 * 1024;
 
-const TABLES: [(&str, u32); 14] = [
+const TABLES: [(&str, u32); 18] = [
     ("project", 1),
     ("sources", 1),
     ("custom_record_types", 4),
@@ -50,6 +50,10 @@ const TABLES: [(&str, u32); 14] = [
     ("map_markers", 7),
     ("record_images", 8),
     ("analysis_drafts", 10),
+    ("world_periods", 11),
+    ("comic_pages", 11),
+    ("world_reviews", 11),
+    ("wiki_articles", 12),
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -593,6 +597,9 @@ mod tests {
         let destination = Archive::new(directory.path().join("Открыть на другом ПК"))?;
         let project = origin.create_sample(str::to_owned)?;
         let db_path = origin.path(&project.id)?;
+        let wiki_id = origin.world(&project.id)?.records.first().ok_or_else(|| invalid("missing fixture record"))?.id.clone();
+        let expected_wiki = serde_json::json!({"proposal":{"record_id":wiki_id,"title":"Северная корона","sections":[]},"citations":[]});
+        origin.update_wiki_article(&project.id, &wiki_id, |_| Ok(expected_wiki.clone()))?;
         let write = origin.connection(&project.id)?;
         write.execute("UPDATE project SET description = 'Запись в WAL'", [])?;
         write.execute(
@@ -645,6 +652,8 @@ mod tests {
             serde_json::to_value(world.relations)?,
             serde_json::to_value(&copy.relations)?
         );
+        assert_eq!(destination.wiki_article(&imported.project.id, &wiki_id)?, Some(expected_wiki.clone()));
+        assert_eq!(destination.wiki_article(&again.project.id, &wiki_id)?, Some(expected_wiki));
         let record = &copy.records[0];
         assert!(destination
             .search(&imported.project.id, &record.title)?

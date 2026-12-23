@@ -1187,6 +1187,8 @@ mod tests {
         entry.facts.push(RecordFact {
             source_id: "source".into(),
             claim: Claim {
+                questions: vec![],
+                period: None,
                 field: field.into(),
                 value: value.into(),
                 status: ClaimStatus::Stated,
@@ -1553,6 +1555,8 @@ mod tests {
             entry.facts.push(RecordFact {
                 source_id: "source".into(),
                 claim: Claim {
+                    questions: vec![],
+                    period: None,
                     field: "Роль".into(),
                     value: "Свидетель".into(),
                     status: ClaimStatus::Stated,

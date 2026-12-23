@@ -74,6 +74,12 @@ impl App {
     }
 
     pub fn refresh_graph(&self, window: &ArchiveWindow, world: &World, ordered: &[&Record]) {
+        let (world, graph_index, projected) = if let Some((w, idx)) = &self.library.projected {
+            (w, idx, Some(idx.events(w)))
+        } else {
+            (world, &self.graph_index, None)
+        };
+        let ordered = projected.as_deref().unwrap_or(ordered);
         let prefs = &self.preferences.graph;
         window.set_graph_palette(view::rows(palette(prefs, self.appearance.dark)));
         update_options(
@@ -115,7 +121,7 @@ impl App {
             window.set_graph_filter_bounds(values)
         });
         window.set_graph_filters(filters);
-        let roots = self.graph_index.roots(world, &scope);
+        let roots = graph_index.roots(world, &scope);
         update_options(
             window.get_graph_roots(),
             roots.iter().map(|record| {
@@ -145,7 +151,7 @@ impl App {
             .and_then(|index| previous.edges.row_data(index));
         let next = board(
             world,
-            &self.graph_index,
+            graph_index,
             &self.appearance,
             prefs,
             root,
@@ -207,10 +213,10 @@ impl App {
     }
 
     pub fn select_graph_root(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        let ordered = self.graph_index.events(world);
+        let (world, graph_index) = self.graph_data()?;
+        let ordered = graph_index.events(world);
         let scope = self.graph_filters.scope(&ordered);
-        let roots = self.graph_index.roots(world, &scope);
+        let roots = graph_index.roots(world, &scope);
         self.graph_focus = roots
             .get(index as usize)
             .ok_or("Карточка не найдена.")?
@@ -224,8 +230,16 @@ impl App {
         window: &ArchiveWindow,
         controls: GraphFilterState,
     ) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        let ordered = self.graph_index.events(world);
+        let (world, graph_index) = self
+            .library
+            .projected
+            .as_ref()
+            .map(|(w, i)| (w, i))
+            .unwrap_or((
+                self.world.as_ref().ok_or("Откройте проект.")?,
+                &self.graph_index,
+            ));
+        let ordered = graph_index.events(world);
         self.graph_filters.apply(&ordered, controls);
         self.refresh_graph(window, world, &ordered);
         Ok(())
@@ -246,6 +260,12 @@ impl App {
 
     pub fn reset_graph_filters(&mut self, window: &ArchiveWindow) -> Result<()> {
         self.graph_filters = Filters::default();
+        window.set_world_year("".into());
+        window.set_world_chapter(0);
+        window.set_world_unknown(true);
+        window.set_world_status_filter(0);
+        window.set_world_origin(0);
+        self.apply_world_cut(window)?;
         self.update_graph(window)
     }
 
@@ -261,12 +281,12 @@ impl App {
     }
 
     pub fn select_graph_moment(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
+        let (world, graph_index) = self.graph_data()?;
         self.graph_moment = index
             .checked_sub(1)
             .and_then(|index| usize::try_from(index).ok())
             .and_then(|index| {
-                self.graph_index
+                graph_index
                     .events(world)
                     .get(index)
                     .map(|event| event.id.clone())
@@ -337,10 +357,10 @@ impl App {
     }
 
     pub fn pin_graph_card(&mut self, window: &ArchiveWindow, index: i32) -> Result<()> {
-        let world = self.world.as_ref().ok_or("Откройте проект.")?;
-        let ordered = self.graph_index.events(world);
+        let (world, graph_index) = self.graph_data()?;
+        let ordered = graph_index.events(world);
         let scope = self.graph_filters.scope(&ordered);
-        let records = self.graph_index.roots(world, &scope);
+        let records = graph_index.roots(world, &scope);
         let record = records.get(index as usize).ok_or("Карточка не найдена.")?;
         let mut next = self.preferences.clone();
         next.graph.pin(&world.project.id, &record.id);
@@ -1145,6 +1165,22 @@ fn board(
             }
         )
         .into();
+        if let Some(period) = index.periods.get(&edge.id) {
+            let label = period.label();
+            let at = event_title(period.observation.as_deref());
+            if !label.is_empty() {
+                wire.period = label.into();
+            }
+            if !at.is_empty() {
+                wire.period = format!(
+                    "{} · {} · {}",
+                    wire.period,
+                    crate::i18n::text("Наблюдение"),
+                    at
+                )
+                .into();
+            }
+        }
         if let Some(evidence) = &edge.evidence {
             if world
                 .sources

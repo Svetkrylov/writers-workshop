@@ -1,0 +1,358 @@
+import { ScrollView } from "scroll.slint";
+import { CheckBox, LineEdit, TextEdit } from "inputs.slint";
+import { ComboBox } from "controls.slint";
+import { I18n } from "i18n.slint";
+import { ActionButton, Caption, Style, Surface } from "style.slint";
+
+export component WorldAnalysisForm inherits VerticalLayout {
+    in-out property <bool> comic-input;
+    in-out property <bool> advanced;
+    in-out property <bool> manga;
+    in-out property <bool> manual;
+    in-out property <string> world-limit;
+    in-out property <string> projector;
+    in-out property <string> ocr-language;
+    in-out property <string> chapter-list;
+    in-out property <string> title;
+    in-out property <string> text;
+    in-out property <int> world-engine;
+    in-out property <int> source-index;
+    in-out property <int> chapter-from;
+    in-out property <int> chapter-to;
+    in property <[string]> sources;
+    in property <[string]> chapter-starts;
+    in property <[string]> chapter-ends;
+    in property <bool> busy;
+    in property <bool> running;
+    in property <bool> paused;
+    in property <string> model-name;
+    in property <string> api-model;
+    in property <string> status;
+
+    callback comics();
+    callback choose-projector();
+    callback start();
+    callback source-changed();
+    callback pause-job(bool);
+    callback cancel-job();
+
+    private property <bool> narrow: root.width < 600px || Style.phone-layout;
+    private property <bool> paste-mode: !root.comic-input && root.source-index <= 0;
+    private property <bool> list-selection: root.chapter-from == 1;
+    private property <bool> show-chapters: !root.comic-input && root.source-index > 0 && root.chapter-starts.length > 0;
+    private property <bool> local-engine: root.world-engine == 0;
+    private property <bool> text-ready: !root.busy
+        && (!root.local-engine || root.model-name != "")
+        && (root.source-index > 0 || root.text != "")
+        && (!root.show-chapters || !root.list-selection || root.chapter-list != "");
+
+    if root.running : Surface {
+        vertical-stretch: 0;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text {
+                text: root.paused ? I18n.tr("Анализ приостановлен") : I18n.tr("Анализ выполняется");
+                color: Style.ink;
+                font-size: Style.text-size * 1px;
+                font-weight: 650;
+                wrap: word-wrap;
+            }
+            if root.status != "" : Caption {
+                text: I18n.tr(root.status);
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                ActionButton {
+                    text: root.paused ? I18n.tr("Возобновить") : I18n.tr("Пауза");
+                    compact: true;
+                    clicked => { root.pause-job(!root.paused); }
+                }
+                ActionButton {
+                    text: I18n.tr("Отменить");
+                    compact: true;
+                    clicked => { root.cancel-job(); }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+            }
+        }
+    }
+
+    if root.running : Rectangle {
+        vertical-stretch: 1;
+    }
+
+    if !root.running : VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 8px;
+        fields-scroll := ScrollView {
+            vertical-stretch: root.paste-mode ? 1 : 0;
+            preferred-height: fields.preferred-height;
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: fields.height;
+            fields := VerticalLayout {
+                width: fields-scroll.visible-width;
+                height: root.paste-mode ? max(self.preferred-height, fields-scroll.visible-height) : self.preferred-height;
+                spacing: 8px;
+
+                Surface {
+                    vertical-stretch: !root.comic-input && root.source-index <= 0 ? 1 : 0;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: root.comic-input ? I18n.tr("Манга и комиксы") : I18n.tr("Источник");
+                                color: Style.ink;
+                                font-size: Style.text-size * 1px;
+                                font-weight: 650;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                            }
+                            ActionButton {
+                                text: root.comic-input ? I18n.tr("Книга или текст") : I18n.tr("Манга и комиксы");
+                                icon-image: root.comic-input ? @image-url("icons/source.svg") : @image-url("icons/picture.svg");
+                                horizontal-stretch: 0;
+                                compact: true;
+                                enabled: !root.busy;
+                                clicked => {
+                                    root.comic-input = !root.comic-input;
+                                    root.advanced = false;
+                                }
+                            }
+                        }
+                        if !root.comic-input : HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                model: root.sources;
+                                current-index <=> root.source-index;
+                                enabled: !root.busy;
+                                selected => { root.source-changed(); }
+                                accessible-label: I18n.tr("Источник анализа");
+                                max-width: 10000px;
+                                horizontal-stretch: 1;
+                            }
+                            if !root.narrow && root.source-index <= 0 : LineEdit {
+                                text <=> root.title;
+                                placeholder-text: I18n.tr("Название заметок или отрывка");
+                                enabled: !root.busy;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if root.narrow && !root.comic-input && root.source-index <= 0 : VerticalLayout {
+                            spacing: 4px;
+                            LineEdit {
+                                text <=> root.title;
+                                placeholder-text: I18n.tr("Название заметок или отрывка");
+                                enabled: !root.busy;
+                            }
+                        }
+                        if root.show-chapters : VerticalLayout {
+                            spacing: 6px;
+                            if root.narrow : VerticalLayout {
+                                spacing: 6px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    Caption { text: I18n.tr("Главы анализа"); }
+                                    ComboBox {
+                                        model: root.chapter-starts;
+                                        current-index <=> root.chapter-from;
+                                        enabled: !root.busy;
+                                        selected => {
+                                            if root.chapter-to + 1 < root.chapter-from { root.chapter-to = 0; }
+                                        }
+                                    }
+                                }
+                                if !root.list-selection : VerticalLayout {
+                                    spacing: 4px;
+                                    Caption { text: I18n.tr("По главу включительно"); }
+                                    ComboBox {
+                                        model: root.chapter-ends;
+                                        current-index <=> root.chapter-to;
+                                        enabled: !root.busy && root.chapter-from > 1;
+                                    }
+                                }
+                                if root.list-selection : VerticalLayout {
+                                    spacing: 4px;
+                                    Caption { text: I18n.tr("Номера глав"); }
+                                    LineEdit {
+                                        accessible-label: I18n.tr("Номера глав");
+                                        placeholder-text: "1, 3–5";
+                                        text <=> root.chapter-list;
+                                        enabled: !root.busy;
+                                    }
+                                }
+                            }
+                            if !root.narrow : HorizontalLayout {
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    Caption { text: I18n.tr("Главы анализа"); }
+                                    ComboBox {
+                                        model: root.chapter-starts;
+                                        current-index <=> root.chapter-from;
+                                        enabled: !root.busy;
+                                        selected => {
+                                            if root.chapter-to + 1 < root.chapter-from { root.chapter-to = 0; }
+                                        }
+                                    }
+                                }
+                                if !root.list-selection : VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    Caption { text: I18n.tr("По главу включительно"); }
+                                    ComboBox {
+                                        model: root.chapter-ends;
+                                        current-index <=> root.chapter-to;
+                                        enabled: !root.busy && root.chapter-from > 1;
+                                    }
+                                }
+                                if root.list-selection : VerticalLayout {
+                                    spacing: 4px;
+                                    horizontal-stretch: 1;
+                                    Caption { text: I18n.tr("Номера глав"); }
+                                    LineEdit {
+                                        accessible-label: I18n.tr("Номера глав");
+                                        placeholder-text: "1, 3–5";
+                                        text <=> root.chapter-list;
+                                        enabled: !root.busy;
+                                    }
+                                }
+                            }
+                        }
+                        if !root.comic-input && root.source-index <= 0 : TextEdit {
+                            text <=> root.text;
+                            placeholder-text: I18n.tr("Вставьте заметки, текст главы или отрывок");
+                            enabled: !root.busy;
+                            wrap: word-wrap;
+                            font-size: Style.text-size * 1px;
+                            vertical-stretch: 1;
+                            min-height: 120px;
+                        }
+                        if root.comic-input : VerticalLayout {
+                            spacing: 8px;
+                            CheckBox { text: I18n.tr("Справа налево"); checked <=> root.manga; enabled: !root.busy; }
+                            CheckBox { text: I18n.tr("Разметить страницы вручную без отправки"); checked <=> root.manual; enabled: !root.busy; }
+                        }
+                        if root.comic-input : Caption {
+                            text: I18n.tr("CBZ, PDF, PNG, JPG, WebP");
+                        }
+                    }
+                }
+
+                if !(root.comic-input && root.manual) : Surface {
+                    vertical-stretch: 0;
+                    options-layout := VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ComboBox {
+                                model: [I18n.tr("Локальная модель GGUF"), "B.Ai · Qwen3.8-Flash", "B.Ai · DeepSeek V4.1 Flash 1214", I18n.tr("API из настроек")];
+                                current-index <=> root.world-engine;
+                                enabled: !root.busy;
+                                horizontal-stretch: 1;
+                                min-width: 90px;
+                                accessible-label: I18n.tr("Модель");
+                            }
+                            if !root.narrow : Rectangle {
+                                horizontal-stretch: 1;
+                            }
+                            ActionButton {
+                                text: root.narrow ? "" : I18n.tr("Параметры");
+                                icon-image: root.narrow ? @image-url("icons/filter.svg") : @image-url("icons/more.svg");
+                                accessible-label: I18n.tr("Параметры");
+                                disclosure: root.narrow;
+                                expanded: root.advanced;
+                                compact: true;
+                                enabled: !root.busy;
+                                horizontal-stretch: 0;
+                                clicked => { root.advanced = !root.advanced; }
+                            }
+                        }
+                        if !root.advanced && root.world-limit != "" && root.world-limit != "0" : Caption {
+                            text: I18n.tr("Лимит запросов на запуск") + " · " + root.world-limit;
+                        }
+                        if root.advanced : Caption {
+                            text: I18n.tr("Лимит запросов на запуск · 0 без ограничения");
+                        }
+                        if root.advanced : LineEdit {
+                            text <=> root.world-limit;
+                            accessible-label: I18n.tr("Лимит запросов на запуск");
+                            placeholder-text: "0";
+                            max-width: 180px;
+                            enabled: !root.busy;
+                        }
+                        if root.advanced && root.comic-input : Caption {
+                            text: I18n.tr("Язык OCR Windows · например ru, ja, en");
+                        }
+                        if root.advanced && root.comic-input : LineEdit {
+                            text <=> root.ocr-language;
+                            accessible-label: I18n.tr("Язык OCR Windows · например ru, ja, en");
+                            placeholder-text: "ru, ja, en";
+                            enabled: !root.busy;
+                        }
+                        if root.advanced && root.comic-input && root.local-engine : VerticalLayout {
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                ActionButton {
+                                    text: "mmproj";
+                                    compact: true;
+                                    enabled: !root.busy;
+                                    clicked => { root.choose-projector(); }
+                                }
+                                LineEdit {
+                                    text <=> root.projector;
+                                    placeholder-text: I18n.tr("Проектор для чтения реплик и рисунков");
+                                    enabled: !root.busy;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                        }
+                        if root.local-engine : Caption {
+                            text: root.model-name == "" && !root.comic-input ? I18n.tr("Выберите локальную модель в настройках.") : I18n.tr("Правила мира, история и связи · обработка на устройстве");
+                            wrap: word-wrap;
+                        }
+                        if !root.local-engine : Caption {
+                            text: (root.world-engine == 3 ? root.api-model : "https://api.b.ai/v1") + " · " + I18n.tr("На сервер передаются выбранный текст или страницы и связанные сведения проекта.");
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                padding-right: 15px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+                ActionButton {
+                    text: root.comic-input ? I18n.tr("Выбрать страницы…") : I18n.tr("Составить энциклопедию");
+                    primary: true;
+                    enabled: root.comic-input ? !root.busy : root.text-ready;
+                    clicked => {
+                        if root.comic-input { root.comics(); } else { root.start(); }
+                    }
+                }
+            }
+            if root.status != "" : Caption {
+                text: I18n.tr(root.status);
+                wrap: word-wrap;
+            }
+            if !root.paste-mode : Rectangle {
+                vertical-stretch: 1;
+            }
+        }
+    }
+}

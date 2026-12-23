@@ -27,6 +27,7 @@ struct Link {
 #[derive(Default)]
 pub(crate) struct GraphIndex {
     records: HashMap<String, usize>,
+    pub(crate) periods: HashMap<String, writer_archive_core::analysis::encyclopedia::Period>,
     roots: Vec<usize>,
     events: Vec<usize>,
     links: Vec<Link>,
@@ -97,6 +98,7 @@ impl GraphIndex {
             events,
             links,
             neighbours,
+            periods: HashMap::new(),
         }
     }
 
@@ -136,6 +138,9 @@ impl GraphIndex {
             .map(|card| card.id == root.id || scope.matches_card(card))
             .collect();
         let time_order = snapshot.map(|moment| view::compare_to_event(world, moment));
+        let year = snapshot
+            .and_then(|id| self.record(world, id))
+            .and_then(|r| r.timing.year.filter(|_| !r.timing.approximate));
         let mut results = vec![None; self.links.len()];
         let mut check_link = |index: usize| -> Option<bool> {
             *results[index].get_or_insert_with(|| {
@@ -150,6 +155,17 @@ impl GraphIndex {
                 let mut uncertain = edge.end_unknown;
                 if let Some(time_order) = &time_order {
                     let compare = |boundary: &str| time_order.get(boundary).copied();
+                    if let Some(t) = self.periods.get(&edge.id) {
+                        if let Some(y) = year {
+                            if t.hidden(y) {
+                                return None;
+                            }
+                            uncertain |= t.uncertain(y);
+                        }
+                        if let Some(obs) = &t.observation {
+                            uncertain |= compare(obs) != Some(Ordering::Equal);
+                        }
+                    }
                     let start = edge
                         .start_event_id
                         .as_deref()

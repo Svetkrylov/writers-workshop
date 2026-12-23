@@ -650,7 +650,13 @@ fn groups_timeline_events_and_edits_pictured_graph_cards() -> Result<()> {
                     ))
                 };
                 window.invoke_set_graph_card_colour("#A5523E".into());
-                drag(&window, &[(470.0, 207.0)]);
+                drag(&window, &[(616.0, 207.0)]);
+                snapshot(&window, "graph-before-link.png")?;
+                assert_eq!(
+                    window.get_form(),
+                    0,
+                    "Select the link tool in the graph toolbar"
+                );
                 drag(&window, &[header_position((165, 82, 62))?]);
                 drag(&window, &[header_position((156, 100, 31))?]);
                 assert_eq!(window.get_form(), 4);
@@ -1637,6 +1643,368 @@ fn verify_panel_and_graph_drag(
 }
 
 #[test]
+fn graph_year_cut_and_existing_event_snapshot_agree() -> Result<()> {
+    use crate::{graph_filters::Filters, graph_index::GraphIndex};
+    use writer_archive_core::{library::Cut, model::Relation};
+    let temp = tempfile::tempdir()?;
+    let archive = Archive::new(temp.path().join("projects"))?;
+    let project = archive.create("Мир".into(), "".into(), true)?;
+    let world = archive.world(&project.id)?;
+    let people = world
+        .records
+        .iter()
+        .filter(|r| r.kind != Kind::Event)
+        .take(2)
+        .collect::<Vec<_>>();
+    let sample = world
+        .records
+        .iter()
+        .find(|r| r.kind == Kind::Event)
+        .unwrap();
+    let event = |year| {
+        archive.save_record(
+            &project.id,
+            Record {
+                id: String::new(),
+                title: format!("Событие {year}"),
+                timing: Timing {
+                    year: Some(year),
+                    ..Default::default()
+                },
+                ..sample.clone()
+            },
+        )
+    };
+    let start = event(312)?;
+    let end = event(314)?;
+    let edge = archive.save_relation(
+        &project.id,
+        Relation {
+            id: String::new(),
+            label: "учится у".into(),
+            source_id: people[0].id.clone(),
+            target_id: people[1].id.clone(),
+            directed: true,
+            end_unknown: false,
+            evidence: None,
+            start_event_id: Some(start.id.clone()),
+            end_event_id: Some(end.id.clone()),
+        },
+    )?;
+    let world = archive.world(&project.id)?;
+    let index = GraphIndex::new(&world);
+    let atlas = archive.atlas(&world)?;
+    let filters = Filters::default();
+    let events = index.events(&world);
+    let scope = filters.scope(&events);
+    for (event, expected) in [(start, true), (end, false)] {
+        let visible = atlas.project(
+            &world,
+            Cut {
+                year: event.timing.year,
+                ..Default::default()
+            },
+        );
+        assert_eq!(visible.relations.iter().any(|e| e.id == edge.id), expected);
+        let root = index.record(&world, &edge.source_id).unwrap();
+        let graph = index.neighbourhood(&world, root, &scope, Some(&event.id), 1, false, None);
+        assert_eq!(graph.edges.iter().any(|(e, _)| e.id == edge.id), expected);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses native Slint window"]
+fn encyclopedia_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("appdata");
+    let archive = Archive::new(data.join("projects"))?;
+    if let Some(path) = std::env::var_os("WORLD_SAMPLE") {
+        archive.import_project(&PathBuf::from(path))?;
+    } else {
+        archive.create("Мир".into(), "".into(), true)?;
+    }
+    let (window, app) = open_window(data, &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    window.invoke_open_analysis("".into());
+    window.set_world_mode(true);
+    window.set_world_engine(1);
+    window.show()?;
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1170.0, 815.0));
+    let state = Rc::new(RefCell::new(None));
+    let result = state.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        if let Some(w) = weak.upgrade() {
+            result.replace(Some((|| -> Result<()> {
+                snapshot(&w, "world-analysis.png")?;
+                w.invoke_world_open("".into());
+                assert_eq!(w.get_page(), 8);
+                assert!(w.get_wiki_directory());
+                assert_eq!(w.get_wiki_categories().row_count(), 9);
+                assert!(w.get_wiki_items().row_count() > 0);
+                snapshot(&w, "wiki-directory.png")?;
+
+                let query = std::env::var("WORLD_SAMPLE_QUERY").unwrap_or_else(|_| {
+                    if std::env::var_os("WORLD_SAMPLE").is_some() {
+                        "Стивенс".into()
+                    } else {
+                        w.get_wiki_items().row_data(0).unwrap().title.to_string()
+                    }
+                });
+                w.set_world_query(query.as_str().into());
+                w.invoke_world_refresh();
+                let article = w.get_wiki_items().row_data(0).expect("search returns an article");
+                assert!(article.title.contains(query.as_str()));
+                w.invoke_world_open(article.id.clone());
+                assert!(!w.get_wiki_directory());
+                assert_eq!(w.get_world_title(), article.title);
+                assert!(w.get_wiki_meta().row_count() > 0);
+                assert!(w.get_world_lines().row_count() > 0);
+                snapshot(&w, "wiki-article.png")?;
+                if std::env::var_os("VLASTELIN_READING_UI").is_some() {
+                    assert!(w.get_wiki_reading());
+                    let sections = w.get_wiki_sections();
+                    let names = w.get_wiki_section_names();
+                    assert!(sections.row_count() > 0);
+                    assert_eq!(names.row_count(), sections.row_count());
+                    let mut first_proof: Option<(slint::SharedString, i32)> = None;
+                    let mut non_empty_text = 0usize;
+                    for i in 0..sections.row_count() {
+                        let group = sections.row_data(i).unwrap();
+                        if !group.heading.trim().is_empty() {
+                            non_empty_text += 1;
+                        }
+                        for entry in group.entries.iter() {
+                            if !entry.text.trim().is_empty() {
+                                assert!(entry.proofs.row_count() > 0);
+                                non_empty_text += 1;
+                                if first_proof.is_none() {
+                                    let proof = entry.proofs.row_data(0).expect("first proof row");
+                                    first_proof = Some((proof.id, proof.paragraph));
+                                }
+                            }
+                        }
+                    }
+                    assert!(non_empty_text > 0);
+                    let proof = first_proof.expect("at least one non-empty section row with proof");
+                    w.invoke_world_proof(proof.0, proof.1);
+                    assert!(!w.get_world_excerpt().is_empty());
+                    snapshot(&w, "wiki-reading-evidence.png")?;
+                    w.set_world_excerpt("".into());
+                    w.set_world_tab(9);
+                    w.invoke_world_refresh();
+                    assert!(w.get_wiki_sections().row_count() > 0);
+                    snapshot(&w, "wiki-abilities.png")?;
+                    w.set_world_tab(8);
+                    w.invoke_world_refresh();
+                    assert!(w.get_wiki_sections().row_count() > 0);
+                    assert!(w.get_wiki_section_names().row_count() > 0);
+                    snapshot(&w, "wiki-raw.png")?;
+                    w.set_world_tab(0);
+                    w.set_world_chapter(1);
+                    w.invoke_world_time();
+                    assert!(!w.get_wiki_reading());
+                    w.set_world_chapter(0);
+                    w.invoke_world_time();
+                    w.invoke_world_open(article.id.clone());
+                    assert!(w.get_wiki_reading());
+                }
+                if std::env::var_os("WORLD_SAMPLE").is_some() && query == "Тереза" {
+                    use writer_archive_core::analysis::article_synthesis::{ArticleProposal, ArticleSection, ArticleStatement, StatementKind};
+                    let seed = app.borrow().wiki_draft_seed(&w)?;
+                    let first = &seed.evidence[0];
+                    let proposal = ArticleProposal {
+                        record_id: seed.record_id.clone(),
+                        title: seed.title.clone(),
+                        sections: vec![ArticleSection {
+                            heading: "Проверка черновика".into(),
+                            statements: vec![ArticleStatement {
+                                kind: StatementKind::Direct,
+                                text: first.value.clone(),
+                                cited_fact_ids: vec![first.id.clone()],
+                            }],
+                        }],
+                    };
+                    app.borrow_mut().world_accept_draft(&w, &seed, proposal, Vec::new())?;
+                    assert_eq!(w.get_world_tab(), 8);
+                    assert!(w.get_wiki_sections().iter().any(|group| {
+                        group.heading == "Проверка черновика"
+                    }));
+                    assert!(w.get_wiki_sections().iter().any(|group| {
+                        group.entries.iter().any(|section| section.paragraph > 0)
+                    }));
+                    snapshot(&w, "wiki-draft.png")?;
+                    w.set_world_year("-1000000".into());
+                    w.set_world_unknown(false);
+                    w.invoke_world_time();
+                    assert!(!w.get_wiki_sections().iter().any(|group| {
+                        group.heading == "Проверка черновика"
+                    }));
+                    w.set_world_year("".into());
+                    w.set_world_unknown(true);
+                    w.invoke_world_time();
+                    w.invoke_world_open(article.id.clone());
+                }
+                w.set_world_tab(7);
+                w.invoke_world_refresh();
+                if let Some(proof) = w.get_wiki_sections().iter().flat_map(|group| {
+                    group.entries.iter().collect::<Vec<_>>()
+                }).find(|row| row.paragraph > 0) {
+                    w.invoke_world_proof(proof.id, proof.paragraph);
+                    assert!(!w.get_world_excerpt().is_empty());
+                    snapshot(&w, "wiki-evidence.png")?;
+                }
+                w.invoke_wiki_catalog();
+                assert_eq!(w.get_page(), 0);
+                assert_eq!(w.get_selected().key, article.id);
+                w.invoke_world_open(article.id);
+                w.set_world_tab(4);
+                w.invoke_world_refresh();
+                if query == "Стивенс" {
+                    assert!(w.get_world_lines().row_count() > 0);
+                }
+                w.set_world_tab(0);
+                w.invoke_world_graph();
+                assert_eq!(w.get_page(), 2);
+                assert!(!w.get_graph_board().root.is_empty());
+                w.set_graph_filters_open(true);
+                w.set_world_chapter(1);
+                w.invoke_world_time();
+                if std::env::var_os("WORLD_SAMPLE_QUERY").is_none() {
+                    assert!(!w.get_graph_board().root.is_empty());
+                }
+                w.set_world_chapter(0);
+                w.invoke_world_time();
+                assert!(!w.get_graph_board().root.is_empty());
+                snapshot(&w, "wiki-graph.png")?;
+                w.set_world_year("312".into());
+                w.invoke_world_time();
+                w.invoke_reset_graph_filters();
+                assert!(w.get_world_year().is_empty());
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    state.take().ok_or("Проверка окна не запустилась.")?
+}
+
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn world_analysis_form_in_native_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("appdata");
+    let archive = Archive::new(data.join("projects"))?;
+    archive.create("Архив".into(), String::new(), true)?;
+    let (window, _app) = open_window(data, &temp.path().join("config"))?;
+    window.set_onboarding_open(false);
+    window.invoke_open_analysis("".into());
+    window.set_world_mode(true);
+    window.set_world_engine(2);
+    let compact = std::env::var_os("WRITER_COMPACT_TEST").is_some();
+    if compact {
+        window.global::<Style>().set_mobile_build(true);
+        window.global::<Style>().set_layout_mode(1);
+        window.invoke_update_layout();
+    }
+    window.show()?;
+    if compact {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(410.0, 715.0));
+    } else {
+        window
+            .window()
+            .set_size(slint::LogicalSize::new(1170.0, 815.0));
+    }
+    let state = Rc::new(RefCell::new(None));
+    let result = state.clone();
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(120), move || {
+        if let Some(w) = weak.upgrade() {
+            result.replace(Some((|| -> Result<()> {
+                if compact {
+                    assert!(w.global::<Style>().get_phone_layout());
+                }
+                assert!(w.get_world_mode());
+                assert_eq!(w.get_world_engine(), 2);
+                assert!(!w.get_world_comic_input());
+                assert!(!w.get_world_advanced());
+                snapshot(&w, "input.png")?;
+                w.set_analysis_text("Пробный короткий текст".into());
+                w.set_analysis_title("Пробное название".into());
+                if compact {
+                    w.set_world_comic_input(true);
+                } else {
+                    snapshot(&w, "pasted.png")?;
+                    drag(&w, &[(1050.0, 142.0)]);
+                    assert!(w.get_world_comic_input());
+                    assert!(!w.get_world_advanced());
+                }
+                snapshot(&w, "comic.png")?;
+                if compact {
+                    w.set_world_advanced(true);
+                } else {
+                    drag(&w, &[(1062.0, 301.0)]);
+                    assert!(w.get_world_advanced());
+                }
+                w.set_world_engine(0);
+                w.set_world_manga(true);
+                w.set_world_limit("250".into());
+                snapshot(&w, "ocr.png")?;
+                w.set_world_manual(true);
+                snapshot(&w, "manual.png")?;
+                if compact {
+                    w.set_world_comic_input(false);
+                    w.set_world_advanced(false);
+                } else {
+                    drag(&w, &[(1050.0, 142.0)]);
+                    assert!(!w.get_world_comic_input());
+                    assert!(!w.get_world_advanced());
+                }
+                w.set_world_engine(2);
+                assert_eq!(w.get_analysis_text(), "Пробный короткий текст");
+                assert_eq!(w.get_analysis_title(), "Пробное название");
+                assert_eq!(w.get_world_limit(), "250");
+                w.set_world_limit("".into());
+                w.set_analysis_sources(view::strings(["Вставленный текст".to_string(),"Моя рукопись".to_string()]));
+                w.set_analysis_source_index(1);
+                w.set_analysis_chapter_starts(view::strings(["Все главы".to_string(),"По списку".to_string(),"Глава 1".to_string()]));
+                w.set_analysis_chapter_ends(view::strings(["До конца".to_string(),"Глава 1".to_string()]));
+                w.set_analysis_chapter_from(1);
+                w.set_analysis_chapter_list("1, 3–5".into());
+                snapshot(&w, "book.png")?;
+                w.set_local_busy(true);
+                w.set_analysis_running(true);
+                w.set_local_status("Извлечение сведений · 32 из 85 фрагментов".into());
+                snapshot(&w, "running.png")?;
+                w.set_analysis_paused(true);
+                w.set_local_status("Пауза после завершения отправленных запросов.".into());
+                snapshot(&w, "paused.png")?;
+                if !compact {
+                    drag(&w, &[(506.0, 90.0)]);
+                    assert!(w.get_analysis_history());
+                    snapshot(&w, "paused-history.png")?;
+                    drag(&w, &[(300.0, 90.0)]);
+                    assert!(w.get_world_mode() && w.get_analysis_history());
+                    drag(&w, &[(411.0, 90.0)]);
+                    assert!(!w.get_analysis_history() && w.get_analysis_paused());
+                }
+                assert_eq!(w.get_analysis_chapter_list(), "1, 3–5");
+                Ok(())
+            })()));
+        }
+        let _ = slint::quit_event_loop();
+    });
+    window.run()?;
+    state.take().ok_or("Проверка окна не запустилась.")?
+}
+
+#[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn settings_navigation_and_button_layout() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1689,7 +2057,7 @@ fn settings_navigation_and_button_layout() -> Result<()> {
                     window.set_form(0);
                 }
                 window.set_page(4);
-                for tab in 0..=12 {
+                for tab in (0..=12).chain([21]) {
                     window.set_settings_tab(tab);
                     snapshot(&window, &format!("audit-settings-{tab}.png"))?;
                 }
@@ -1767,6 +2135,8 @@ fn maintenance_pipelines_in_native_window() -> Result<()> {
         entry.facts.push(writer_archive_core::analysis::RecordFact {
             source_id: source.id.clone(),
             claim: writer_archive_core::analysis::Claim {
+                questions: vec![],
+                period: None,
                 field: "composition".into(),
                 value: value.into(),
                 status: writer_archive_core::analysis::ClaimStatus::Stated,
