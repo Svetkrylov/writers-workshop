@@ -523,7 +523,7 @@ impl App {
                 .unwrap_or_default()
                 .into(),
         );
-        window.set_map_api_ready(!net.api_url.is_empty() && !net.api_model.is_empty());
+        window.set_map_api_ready(net.configured_api().is_ok());
         window.set_analysis_api_model(net.api_model.as_str().into());
     }
 
@@ -1374,7 +1374,7 @@ impl App {
         if api {
             window.set_api_secret("".into());
             let net = &self.preferences.connections;
-            window.set_map_api_ready(!net.api_url.is_empty() && !net.api_model.is_empty());
+            window.set_map_api_ready(net.configured_api().is_ok());
             window.set_analysis_api_model(net.api_model.as_str().into());
         } else {
             window.set_webdav_secret("".into());

@@ -781,9 +781,9 @@ export component SettingsView inherits FocusScope {
 
     if root.tab == 5 : VerticalLayout {
         spacing: 9px;
-        SectionTitle { text: I18n.tr("OpenAI-совместимый API"); }
+        SectionTitle { text: I18n.tr("Внешний API"); }
         Caption { text: I18n.tr("Список моделей и проверка ответа работают без передачи текста проекта."); }
-        Caption { text: I18n.tr("Базовый URL API"); }
+        Caption { text: I18n.tr("Базовый URL API или адрес с окончанием /responses"); }
         LineEdit { text <=> root.api-url; placeholder-text: "https://example.org/v1"; }
         Caption { text: I18n.tr("Идентификатор модели"); }
         LineEdit { text <=> root.api-model; }

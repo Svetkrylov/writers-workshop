@@ -14,10 +14,6 @@ use writer_archive_core::{
     model::World,
 };
 
-pub const BAI: &str = "https://api.b.ai/v1";
-pub const QWEN: &str = "qwen3.8-flash";
-pub const DEEPSEEK: &str = "deepseek-v4.1-flash-1214";
-
 #[path = "article_requests.rs"]
 pub(crate) mod article_requests;
 
@@ -1860,8 +1856,8 @@ mod article_synthesis_tests {
     }
 
     #[test]
-    #[ignore = "requires BAI_API_KEY and network"]
-    fn synthesize_article_via_bai() -> Result<()> {
+    #[ignore = "uses an explicitly configured test endpoint and model"]
+    fn synthesize_article_via_manual_api() -> Result<()> {
         let fact = ArticleEvidence {
             id: "f1".to_owned(),
             episode_key: "ep1".to_owned(),
@@ -1871,16 +1867,16 @@ mod article_synthesis_tests {
         };
         let control = JobControl::default();
         let profile = LocalProfile::default();
-        let api = connections::endpoint(BAI)?;
+        let (api, model) = connections::test_api()?;
         let engine = Engine::open(
-            Some(&(api, DEEPSEEK.to_owned(), None)),
+            Some(&(api, model, None)),
             &profile,
             &control,
             None,
             0,
         )?;
         let mut calls = 0usize;
-        let proposal = synthesize_article("rec-bai", "Мира", &[fact], |prompt, payload| {
+        let proposal = synthesize_article("rec-api", "Мира", &[fact], |prompt, payload| {
             calls += 1;
             engine.send(prompt, Value::String(payload.to_string()), &control)
         })?;
@@ -2049,7 +2045,8 @@ mod tests {
             profile.reserve = 0;
             None
         } else {
-            Some((connections::endpoint(BAI)?, QWEN.to_string(), None))
+            let (url, model) = connections::test_api()?;
+            Some((url, model, None))
         };
         let archive = Archive::new(output.join("db"))?;
         let limit = std::env::var("WORLD_PARAGRAPHS")

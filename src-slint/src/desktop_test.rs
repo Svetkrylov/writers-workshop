@@ -1882,6 +1882,7 @@ fn encyclopedia_in_native_window() -> Result<()> {
     window.invoke_open_analysis("".into());
     window.set_world_mode(true);
     window.set_world_engine(1);
+    assert!(!window.get_map_api_ready());
     window.show()?;
     window
         .window()
@@ -2057,7 +2058,7 @@ fn world_analysis_form_in_native_window() -> Result<()> {
     window.set_onboarding_open(false);
     window.invoke_open_analysis("".into());
     window.set_world_mode(true);
-    window.set_world_engine(2);
+    window.set_world_engine(1);
     let compact = std::env::var_os("WRITER_COMPACT_TEST").is_some();
     if compact {
         window.global::<Style>().set_mobile_build(true);
@@ -2084,7 +2085,7 @@ fn world_analysis_form_in_native_window() -> Result<()> {
                     assert!(w.global::<Style>().get_phone_layout());
                 }
                 assert!(w.get_world_mode());
-                assert_eq!(w.get_world_engine(), 2);
+                assert_eq!(w.get_world_engine(), 1);
                 assert!(!w.get_world_comic_input());
                 assert!(!w.get_world_advanced());
                 snapshot(&w, "input.png")?;
@@ -2119,7 +2120,7 @@ fn world_analysis_form_in_native_window() -> Result<()> {
                     assert!(!w.get_world_comic_input());
                     assert!(!w.get_world_advanced());
                 }
-                w.set_world_engine(2);
+                w.set_world_engine(1);
                 assert_eq!(w.get_analysis_text(), "Пробный короткий текст");
                 assert_eq!(w.get_analysis_title(), "Пробное название");
                 assert_eq!(w.get_world_limit(), "250");
@@ -2612,7 +2613,6 @@ fn verify(root: &Path, window: &ArchiveWindow, app: &RefCell<App>) -> Result<()>
     assert_eq!(window.get_local_config().variant, 0);
     let manual = window.get_local_manual_downloads();
     for (index, label) in variants.iter().enumerate() {
-        assert!(!label.starts_with("Qwen"));
         assert_eq!(
             manual.row_data(index),
             Some(label.starts_with("Gemma 4 E2B"))

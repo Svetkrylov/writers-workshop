@@ -64,11 +64,33 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
+// Only an explicitly supplied /responses path selects the Responses protocol.
+fn uses_responses(url: &Url) -> bool {
+    url.path().trim_end_matches('/').ends_with("/responses")
+}
+
 fn api_route(mut url: Url, route: &str) -> Url {
     let path = url.path().trim_end_matches('/');
-    let base = path.strip_suffix("/chat/completions").unwrap_or(path);
+    let base = path
+        .strip_suffix("/chat/completions")
+        .or_else(|| path.strip_suffix("/responses"))
+        .unwrap_or(path);
     url.set_path(&format!("{base}/{route}"));
     url
+}
+
+#[cfg(test)]
+pub(crate) fn test_endpoint() -> Result<Url> {
+    endpoint(&std::env::var("WORLD_API_URL")?)
+}
+
+#[cfg(test)]
+pub(crate) fn test_api() -> Result<(Url, String)> {
+    let model = std::env::var("WORLD_API_MODEL")?;
+    if model.trim().is_empty() {
+        return Err("Missing test model ID".into());
+    }
+    Ok((test_endpoint()?, model.trim().to_owned()))
 }
 
 fn secret_name(service: Service, url: &Url, account: &str) -> String {
@@ -136,6 +158,7 @@ pub fn probe(
     completion: bool,
 ) -> Result<String> {
     let completion = completion && matches!(service, Service::Api);
+    let responses = completion && uses_responses(&url);
     if completion && model.trim().is_empty() {
         return Err("Для проверки ответа укажите идентификатор модели.".into());
     }
@@ -181,7 +204,9 @@ pub fn probe(
             return Err(status_error(Service::WebDav, response.status().as_u16()));
         }
         Service::Api => {
-            let route = if completion {
+            let route = if responses {
+                "responses"
+            } else if completion {
                 "chat/completions"
             } else {
                 "models"
@@ -193,10 +218,16 @@ pub fn probe(
                 if !secret.is_empty() {
                     request = request.header("Authorization", &auth);
                 }
-                request.send_json(json!({
-                    "model": model.trim(), "stream": false, "max_tokens": 64,
-                    "messages": [{"role": "user", "content": "Connection test. Reply with ARCHIVE_OK."}]
-                }))
+                let check = "Connection test. Reply with ARCHIVE_OK.";
+                let payload = if responses {
+                    json!({"model": model.trim(), "input": check, "max_output_tokens": 64, "store": false})
+                } else {
+                    json!({
+                        "model": model.trim(), "stream": false, "max_tokens": 64,
+                        "messages": [{"role": "user", "content": check}]
+                    })
+                };
+                request.send_json(payload)
             } else {
                 let mut request = agent.get(url.as_str());
                 if !secret.is_empty() {
@@ -212,13 +243,14 @@ pub fn probe(
     }
     let data = api_json(&mut response)?;
     if completion {
-        let content = data["choices"][0]["message"]["content"]
-            .as_str()
-            .map(str::trim)
-            .filter(|content| !content.is_empty())
-            .ok_or(
-                "В пробном ответе API нет текста. Проверьте доступность модели и лимит ответа.",
-            )?;
+        let content = if responses {
+            response_text(&data)
+        } else {
+            data["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_owned()
+        };
+        if content.trim().is_empty() {
+            return Err("В пробном ответе API нет текста. Проверьте доступность модели и лимит ответа.".into());
+        }
         return Ok(if content.contains("ARCHIVE_OK") {
             format!("Модель «{model}» ответила на проверочный запрос.")
         } else {
@@ -638,18 +670,11 @@ pub(crate) struct WorldClient {
 
 impl WorldClient {
     pub fn new(url: Url, model: &str, max: Option<u32>, limit: u32) -> Result<Self> {
-        let secret = if url.as_str().trim_end_matches('/') == crate::world_model::BAI {
-            match std::env::var("BAI_API_KEY")
-                .ok()
-                .filter(|x| !x.trim().is_empty())
-            {
-                Some(key) => key,
-                None if cfg!(target_os = "android") => saved_secret(Service::Api, &url, "")?,
-                None => return Err("Для B.Ai задайте BAI_API_KEY в окружении приложения.".into()),
-            }
-        } else {
-            saved_secret(Service::Api, &url, "")?
-        };
+        let model = model.trim();
+        if model.is_empty() {
+            return Err("Укажите модель в настройках внешнего API.".into());
+        }
+        let secret = saved_secret(Service::Api, &url, "")?;
         Ok(Self {
             client: ChatClient::new(url),
             model: model.into(),
@@ -659,13 +684,17 @@ impl WorldClient {
         })
     }
 
+    pub(crate) fn uses_responses(&self) -> bool {
+        uses_responses(&self.client.url)
+    }
+
     fn debit_request(&self) -> Result<()> {
         let mut remaining = self
             .remaining
             .lock()
             .map_err(|_| "Внутренняя ошибка учёта лимита запросов API.")?;
         if let Some(left) = *remaining {
-            *remaining = Some(left.checked_sub(1).ok_or("Достигнут лимит запросов B.Ai или внешнего API. Продолжите анализ повторным запуском.")?);
+            *remaining = Some(left.checked_sub(1).ok_or("Достигнут лимит запросов внешнего API. Продолжите анализ повторным запуском.")?);
         }
         Ok(())
     }
@@ -678,9 +707,7 @@ impl WorldClient {
                 control,
                 |limit| {
                     self.debit_request()?;
-                    if self.client.url.host_str() == Some("api.b.ai")
-                        && self.model == crate::world_model::DEEPSEEK
-                    {
+                    if self.uses_responses() {
                         self.client.analysis_response(&self.model, &self.secret, prompt, &input, limit, || {
                             control.checkpoint()?;
                             self.debit_request()
@@ -743,7 +770,11 @@ impl ChatClient {
         }
         Self {
             agent: config.build().into(),
-            url: api_route(url, "chat/completions"),
+            url: if uses_responses(&url) {
+                api_route(url, "responses")
+            } else {
+                api_route(url, "chat/completions")
+            },
         }
     }
 
@@ -775,6 +806,20 @@ impl ChatClient {
         if model.trim().is_empty() {
             return Err("Укажите модель в настройках внешнего API.".into());
         }
+        if uses_responses(&self.url) {
+            if let Some(limit) = analysis_max_tokens {
+                return self.analysis_response(model.trim(), secret, system, user, limit, || Ok(()));
+            }
+            let payload = json!({
+                "model": model.trim(), "instructions": system, "input": user,
+                "max_output_tokens": 1536, "store": false
+            });
+            let data = self.request_json(&self.url, secret, &payload, None)?;
+            if data["status"] == "incomplete" {
+                return Err("API обрезал ответ по лимиту. Сократите контекст карты.".into());
+            }
+            return checked_response_text(&data);
+        }
         let mut payload = json!({
             "model": model.trim(), "stream": false, "max_tokens": analysis_max_tokens.unwrap_or(1536),
             "messages": [{"role": "system", "content": system}, {"role":"user", "content":user}]
@@ -782,11 +827,6 @@ impl ChatClient {
         if analysis_max_tokens.is_some() {
             payload["temperature"] = json!(0);
             payload["response_format"] = json!({"type": "json_object"});
-            if self.url.host_str() == Some("api.b.ai")
-                && model.trim().to_ascii_lowercase().starts_with("qwen")
-            {
-                payload["enable_thinking"] = json!(false);
-            }
         }
         let result = self.request_json(&self.url, secret, &payload, analysis_max_tokens)?;
         if result["choices"][0]["finish_reason"] == "length" {
@@ -838,16 +878,7 @@ impl ChatClient {
         if result["status"] == "incomplete" && result["incomplete_details"]["reason"] == "max_output_tokens" {
             return Err(AnalysisGenerationLimit.into());
         }
-        let output = result["output"].as_array().into_iter().flatten()
-            .filter(|item| item["type"] == "message")
-            .flat_map(|item| item["content"].as_array().into_iter().flatten())
-            .filter(|item| item["type"] == "output_text")
-            .filter_map(|item| item["text"].as_str())
-            .collect::<String>();
-        if output.trim().is_empty() {
-            return Err("Модель вернула пустой ответ.".into());
-        }
-        Ok(output)
+        checked_response_text(&result)
     }
 
     fn request_json(
@@ -904,6 +935,23 @@ impl ChatClient {
         }
         api_json(&mut response)
     }
+}
+
+fn response_text(data: &Value) -> String {
+    data["output"].as_array().into_iter().flatten()
+        .filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter(|item| item["type"] == "output_text")
+        .filter_map(|item| item["text"].as_str())
+        .collect()
+}
+
+fn checked_response_text(data: &Value) -> Result<String> {
+    let text = response_text(data);
+    if text.trim().is_empty() {
+        return Err("Модель вернула пустой ответ.".into());
+    }
+    Ok(text)
 }
 
 fn status_error(service: Service, status: u16) -> Box<dyn std::error::Error> {
@@ -1003,7 +1051,7 @@ mod tests {
         let client = ChatClient::new(url);
         let fallback_calls = std::cell::Cell::new(0);
         let output = client.analysis_response(
-            "deepseek",
+            "test-model",
             "",
             "prompt",
             &json!("text"),
@@ -1032,7 +1080,7 @@ mod tests {
             write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         let client = ChatClient::new(url);
-        let result = client.analysis_response("deepseek", "", "prompt", &json!("text"), 4096, || panic!("unexpected retry"));
+        let result = client.analysis_response("test-model", "", "prompt", &json!("text"), 4096, || panic!("unexpected retry"));
         assert!(result.err().unwrap().to_string().contains("400"));
         server.join().unwrap();
         Ok(())
@@ -1314,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn prepares_map_prompt_through_openai_compatible_api() -> Result<()> {
+    fn prepares_map_prompt_through_configured_api() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = endpoint(&format!(
             "http://{}/v1/chat/completions",
@@ -1370,6 +1418,74 @@ mod tests {
     }
 
     #[test]
+    fn explicit_responses_probe_sends_only_a_test_phrase() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = endpoint(&format!("http://{}/custom/responses/", listener.local_addr()?))?;
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, request) = read_json_request(&mut stream);
+            assert!(headers.starts_with("POST /custom/responses "));
+            assert!(headers.to_lowercase().contains("authorization: bearer unit-test"));
+            assert_eq!(request, json!({
+                "model": "my-test-model",
+                "input": "Connection test. Reply with ARCHIVE_OK.",
+                "max_output_tokens": 64,
+                "store": false
+            }));
+            let body = json!({"output":[{"type":"message","content":[
+                {"type":"output_text","text":"ARCHIVE_OK"}
+            ]}]}).to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let result = probe(Service::Api, url, "", "unit-test", "my-test-model", true);
+        server.join().unwrap();
+        assert_eq!(result?, "Модель «my-test-model» ответила на проверочный запрос.");
+        Ok(())
+    }
+
+    #[test]
+    fn manual_api_routes_text_by_path_without_provider_defaults() -> Result<()> {
+        for (path, route) in [
+            ("/proxy/v1", "/proxy/v1/chat/completions"),
+            ("/proxy/v1/chat/completions/", "/proxy/v1/chat/completions"),
+            ("/proxy/v1/responses/", "/proxy/v1/responses"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let url = endpoint(&format!("http://{}{path}", listener.local_addr()?))?;
+            assert_eq!(api_route(url.clone(), "models").path(), "/proxy/v1/models");
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (headers, request) = read_json_request(&mut stream);
+                assert!(headers.starts_with(&format!("POST {route} ")));
+                assert!(!headers.to_lowercase().contains("authorization:"));
+                assert_eq!(request["model"], "my-test-model");
+                let body = if route.ends_with("/responses") {
+                    assert_eq!(request["store"], false);
+                    assert_eq!(request["max_output_tokens"], 1024);
+                    assert!(request["input"].is_array());
+                    json!({"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]})
+                } else {
+                    assert_eq!(request["max_tokens"], 1024);
+                    assert_eq!(request["messages"][1]["content"], "sample");
+                    json!({"choices":[{"message":{"content":"ok"}}]})
+                }.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            let client = WorldClient {
+                client: ChatClient::new(url),
+                model: "my-test-model".into(),
+                secret: String::new(),
+                max: Some(1024),
+                remaining: std::sync::Mutex::new(Some(1)),
+            };
+            let answer = client.ask("test", json!("sample"), &JobControl::default());
+            server.join().unwrap();
+            assert_eq!(answer?, "ok");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn validates_endpoint_separately_from_credentials() {
         assert!(endpoint("https://example.org/v1").is_ok());
         assert!(endpoint("http://[::1]:8080/v1").is_ok());
@@ -1390,11 +1506,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "sends two synthetic samples to B.AI using BAI_API_KEY"]
-    fn analyzes_bilingual_samples_through_bai() -> Result<()> {
+    #[ignore = "sends two synthetic samples to an explicitly configured test endpoint"]
+    fn analyzes_bilingual_samples_through_manual_api() -> Result<()> {
         use writer_archive_core::model::Kind;
-        let secret = std::env::var("BAI_API_KEY").map_err(|_| "BAI_API_KEY is missing")?;
-        let client = ChatClient::new(endpoint("https://api.b.ai/v1/chat/completions")?);
+        let (url, model) = test_api()?;
+        let secret = saved_secret(Service::Api, &url, "")?;
+        let client = ChatClient::new(url);
         let prompts = PromptOverrides::default();
         let control = JobControl::default();
         for (language, body, person, place) in [
@@ -1413,7 +1530,7 @@ mod tests {
         ] {
             let draft = analyze_with_client(
                 &client,
-                "qwen3.8-flash",
+                &model,
                 &secret,
                 AnalysisRequest {
                     checkpoint: None,
@@ -1442,8 +1559,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "compares six configurations on a synthetic scene using BAI_API_KEY"]
-    fn compares_analysis_presets_through_bai() -> Result<()> {
+    #[ignore = "compares six configurations at an explicitly configured test endpoint"]
+    fn compares_analysis_presets_through_manual_api() -> Result<()> {
         use std::time::Instant;
         use writer_archive_core::{
             analysis::ClaimStatus,
@@ -1466,8 +1583,8 @@ mod tests {
             "Perrin's promise to arrive by sunset had gone unfulfilled."
         );
         assert!((1025..=1700).contains(&BODY.len()));
-        let secret = std::env::var("BAI_API_KEY").map_err(|_| "BAI_API_KEY is missing")?;
-        let url = endpoint("https://api.b.ai/v1")?;
+        let (url, model) = test_api()?;
+        let secret = saved_secret(Service::Api, &url, "")?;
         let prompts = PromptOverrides::default();
         let results = thread::scope(|scope| {
             [
@@ -1476,7 +1593,7 @@ mod tests {
                 AnalysisPreset::Detailed,
             ]
             .map(|preset| {
-                let (secret, url, prompts) = (&secret, url.clone(), &prompts);
+                let (secret, url, prompts, model) = (&secret, url.clone(), &prompts, model.as_str());
                 scope.spawn(move || {
                     let client = ChatClient::new(url);
                     [1, 2].map(|size| {
@@ -1484,7 +1601,7 @@ mod tests {
                         let started = Instant::now();
                         let result = analyze_with_client(
                             &client,
-                            "qwen3.8-flash",
+                            model,
                             secret,
                             AnalysisRequest {
                                 checkpoint: None,

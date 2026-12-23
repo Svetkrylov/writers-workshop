@@ -6,6 +6,7 @@
 
 **Обновлённая сборка 0.3.17.** Если 0.3.17 уже установлена, скачайте новый установщик или APK вручную. Номер версии не изменился, поэтому встроенная проверка обновлений не предложит эту сборку.
 
+- **Внешний API.** Подключение настраивается вручную в разделе «Настройки → Языковые модели → Внешний API». Укажите URL сервера, идентификатор модели и при необходимости ключ. Перед запуском проверьте, какому серверу вы передаёте материалы проекта.
 - **Оформление Windows.** В разделе «Настройки → Интерфейс» выберите «Классический», «Кабинет», «Редакция» или «Атлас». Для каждого варианта можно сохранить свои цвета и включить смену темы вслед за Windows.
 - **Работа с текстом.** В трёх новых вариантах кнопка «Фокус» скрывает панели редактора. Нажмите Esc, чтобы вернуться. В «Атласе» откройте «Контекст» для перехода к выбранной карточке или источнику.
 - **Навигация.** «Энциклопедия» отмечена глобусом во всех меню. Большие каталоги отрисовывают только строки рядом с видимой областью. В «Атласе» можно развернуть граф и закрепить список меток рядом с картой на широком экране.
@@ -22,6 +23,7 @@
 
 **Updated 0.3.17 build.** If you already have 0.3.17, download the new installer or APK manually. The version number is unchanged, so the built-in update check will skip this build.
 
+- **External API.** Set up the connection manually under Settings → Language models → External API. Enter the server URL, model ID and a key if required. Check the destination before sending project data.
 - **Windows layouts.** Choose Classic, Study, Editorial or Atlas under Settings → Interface. Each layout remembers its colors and can follow the Windows theme.
 - **Writing.** Focus hides the editor panels in the three new layouts. Press Esc to return. In Atlas, open Context to jump to the selected record or source.
 - **Navigation.** Look for the globe to open the Encyclopedia in every menu. Long catalogs render only rows near the viewport. In Atlas, expand the graph or dock the marker list beside a wide map.

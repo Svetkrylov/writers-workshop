@@ -27,6 +27,7 @@ export component WorldAnalysisForm inherits VerticalLayout {
     in property <bool> paused;
     in property <string> model-name;
     in property <string> api-model;
+    in property <bool> api-ready;
     in property <string> status;
 
     callback comics();
@@ -42,7 +43,7 @@ export component WorldAnalysisForm inherits VerticalLayout {
     private property <bool> show-chapters: !root.comic-input && root.source-index > 0 && root.chapter-starts.length > 0;
     private property <bool> local-engine: root.world-engine == 0;
     private property <bool> text-ready: !root.busy
-        && (!root.local-engine || root.model-name != "")
+        && (root.local-engine ? root.model-name != "" : root.api-ready)
         && (root.source-index > 0 || root.text != "")
         && (!root.show-chapters || !root.list-selection || root.chapter-list != "");
 
@@ -254,8 +255,12 @@ export component WorldAnalysisForm inherits VerticalLayout {
                         spacing: 8px;
                         HorizontalLayout {
                             spacing: 8px;
-                            ComboBox {
-                                model: [I18n.tr("Локальная модель GGUF"), "B.Ai · Qwen3.8-Flash", "B.Ai · DeepSeek V4.1 Flash 1214", I18n.tr("API из настроек")];
+                            if Style.mobile-build : Caption {
+                                text: I18n.tr("API из настроек");
+                                horizontal-stretch: 1;
+                            }
+                            if !Style.mobile-build : ComboBox {
+                                model: [I18n.tr("Локальная модель GGUF"), I18n.tr("API из настроек")];
                                 current-index <=> root.world-engine;
                                 enabled: !root.busy;
                                 horizontal-stretch: 1;
@@ -322,7 +327,9 @@ export component WorldAnalysisForm inherits VerticalLayout {
                             wrap: word-wrap;
                         }
                         if !root.local-engine : Caption {
-                            text: (root.world-engine == 3 ? root.api-model : "https://api.b.ai/v1") + " · " + I18n.tr("На сервер передаются выбранный текст или страницы и связанные сведения проекта.");
+                            text: root.api-ready
+                                ? root.api-model + " · " + I18n.tr("На сервер передаются выбранный текст или страницы и связанные сведения проекта.")
+                                : I18n.tr("Укажите URL и модель в разделе «Настройки → Языковые модели → Внешний API».");
                             wrap: word-wrap;
                         }
                     }
@@ -340,7 +347,7 @@ export component WorldAnalysisForm inherits VerticalLayout {
                 ActionButton {
                     text: root.comic-input ? I18n.tr("Выбрать страницы…") : I18n.tr("Составить энциклопедию");
                     primary: true;
-                    enabled: root.comic-input ? !root.busy : root.text-ready;
+                    enabled: root.comic-input ? !root.busy && (root.manual || root.local-engine || root.api-ready) : root.text-ready;
                     clicked => {
                         if root.comic-input { root.comics(); } else { root.start(); }
                     }

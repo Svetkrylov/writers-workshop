@@ -320,6 +320,30 @@ fn profile(config: LocalConfig) -> Result<LocalProfile> {
     Ok(profile)
 }
 
+type ConfiguredApi = (url::Url, String, Option<std::num::NonZeroU32>);
+
+impl crate::settings::Connections {
+    pub(super) fn configured_api(&self) -> Result<ConfiguredApi> {
+        let model = self.api_model.trim();
+        if self.api_url.trim().is_empty() || model.is_empty() {
+            return Err("Сохраните URL и модель внешнего API в настройках.".into());
+        }
+        Ok((
+            connections::endpoint(&self.api_url)?,
+            model.to_owned(),
+            self.api_max_tokens,
+        ))
+    }
+
+    fn world_backend(&self, index: i32) -> Result<Option<ConfiguredApi>> {
+        match index {
+            0 if !cfg!(target_os = "android") => Ok(None),
+            1 => self.configured_api().map(Some),
+            _ => Err("Выберите доступный способ анализа.".into()),
+        }
+    }
+}
+
 impl App {
     pub fn enqueue_map_prompt(
         &mut self,
@@ -328,15 +352,9 @@ impl App {
         context: MapContext,
         external: bool,
     ) -> Result<()> {
-        let net = &self.preferences.connections;
         let api = if external {
-            if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
-                return Err("Сохраните URL и модель в настройках внешнего API.".into());
-            }
-            Some((
-                crate::connections::endpoint(&net.api_url)?,
-                net.api_model.clone(),
-            ))
+            let (url, model, _) = self.preferences.connections.configured_api()?;
+            Some((url, model))
         } else {
             None
         };
@@ -876,32 +894,6 @@ impl App {
         Ok(())
     }
 
-    fn world_backend(
-        &self,
-        index: i32,
-    ) -> Result<Option<(url::Url, String, Option<std::num::NonZeroU32>)>> {
-        let net = &self.preferences.connections;
-        Ok(match index {
-            0 if !cfg!(target_os = "android") => None,
-            1 | 2 => Some((
-                connections::endpoint(crate::world_model::BAI)?,
-                if index == 1 {
-                    crate::world_model::QWEN
-                } else {
-                    crate::world_model::DEEPSEEK
-                }
-                .to_owned(),
-                None,
-            )),
-            3 if !net.api_model.trim().is_empty() => Some((
-                connections::endpoint(&net.api_url)?,
-                net.api_model.clone(),
-                net.api_max_tokens,
-            )),
-            _ => return Err("Укажите поддерживаемую модель и адрес API.".into()),
-        })
-    }
-
     pub fn start_comic(&mut self, ui: &ArchiveWindow, paths: Vec<PathBuf>) -> Result<()> {
         let Some(first) = paths.first() else {
             return Ok(());
@@ -925,7 +917,7 @@ impl App {
         let api = if manual {
             None
         } else {
-            self.world_backend(ui.get_world_engine())?
+            self.preferences.connections.world_backend(ui.get_world_engine())?
         };
         let projector = PathBuf::from(ui.get_world_projector().as_str());
         let profile = self.preferences.local_model.clone();
@@ -1089,17 +1081,9 @@ impl App {
         let project = world.project.id.clone();
         let profile = self.preferences.local_model.clone();
         let api = if encyclopedia {
-            self.world_backend(world_engine)?
+            self.preferences.connections.world_backend(world_engine)?
         } else if via_api {
-            let net = &self.preferences.connections;
-            if net.api_url.trim().is_empty() || net.api_model.trim().is_empty() {
-                return Err("Сохраните URL и модель внешнего API в настройках.".into());
-            }
-            Some((
-                connections::endpoint(&net.api_url)?,
-                net.api_model.clone(),
-                net.api_max_tokens,
-            ))
+            Some(self.preferences.connections.configured_api()?)
         } else {
             None
         };
@@ -1528,7 +1512,7 @@ impl App {
 
     pub(crate) fn start_wiki_synthesis(&mut self, ui: &ArchiveWindow) -> Result<()> {
         let seed = self.wiki_draft_seed(ui)?;
-        let api = self.world_backend(ui.get_world_engine())?;
+        let api = self.preferences.connections.world_backend(ui.get_world_engine())?;
         let profile = self.preferences.local_model.clone();
         let projects = self.data_folder().join("projects");
         let folder = self.data_folder().to_path_buf();
@@ -1546,7 +1530,6 @@ impl App {
                     None,
                     0,
                 )?;
-                let on_bai = matches!(&api, Some((url, model, _)) if url.as_str().trim_end_matches('/') == crate::world_model::BAI && model == crate::world_model::DEEPSEEK);
                 let settings = match &api {
                     Some((url, model, max_tokens)) => json!({
                         "backend": url.as_str(),
@@ -1565,7 +1548,7 @@ impl App {
                 };
                 let cache = article_replay::open(&folder, &seed.project_id, &seed.record_id, &settings, refresh);
                 match &engine {
-                    crate::world_model::Engine::Api(client) if on_bai => {
+                    crate::world_model::Engine::Api(client) if client.uses_responses() => {
                         let progress = std::sync::Mutex::new((0usize, progress));
                         let remote = |prompt: &str, payload: serde_json::Value| {
                             control.checkpoint()?;
@@ -1821,6 +1804,38 @@ impl App {
         window.set_analysis_items(view::rows(rows));
         window.set_analysis_notes(notes.into());
         window.set_analysis_row_index(if has_rows { 0 } else { -1 });
+    }
+}
+
+#[cfg(test)]
+mod manual_api_tests {
+    use crate::settings::Connections;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn external_analysis_requires_a_manually_configured_endpoint_and_model() {
+        let mut net = Connections::default();
+        assert!(net.world_backend(1).is_err());
+        net.api_model = "  my-model  ".into();
+        assert!(net.world_backend(1).is_err());
+        for invalid in ["  ", "http://example.org/v1", "https://example.org/v1?token=x"] {
+            net.api_url = invalid.into();
+            assert!(net.world_backend(1).is_err());
+        }
+        net.api_url = "https://example.org/custom/v1".into();
+        net.api_max_tokens = NonZeroU32::new(2048);
+        let (url, model, tokens) = net.world_backend(1).unwrap().unwrap();
+        assert_eq!(url.as_str(), net.api_url);
+        assert_eq!(model, "my-model");
+        assert_eq!(tokens, net.api_max_tokens);
+        if !cfg!(target_os = "android") {
+            assert!(net.world_backend(0).unwrap().is_none());
+        }
+        for unavailable in [-1, 2, 3, 99] {
+            assert!(net.world_backend(unavailable).is_err());
+        }
+        net.api_model = " ".into();
+        assert!(net.world_backend(1).is_err());
     }
 }
 

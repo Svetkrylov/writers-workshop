@@ -521,7 +521,7 @@ mod tests {
             profile.flags = "--n-gpu-layers all".into();
         }
         let api = std::env::var("COMIC_SAMPLE_API").ok().map(|model| -> Result<_> {
-            Ok((crate::connections::endpoint(crate::world_model::BAI)?, model, None))
+            Ok((crate::connections::test_endpoint()?, model, None))
         }).transpose()?;
         let engine = if api.is_some() || projector.is_some() {
             Some(Engine::open(api.as_ref(), &profile, &control, projector.as_deref(), 0)?)
@@ -572,7 +572,7 @@ mod tests {
         assert!(source.body.contains(COMIC_DRAWING));
         let world = archive.world(&project.id)?;
         let api = (
-            crate::connections::endpoint(crate::world_model::BAI)?,
+            crate::connections::test_endpoint()?,
             std::env::var("COMIC_SAMPLE_API")?,
             None,
         );
@@ -763,15 +763,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "explicit B.Ai multimodal verification with synthetic test page"]
+    #[ignore = "multimodal verification with an explicit test endpoint and synthetic page"]
     fn vision_page() -> Result<()> {
         let control = JobControl::default();
         let profile = crate::local_model::LocalProfile::default();
-        let api = (
-            crate::connections::endpoint(crate::world_model::BAI)?,
-            crate::world_model::QWEN.to_owned(),
-            None,
-        );
+        let (url, model) = crate::connections::test_api()?;
+        let api = (url, model, None);
         let model = Engine::open(Some(&api), &profile, &control, None, 1)?;
         let pages = read(
             vec![PathBuf::from(std::env::var("WORLD_PICTURE")?)],
